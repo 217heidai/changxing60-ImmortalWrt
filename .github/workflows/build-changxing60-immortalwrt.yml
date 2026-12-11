@@ -200,9 +200,14 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: changxing60-kernel
-          path: |
-            kmods
-            mu300/out/Image
+          # Single path: upload-artifact preserves the directory structure
+          # relative to the common ancestor of all paths. With kmods plus
+          # mu300/out/Image the common ancestor was the workspace root, so
+          # the artifact kept the kmods/ prefix and downstream downloads
+          # landed the modules at kmods/kmods/*.ko (run #6 failed on
+          # cp kmods/*.ko). mu300/out/Image is already staged into
+          # kmods/Image, so it is redundant here.
+          path: kmods
           if-no-files-found: error
 
       - name: Upload the static busybox
