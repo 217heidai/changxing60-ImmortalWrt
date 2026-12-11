@@ -183,7 +183,8 @@ jobs:
 
       - name: Remove the packed volume archive
         if: always()
-        run: rm -f ci-work/kernel-volume.tar.zst
+        continue-on-error: true
+        run: rm -f ci-work/kernel-volume.tar.zst || true
 
       - name: Stage the kernel modules for the rootfs job
         run: |
