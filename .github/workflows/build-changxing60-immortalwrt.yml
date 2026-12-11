@@ -294,8 +294,15 @@ jobs:
           # build-rootfs.sh reads the kernel modules from out/modules and
           # the busybox from the inputs dir. Stage them where it expects.
           mkdir -p mu300/out/modules
-          cp kmods/*.ko mu300/out/modules/
-          cp kmods/modules.builtin* mu300/out/ 2>/dev/null || true
+          # The kernel artifact may nest modules under kmods/kmods/ (the
+          # kernel upload listed kmods plus mu300/out/Image, so
+          # download-artifact preserved the kmods/ prefix; run #6 failed
+          # on cp kmods/*.ko). Find them wherever they are.
+          find kmods -name '*.ko' -exec cp {} mu300/out/modules/ \;
+          find kmods -name 'modules.builtin*' -exec cp {} mu300/out/ \; 2>/dev/null || true
+          n=$(find mu300/out/modules -name '*.ko' | wc -l)
+          [ "$n" -gt 0 ] || { echo "no kernel modules staged" >&2; exit 1; }
+          echo "staged $n modules"
           mkdir -p work/inputs
           cp work/busybox/ext/usr/bin/busybox work/inputs/busybox
           ls mu300/out/modules/ | head -5
