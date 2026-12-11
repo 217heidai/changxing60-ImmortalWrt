@@ -330,6 +330,12 @@ jobs:
           # patches, and layers the changxing60 overlay on top.
           MU300_FLAVOUR=immortalwrt CHANGXING60_INPUTS="$GITHUB_WORKSPACE/work/inputs" \
             openwrt/build-rootfs.sh "$GITHUB_WORKSPACE/out/changxing60-immortalwrt-$MU300_WRT_VER-rootfs.tar.gz"
+          # build-rootfs.sh writes the tarball into mu300/openwrt/ (the
+          # /out Docker mount) and only uses $1 for its basename, so move
+          # it to $GITHUB_WORKSPACE/out/ where the upload step expects it.
+          # Run #12 failed here: ls $GITHUB_WORKSPACE/out/ did not exist.
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp openwrt/changxing60-immortalwrt-*.tar.gz "$GITHUB_WORKSPACE/out/"
           ls -la "$GITHUB_WORKSPACE/out/"
 
       - name: Upload the rootfs tarball
