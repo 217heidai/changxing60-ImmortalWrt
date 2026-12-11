@@ -397,10 +397,10 @@ jobs:
           if [ -d kmods/kmods ]; then
             mv kmods/kmods/* kmods/
             rmdir kmods/kmods
-        fi
-        ls kmods/ | head -5
+                  fi
+                  ls kmods/ | head -5
 
-        - name: Download the rootfs tarball
+              - name: Download the rootfs tarball
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: changxing60-rootfs
