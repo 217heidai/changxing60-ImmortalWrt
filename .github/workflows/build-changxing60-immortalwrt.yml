@@ -20,9 +20,9 @@ name: Build changxing60-ImmortalWrt package
 # and downstream jobs download them. Docker images do not survive across
 # runners, so the package job recreates what it needs from the artifacts.
 #
-# Packager: the package job runs changxing60/package.sh (not yet written;
-# see changxing60/README.md). Until it exists, the package job fails with a
-# clear message. The kernel and rootfs jobs run independently of it.
+# Packager: the package job runs changxing60/package.sh (see
+# changxing60/README.md, "Packager"). The kernel and rootfs jobs run
+# independently of it.
 
 on:
   workflow_dispatch:
@@ -42,8 +42,6 @@ env:
   # with MU300_FLAVOUR=openwrt).
   MU300_WRT_VER: '25.12.2'
   MU300_FLAVOUR: immortalwrt
-  # ccache directory for the kernel build (restored by actions/cache below).
-  CCACHE_DIR: ${{ github.workspace }}/ci-work/ccache
   WORKSPACE: ${{ github.workspace }}/ci-work
 
 jobs:
@@ -68,22 +66,56 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y make bc bison flex libssl-dev libelf-dev dwarves \
-            gcc-aarch64-linux-gnu cpio lz4 e2fsprogs binutils python3 \
-            gzip tar xz-utils ccache docker.io
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio lz4 e2fsprogs \
+            binutils python3 gzip tar xz-utils docker.io
           sudo usermod -aG docker "$USER" || true
 
-      - name: Restore the kernel ccache
+      # The kernel build is incremental inside the Docker volume mu300-kernel
+      # (build-all.sh mounts it at /src: the fetched kernel + modules
+      # sources plus the /src/out-linux build output). The kernel is built
+      # with Clang + ThinLTO and never invokes ccache, so a ccache step
+      # restored a directory nothing ever read or wrote -- it is removed
+      # (and the ccache apt package with it). Instead, restore the volume
+      # from cache (e5's openwrt-src pattern): GitHub runners are fresh
+      # VMs, so the volume never survives a run on its own. Key covers the
+      # mu300 revision, the kernel overlay files and this workflow;
+      # restore-keys falls back to the newest volume for this OS when an
+      # input changed, so the build still starts from the old tree and
+      # rebuilds incrementally (build-all.sh re-fetches a changed source
+      # revision and re-applies changed patches on top of it).
+      - name: Restore the kernel build volume
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ci-work/kernel-volume.tar.zst
+          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          restore-keys: |
+            kernel-volume-${{ runner.os }}-
+        continue-on-error: true
+
+      - name: Unpack the kernel build volume
+        run: |
+          if [ -f ci-work/kernel-volume.tar.zst ]; then
+            echo "cached kernel volume: $(du -sh ci-work/kernel-volume.tar.zst | cut -f1)"
+            docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol'
+            docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+            rm -f ci-work/kernel-volume.tar.zst
+          else
+            echo "no cached kernel volume: cold build"
+          fi
+
+      # The static busybox is rebuilt from source every run (download 1.36.1,
+      # defconfig, three config seds, make). Cache the built binary instead:
+      # key covers the version (1.36.1) and the config-affecting lines, which
+      # all live in this workflow file, so any change to them invalidates it.
+      - name: Restore the cached static busybox
+        id: busybox-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ci-work/ccache
-          key: ccache-kernel-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
-          # Save the cache even when the run fails, so the next run reuses
-          # the kernels that did compile instead of starting cold again.
-          save-always: true
-          restore-keys: |
-            ccache-kernel-${{ runner.os }}-
+          path: work/busybox/ext/usr/bin/busybox
+          key: busybox-${{ runner.os }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
 
       - name: Build a static ARM64 busybox
+        if: steps.busybox-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p work/busybox/ext/usr/bin
           curl -fsSL -o /tmp/busybox.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
@@ -104,6 +136,14 @@ jobs:
           cp busybox "$GITHUB_WORKSPACE/work/busybox/ext/usr/bin/busybox"
           file "$GITHUB_WORKSPACE/work/busybox/ext/usr/bin/busybox"
 
+      # Whether the busybox came from the cache or a fresh build, confirm it
+      # is present and executable before the (slow) kernel build starts, so
+      # a bad cache restore fails fast instead of at the upload step.
+      - name: Verify the static busybox
+        run: |
+          test -x work/busybox/ext/usr/bin/busybox
+          file work/busybox/ext/usr/bin/busybox
+
       - name: Build the vendor 5.4 kernel
         run: |
           cd mu300
@@ -113,6 +153,32 @@ jobs:
           # Outputs: out/Image, out/modules/*.ko, out/modules.builtin*.
           sh kernel/build-all.sh
           ls -la out/Image out/modules/ | head -20
+
+      # Pack the kernel volume back to cache so the next run restores it
+      # instead of rebuilding from scratch. Runs only when the kernel build
+      # succeeded -- a failed build must not cache a half-built tree. A
+      # save error (same key already cached, or the archive exceeding the
+      # 10 GB repo cache quota) must not fail the build, and neither must a
+      # pack error: the volume cache is an optimisation, not a build input.
+      - name: Pack the kernel build volume
+        if: success()
+        continue-on-error: true
+        run: |
+          docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+          docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst'
+          ls -lh ci-work/kernel-volume.tar.zst
+
+      - name: Save the kernel build volume to cache
+        if: success()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ci-work/kernel-volume.tar.zst
+          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+        continue-on-error: true
+
+      - name: Remove the packed volume archive
+        if: always()
+        run: rm -f ci-work/kernel-volume.tar.zst
 
       - name: Stage the kernel modules for the rootfs job
         run: |
@@ -167,6 +233,19 @@ jobs:
         run: |
           sh scripts/fetch-mu300.sh
           sh changxing60/apply-overlay.sh
+
+      # The ImmortalWrt rootfs tarball is downloaded from
+      # downloads.immortalwrt.org on every run. build-rootfs.sh only
+      # downloads it when openwrt/$TARBALL does not already exist, so
+      # pre-staging the cached tarball skips the download (the small
+      # sha256sums + signature are still re-downloaded and verified every
+      # run). Key is flavour + version; a version bump is a different
+      # tarball, so no restore-keys fallback is needed.
+      - name: Restore the cached rootfs tarball
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: mu300/openwrt/${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}-armsr-armv8-rootfs.tar.gz
+          key: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
 
       - name: Install host tools
         run: |
@@ -255,7 +334,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3 gzip tar xz-utils e2fsprogs \
-            gcc-aarch64-linux-gnu binutils zip unzip file lz4
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils zip unzip file lz4
 
       # The installer bundle files are e5's flash.py and its runtime
       # helpers; openwrt-tools loads OpenWrt-Installer.py (flash.py) and
@@ -326,8 +405,8 @@ jobs:
         run: |
           # The packager emits the e5-layout openwrt-tools package
           # (files/device-profile.json with profile changxing60, kernel +
-          # rootfs + boot material + busybox). It is the one piece not yet
-          # written; see changxing60/README.md ("Packager").
+          # rootfs + boot material + busybox); see changxing60/README.md
+          # ("Packager").
           if [ ! -f changxing60/package.sh ]; then
             echo "::error::changxing60/package.sh not yet written (packager step, see changxing60/README.md)"
             exit 1
