@@ -1,0 +1,25 @@
+diff --git a/upstream/parity-5.4.txt b/upstream/parity-5.4.txt
+index 3475e6a..0ed295e 100644
+--- a/upstream/parity-5.4.txt
++++ b/upstream/parity-5.4.txt
+@@ -227,7 +227,7 @@ devfreq vpuenc-dvfs na # see platform/vsp-dvfs
+# ---------------------------------------------------------------------------------------------------------------------
+# display (5.4: kernel/build-display.sh's experimental USB-C DisplayPort, tools/display/README.md; never got a picture)
+extra sprd_drm missing group:display boards:f50,u30air,v50 # Unisoc DRM (DPU1 + DPTX)
+-extra mu300_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
++extra changxing60_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
+module unisoc_iommu missing group:display boards:f50,u30air,v50 # the display/video IOMMUs (unisoc,iommuvaul6p-*)
+module sprd_typec_displayport missing group:display boards:f50,u30air,v50 # DP alternate mode; mainline has TYPEC_DP_ALTMODE but nothing to drive
+module sprd_disp_pm_domain_sharkl3 missing group:display boards:f50,u30air,v50 # the display power domain
+@@ -261,6 +261,11 @@ builtin btqca na # Qualcomm Bluetooth helpers; Bluetooth is the Marlin3 (sprdbt_
+builtin serdev na # serial device bus; no serdev child in the device tree (Bluetooth is on PCIe)
+builtin rpmsg_char na # no rpmsg provider on these boards (rpmsg binds nothing on 5.4)
+builtin rpmsg_core na # as rpmsg_char
++builtin sch_fq na # upstream fq qdisc; mainline has NET_SCH_FQ, not enabled in mu300's mainline build
++builtin tcp_bbr na # upstream BBR congestion control; mainline has TCP_CONG_BBR, not enabled in mu300's mainline build
++module tcp_bic na # upstream BIC congestion control; mainline has TCP_CONG_BIC, not enabled in mu300's mainline build
++module tcp_htcp na # upstream H-TCP congestion control; mainline has TCP_CONG_HTCP, not enabled in mu300's mainline build
++module tcp_westwood na # upstream Westwood congestion control; mainline has TCP_CONG_WESTWOOD, not enabled in mu300's mainline build
+
+# ---------------------------------------------------------------------------------------------------------------------
+# DMA
