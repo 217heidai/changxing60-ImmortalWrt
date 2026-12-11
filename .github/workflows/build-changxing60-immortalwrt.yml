@@ -305,7 +305,7 @@ jobs:
           echo "staged $n modules"
           mkdir -p work/inputs
           cp work/busybox/ext/usr/bin/busybox work/inputs/busybox
-          ls mu300/out/modules/ | 
+          ls mu300/out/modules/ | head -5
       
       - name: Extract the Android vendor subset
         run: |
@@ -318,7 +318,7 @@ jobs:
           [ -x work/inputs/android-subset/vendor/bin/modem_control ] || { echo "modem_control missing" >&2; exit 1; }
           echo "android-subset: $(du -sh work/inputs/android-subset | cut -f1)"
           
-                     the ImmortalWrt rootfs
+      - name: Build the ImmortalWrt rootfs
         run: |
           cd mu300
           # The overlay's build-rootfs.sh defaults to ImmortalWrt 25.12.2
