@@ -305,9 +305,20 @@ jobs:
           echo "staged $n modules"
           mkdir -p work/inputs
           cp work/busybox/ext/usr/bin/busybox work/inputs/busybox
-          ls mu300/out/modules/ | head -5
-
-      - name: Build the ImmortalWrt rootfs
+          ls mu300/out/modules/ | 
+      
+      - name: Extract the Android vendor subset
+        run: |
+          # android-subset.tar.gz was extracted from the user's own rooted 7552N
+          # (serials neutralized) and is committed in the repo. Unpack it into
+          # the inputs dir where build-rootfs.sh expects it.
+          mkdir -p work/inputs
+          tar -xzf inputs/android-subset.tar.gz -C work/inputs
+          [ -d work/inputs/android-subset/vendor/bin ] || { echo "android-subset incomplete" >&2; exit 1; }
+          [ -x work/inputs/android-subset/vendor/bin/modem_control ] || { echo "modem_control missing" >&2; exit 1; }
+          echo "android-subset: $(du -sh work/inputs/android-subset | cut -f1)"
+          
+                     the ImmortalWrt rootfs
         run: |
           cd mu300
           # The overlay's build-rootfs.sh defaults to ImmortalWrt 25.12.2
