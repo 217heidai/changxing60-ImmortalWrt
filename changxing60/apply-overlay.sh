@@ -19,23 +19,23 @@ cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
 # build: it means upstream changed the same lines, and the change needs review
 # instead of silently shipping a stale file.
 for p in "$OVL"/patches/*.patch; do
-    [ -f "$p" ] || continue
-    if git -C "$WORK" apply --check "$p" 2>/dev/null; then
-        git -C "$WORK" apply "$p"
-        echo "patched: $(basename "$p")"
-    elif git -C "$WORK" apply --check --reverse "$p" 2>/dev/null; then
-        echo "already applied, skipping: $(basename "$p")"
-    else
-        echo "PATCH FAILED: $p (upstream may have changed the same lines)" >&2
-        exit 1
-    fi
+  [ -f "$p" ] || continue
+  if git -C "$WORK" apply --unidiff-zero --check "$p" 2>/dev/null; then
+    git -C "$WORK" apply --unidiff-zero "$p"
+    echo "patched: $(basename "$p")"
+  elif git -C "$WORK" apply --unidiff-zero --check --reverse "$p" 2>/dev/null; then
+    echo "already applied, skipping: $(basename "$p")"
+  else
+    echo "PATCH FAILED: $p (upstream may have changed the same lines)" >&2
+    exit 1
+  fi
 done
 
 # 3. Delete mu300-only files the 7552N build does not use (see delete-list.txt).
 # rm -rf handles both files and directories; missing entries are not an error.
 while IFS= read -r f; do
-    case "$f" in ''|'#'*) continue ;; esac
-    rm -rf "$WORK/$f"
+  case "$f" in ''|'#'*) continue ;; esac
+  rm -rf "$WORK/$f"
 done < "$OVL/delete-list.txt"
 
 # 4. Summary: how far the work tree now stands from pristine mu300.
