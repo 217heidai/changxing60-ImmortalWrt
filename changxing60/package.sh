@@ -1,0 +1,358 @@
+#!/bin/sh
+# changxing60/package.sh — assemble the openwrt-tools installer package.
+#
+# Takes the already-built pieces (5.4 vendor kernel, ImmortalWrt rootfs,
+# static busybox, stock dumps) plus the e5 installer bundle files, and
+# produces an installable changxing60-*.zip in the e5 layout that
+# kanoqwq/openwrt-tools accepts (adapter=e5, profile=changxing60,
+# kernel=e5-boot-v2, layout=e5root-ext4).
+#
+# It does NOT build the kernel or the rootfs (the CI kernel/rootfs jobs do
+# that), and it does NOT reimplement e5's installer: OpenWrt-Installer.py
+# is e5's flash.py, copied verbatim from the installer bundle input, because
+# openwrt-tools loads it and calls its functions (android_tools, push,
+# su_checked, gz_metadata, ...). Same for scripts/tools/e5-update.py.
+#
+# Usage (all paths relative to the repo root unless absolute):
+#   sh changxing60/package.sh \
+#     --kernel <5.4 Image> --modules <dir of .ko> \
+#     --rootfs <immortalwrt rootfs .tar.gz> \
+#     --busybox <static arm64 busybox> \
+#     --dumps <dir with boot_a.img + misc-head.bin> \
+#     --installer-bundle <dir with e5 bundle files, see below> \
+#     --mu300-tree <mu300 dir after fetch+overlay, default mu300> \
+#     [--logdw <prebuilt static logdw>] [--profile <profile json>] \
+#     [--version <string>] [--rootfs-size 2048M] \
+#     --out <releases dir>
+#
+# The installer bundle dir must contain (flat, no subdirs):
+#   flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
+#   storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh
+#   part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh
+# The CI workflow populates it from e5-linux (openwrt/bundle/, tools/,
+# boot/, and the installer/ submodule). The packager only copies these
+# files; it never modifies them.
+#
+# The mu300 tree must contain (after fetch-mu300.sh + apply-overlay.sh):
+#   boot/build-boot-image.py boot/init boot/module-order.txt
+#   android-vendor/ueventd-perms.sh tools/logdw/logdw.c
+# logdw is compiled from source unless --logdw is given.
+#
+# Outputs (under <out>/<version>/):
+#   changxing60-<version>.zip  (+ .sha256, + .json, + BUILD-RUN.json)
+# The zip holds, at its root: OpenWrt-Installer.py, scripts/, files/.
+# files/ holds: boot.img, boot.json, boot-misc-slot-b.bin, openwrt.ext4.gz,
+#   ext4-tools.tar, device-profile.json, RELEASE.json, BUILD.json, VERSION,
+#   SHA256SUMS, busybox, kernel.config + modules.in-tree (if present),
+#   collect-device-files.sh, part-write.sh, userdata-image.sh, android-loop.sh.
+#
+# Must run as root (or via sudo): mke2fs -d and the rootfs chown need it.
+# Fails with a clear message if any required input is missing.
+set -eu
+
+PROG=package.sh
+die() { echo "$PROG: $*" >&2; exit 1; }
+need_file() { [ -f "$1" ] || die "missing required file: $1"; }
+need_dir() { [ -d "$1" ] || die "missing required directory: $1"; }
+need_exec() { [ -x "$1" ] || die "not executable: $1"; }
+
+KERNEL= MODULES= ROOTFS= BUSYBOX= DUMPS= PROFILE= INSTALLER_BUNDLE=
+MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --kernel) KERNEL=$2; shift 2;;
+        --modules) MODULES=$2; shift 2;;
+        --rootfs) ROOTFS=$2; shift 2;;
+        --busybox) BUSYBOX=$2; shift 2;;
+        --dumps) DUMPS=$2; shift 2;;
+        --profile) PROFILE=$2; shift 2;;
+        --installer-bundle) INSTALLER_BUNDLE=$2; shift 2;;
+        --mu300-tree) MU300_TREE=$2; shift 2;;
+        --logdw) LOGDW=$2; shift 2;;
+        --version) VERSION=$2; shift 2;;
+        --rootfs-size) ROOTFS_SIZE=$2; shift 2;;
+        --out) OUT=$2; shift 2;;
+        *) die "unknown argument: $1";;
+    esac
+done
+[ -n "$KERNEL" ] || die "missing --kernel"
+[ -n "$MODULES" ] || die "missing --modules"
+[ -n "$ROOTFS" ] || die "missing --rootfs"
+[ -n "$BUSYBOX" ] || die "missing --busybox"
+[ -n "$DUMPS" ] || die "missing --dumps"
+[ -n "$INSTALLER_BUNDLE" ] || die "missing --installer-bundle"
+[ -n "$OUT" ] || die "missing --out"
+[ -z "$PROFILE" ] && PROFILE=changxing60/files/device-profile.json
+
+need_file "$KERNEL"
+need_dir "$MODULES"
+need_file "$ROOTFS"
+need_file "$BUSYBOX"; need_exec "$BUSYBOX"
+need_dir "$DUMPS"
+need_file "$DUMPS/boot_a.img"
+need_file "$DUMPS/misc-head.bin"
+need_file "$PROFILE"
+need_dir "$INSTALLER_BUNDLE"
+need_dir "$MU300_TREE"
+BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
+need_file "$BOOT_BUILD"
+need_file "$MU300_TREE/boot/init"
+need_file "$MU300_TREE/boot/module-order.txt"
+need_file "$MU300_TREE/android-vendor/ueventd-perms.sh"
+
+# The installer bundle files (e5's flash.py and its runtime helpers).
+# The packager copies them verbatim; it never edits them.
+for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py \
+    storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh \
+    part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh; do
+    need_file "$INSTALLER_BUNDLE/$f"
+done
+
+# The modules dir must hold every module the boot image's module-order lists.
+n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
+[ "$n_ko" -gt 0 ] || die "no .ko files in --modules $MODULES"
+
+# Version: explicit --version wins, else date + flavour + mu300 short rev.
+if [ -z "$VERSION" ]; then
+    REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
+    VERSION="$(date -u +%Y%m%d)-immortalwrt-25.12.2-${REV%"${REV#???????}"}"
+fi
+case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
+
+# Root (or sudo) is needed: mke2fs -d populates the image from the rootfs
+# tree, and the tree must be owned by root:root inside the image.
+if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
+else die "run as root or install sudo (mke2fs/chown need it)"; fi
+for cmd in python3 mke2fs e2fsck gzip readelf zip unzip; do
+    command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
+done
+
+PKGNAME="changxing60-$VERSION"
+OUTDIR="$OUT/$VERSION"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT INT TERM
+STAGE="$WORK/pkg"
+mkdir -p "$STAGE/files" "$STAGE/scripts/installer" "$STAGE/scripts/tools"
+echo "$PROG: building $PKGNAME"
+
+# --- logdw (static arm64 helper the boot ramdisk needs) ---
+if [ -z "$LOGDW" ]; then
+    LOGDW_SRC="$MU300_TREE/tools/logdw/logdw.c"
+    need_file "$LOGDW_SRC"
+    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || \
+        die "missing aarch64-linux-gnu-gcc (install gcc-aarch64-linux-gnu, or pass --logdw)"
+    LOGDW="$WORK/logdw"
+    aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$LOGDW" "$LOGDW_SRC"
+    chmod 755 "$LOGDW"
+else
+    need_file "$LOGDW"; need_exec "$LOGDW"
+fi
+# Sanity: it must be a static ARM64 ELF, or the boot ramdisk cannot run it.
+file "$LOGDW" | grep -q 'ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
+file "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked (must be static): $LOGDW"
+
+# --- boot.img (5.4 kernel + modules + ramdisk) ---
+python3 "$BOOT_BUILD" \
+    --stock-boot "$DUMPS/boot_a.img" --misc-head "$DUMPS/misc-head.bin" \
+    --kernel "$KERNEL" --modules "$MODULES" \
+    --module-order "$MU300_TREE/boot/module-order.txt" \
+    --init "$MU300_TREE/boot/init" \
+    --busybox "$BUSYBOX" --logdw "$LOGDW" \
+    --ueventd-perms "$MU300_TREE/android-vendor/ueventd-perms.sh" \
+    --out "$STAGE/files/boot.img"
+# build-boot-image.py also writes boot.misc-slot-b-trial.bin + boot.json
+# next to the output; the installer expects boot-misc-slot-b.bin.
+mv "$STAGE/files/boot.misc-slot-b-trial.bin" "$STAGE/files/boot-misc-slot-b.bin"
+need_file "$STAGE/files/boot.json"
+# The boot.json must describe this boot.img (the installer checks it).
+python3 - "$STAGE/files/boot.json" "$STAGE/files/boot.img" <<'PYEOF'
+import hashlib, json, sys
+bj = json.load(open(sys.argv[1]))
+h = hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest()
+if bj.get('sha256') != h:
+    sys.exit('boot.json sha256 does not match boot.img')
+PYEOF
+
+# --- rootfs: extract, then build the ext4 image ---
+ROOT="$WORK/rootfs"
+mkdir -p "$ROOT"
+tar -xzf "$ROOTFS" -C "$ROOT"
+# The rootfs must be owned by root inside the image; chown it now.
+$SUDO chown -R 0:0 "$ROOT"
+$SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
+$SUDO e2fsck -fn "$WORK/openwrt.ext4" >/dev/null
+gzip -1 -c "$WORK/openwrt.ext4" > "$STAGE/files/openwrt.ext4.gz"
+rm -f "$WORK/openwrt.ext4"
+
+# --- ext4-tools.tar (e2fsck + resize2fs + musl loader + deps, from rootfs) ---
+# Same contents as e5's prepare-ext4-tools.py: the two tools, their loader
+# and every NEEDED shared lib (resolved with readelf), plus
+# ext4-geometry.sh, a manifest.json and a SHA256SUMS.
+EXT="$WORK/ext4-tools"
+mkdir -p "$EXT"
+pending="usr/sbin/e2fsck usr/sbin/resize2fs lib/ld-musl-aarch64.so.1"
+seen=""
+while [ -n "$pending" ]; do
+    set -- $pending; pending=""
+    for name in "$@"; do
+        case " $seen " in *" $name "*) continue;; esac
+        seen="$seen $name"
+        src="$ROOT/$name"
+        [ -f "$src" ] || die "ext4-tools: $name not in rootfs (need e2fsprogs in the image)"
+        # Must be an ARM64 ELF (musl), or the on-device tools cannot run.
+        head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
+            die "ext4-tools: $name is not an ARM64 ELF"
+        mkdir -p "$EXT/$(dirname "$name")"
+        cp "$src" "$EXT/$name"; chmod 755 "$EXT/$name"
+        # Resolve its NEEDED libraries from the rootfs lib dirs.
+        for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
+            for d in lib usr/lib; do
+                if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
+            done
+        done
+    done
+done
+cp "$INSTALLER_BUNDLE/ext4-geometry.sh" "$EXT/ext4-geometry.sh"
+chmod 755 "$EXT/ext4-geometry.sh"
+# manifest.json + SHA256SUMS inside the tar (same format as e5's builder).
+python3 - "$EXT" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+hashes = {}
+for p in sorted(stage.rglob('*')):
+    if p.is_file():
+        hashes[p.relative_to(stage).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+(stage / 'manifest.json').write_text(json.dumps({'sha256': hashes}, indent=2) + '\n')
+(stage / 'SHA256SUMS').write_text(''.join(v + '  ' + k + '\n' for k, v in sorted(hashes.items())))
+PYEOF
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/ext4-tools.tar" -C "$EXT" .
+
+# --- installer bundle files (copied verbatim, never edited) ---
+cp "$INSTALLER_BUNDLE/flash.py" "$STAGE/OpenWrt-Installer.py"
+chmod 755 "$STAGE/OpenWrt-Installer.py"
+for f in boot-slots.py part-two-stage.py storage-api.py boot-control.py; do
+    cp "$INSTALLER_BUNDLE/$f" "$STAGE/scripts/installer/$f"
+done
+for f in storage-lib.sh boot-args.sh gpt-api.py; do
+    cp "$INSTALLER_BUNDLE/$f" "$STAGE/scripts/installer/$f"
+done
+cp "$INSTALLER_BUNDLE/e5-update.py" "$STAGE/scripts/tools/e5-update.py"
+for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh; do
+    cp "$INSTALLER_BUNDLE/$f" "$STAGE/files/$f"; chmod 755 "$STAGE/files/$f"
+done
+
+# --- device files ---
+cp "$BUSYBOX" "$STAGE/files/busybox"; chmod 755 "$STAGE/files/busybox"
+# kernel.config / modules.in-tree are copied when the kernel job provides
+# them (next to the Image); the installer does not require them.
+for f in kernel.config modules.in-tree; do
+    for d in "$(dirname "$KERNEL")" "$MODULES"; do
+        if [ -f "$d/$f" ]; then cp "$d/$f" "$STAGE/files/$f"; break; fi
+    done
+done
+# device-profile.json: minimal, exactly what the installer reads
+# (profile + android_models). The full hardware fingerprint profile lives
+# in the overlay (kernel fragment, device configs), not in the package.
+python3 - "$PROFILE" "$STAGE/files/device-profile.json" <<'PYEOF'
+import json, re, sys
+src = json.load(open(sys.argv[1]))
+profile, models = src.get('profile'), src.get('android_models', [])
+if (not isinstance(profile, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', profile)
+        or not isinstance(models, list)
+        or not all(isinstance(m, str) and m.strip() for m in models)):
+    sys.exit('invalid device profile: need profile + android_models')
+json.dump({'profile': profile, 'android_models': models},
+          open(sys.argv[2], 'w'), indent=2)
+open(sys.argv[2], 'a').write('\n')
+PYEOF
+
+# --- RELEASE.json + BUILD.json + VERSION ---
+MU300_REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
+EPOCH=$(date -u +%s)
+python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+files, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+boot = json.loads((files / 'boot.json').read_text())
+release = {
+    'profile': 'changxing60',
+    'image_version': version,
+    'flavour': 'immortalwrt',
+    'openwrt': '25.12.2',
+    'kernel': '5.4.254',
+    'kernel_release': '5.4.254',
+    'mu300_rev': rev,
+    'build_epoch': epoch,
+    'package_name': 'changxing60-' + version,
+}
+(files / 'RELEASE.json').write_text(json.dumps(release, indent=2) + '\n')
+(files / 'VERSION').write_text('changxing60-' + version + '\n')
+info = dict(release, boot_sha256=boot.get('sha256'),
+            build_type='changxing60-ImmortalWrt overlay package; 5.4 vendor kernel + ImmortalWrt 25.12.2 rootfs')
+(files / 'BUILD.json').write_text(json.dumps(info, indent=2) + '\n')
+PYEOF
+
+# --- SHA256SUMS: every file under files/ except SHA256SUMS itself ---
+(cd "$STAGE/files" && find . -type f ! -name SHA256SUMS -print0 | sort -z | \
+    xargs -0 sha256sum | sed 's| \./|  |' | sort -k2 > SHA256SUMS)
+
+# --- zip + sidecars ---
+mkdir -p "$OUTDIR"
+ARCHIVE="$OUTDIR/$PKGNAME.zip"
+(cd "$STAGE" && zip -q -r "$ARCHIVE" .)
+[ -f "$ARCHIVE" ] || die "zip failed: $ARCHIVE"
+(cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
+cp "$STAGE/files/BUILD.json" "$OUTDIR/$PKGNAME.json"
+python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+out, name, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+z = out / (name + '.zip')
+(out / 'BUILD-RUN.json').write_text(json.dumps({
+    'state': 'verified', 'profile': 'changxing60', 'version': version,
+    'mu300_rev': rev, 'build_epoch': epoch,
+    'assets': [{'profile': 'changxing60', 'file': z.name,
+                'bytes': z.stat().st_size,
+                'sha256': hashlib.sha256(z.read_bytes()).hexdigest()}],
+}, indent=2) + '\n')
+PYEOF
+
+# --- validate the zip the way openwrt-tools' inspect_package does ---
+# (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
+# payloads, OpenWrt-Installer.py, and RELEASE.json image_version.)
+python3 - "$ARCHIVE" <<'PYEOF'
+import hashlib, json, re, sys, zipfile
+archive = sys.argv[1]
+with zipfile.ZipFile(archive) as z:
+    names = z.namelist()
+    assert z.testzip() is None, 'zip CRC failure'
+    assert len(names) == len(set(names)), 'duplicate zip entries'
+    for req in ('files/device-profile.json', 'files/SHA256SUMS',
+                'files/boot.img', 'files/openwrt.ext4.gz',
+                'files/ext4-tools.tar', 'OpenWrt-Installer.py'):
+        assert req in names, 'missing in zip: ' + req
+    prof = json.loads(z.read('files/device-profile.json'))
+    assert re.fullmatch(r'[A-Za-z0-9_-]+', prof['profile']), 'bad profile'
+    assert prof['profile'] == 'changxing60', 'profile is not changxing60'
+    assert isinstance(prof['android_models'], list) and prof['android_models'], 'no android_models'
+    rel = json.loads(z.read('files/RELEASE.json'))
+    assert rel['image_version'], 'RELEASE.json has no image_version'
+    manifest = {}
+    for line in z.read('files/SHA256SUMS').decode().splitlines():
+        digest, name = line.split(None, 1)
+        assert name not in manifest, 'duplicate checksum: ' + name
+        manifest[name] = digest
+    # SHA256SUMS covers every file under files/ (entries are relative to
+    # files/); it does not cover OpenWrt-Installer.py or scripts/.
+    expect = {n[6:] for n in names
+              if n.startswith('files/') and not n.endswith('/')
+              and n != 'files/SHA256SUMS'}
+    assert set(manifest) == expect, 'SHA256SUMS does not cover every file'
+    for name, want in manifest.items():
+        h = hashlib.sha256(z.read('files/' + name)).hexdigest()
+        assert h == want, 'checksum mismatch: ' + name
+print('package validated:', archive)
+PYEOF
+unzip -l "$ARCHIVE"
+echo "$PROG: wrote $ARCHIVE"

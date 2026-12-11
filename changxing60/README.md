@@ -123,9 +123,49 @@ diff -u mu300/<path> <6Leokk-or-current-version> > changxing60/patches/<name>.pa
 
 ## Packager (openwrt-tools package)
 
-Not decided yet. The installer needs an e5-layout package
-(`files/device-profile.json` with `profile: "changxing60"`, kernel + rootfs +
-boot material + busybox). Two options: retrofit e5's `tools/build-release.py`,
-or write a small `changxing60/package.sh`. The small packager is preferred
-(smaller, more controllable). This is a separate step; the overlay and the
-CI workflow do not depend on it.
+`changxing60/package.sh` assembles the installer package. It takes the
+already-built pieces (5.4 kernel Image + modules, ImmortalWrt rootfs
+tarball, static busybox, stock dumps) plus the e5 installer bundle files,
+and produces `changxing60-<version>.zip` (+ `.sha256`, `.json`,
+`BUILD-RUN.json`) in the e5 layout openwrt-tools accepts (`adapter=e5`,
+`profile=changxing60`, `kernel=e5-boot-v2`, `layout=e5root-ext4`).
+
+It does NOT build the kernel or rootfs, and it does NOT reimplement e5's
+installer: `OpenWrt-Installer.py` is e5's `flash.py`, copied verbatim from
+the installer bundle input, because openwrt-tools loads it and calls its
+functions (`android_tools`, `push`, `su_checked`, `gz_metadata`, ...).
+Same for `scripts/tools/e5-update.py` (update flow) and the
+`scripts/installer/` helpers.
+
+Inputs (see the script header for the full list):
+- `--kernel`, `--modules`, `--rootfs`, `--busybox`, `--dumps` (stock
+  `boot_a.img` + `misc-head.bin`; missing dumps stop the build, same as
+  the CI gate), `--profile` (default
+  `changxing60/files/device-profile.json`), `--out`.
+- `--installer-bundle`: a flat dir with e5's bundle files (`flash.py`,
+  `boot-slots.py`, `part-two-stage.py`, `storage-api.py`,
+  `boot-control.py`, `storage-lib.sh`, `boot-args.sh`, `gpt-api.py`,
+  `e5-update.py`, `collect-device-files.sh`, `part-write.sh`,
+  `userdata-image.sh`, `android-loop.sh`, `ext4-geometry.sh`). The CI
+  populates it from an e5-linux checkout; the packager only copies them.
+- `--mu300-tree`: the mu300 dir after fetch+overlay (default `mu300`).
+  Supplies `boot/build-boot-image.py`, `boot/init`,
+  `boot/module-order.txt`, `android-vendor/ueventd-perms.sh`, and the
+  `tools/logdw/logdw.c` source (compiled unless `--logdw` is given).
+
+What it builds, in order: `files/boot.img` (via the overlay's
+`boot/build-boot-image.py`, 5.4 Image + modules + ramdisk; also writes
+`boot.json` + `boot-misc-slot-b.bin`), `files/openwrt.ext4.gz` (`mke2fs`
+2048M from the extracted rootfs, `e2fsck`, `gzip -1`),
+`files/ext4-tools.tar` (`e2fsck` + `resize2fs` + musl loader + NEEDED
+libs from the rootfs, plus `ext4-geometry.sh`), then the device files
+(`device-profile.json` minimal: profile + android_models only — the full
+hardware fingerprint profile lives in the overlay, the installer only
+reads these two fields; `RELEASE.json`, `BUILD.json`, `VERSION`,
+`SHA256SUMS` covering every file under `files/`), and finally the zip.
+It validates the zip the way `backend/package.py`'s `inspect_package`
+does (profile, checksums, the three payloads, `OpenWrt-Installer.py`).
+
+Must run as root (or via sudo): `mke2fs -d` and the rootfs chown need it.
+The rootfs must contain `usr/sbin/e2fsck` and `usr/sbin/resize2fs`
+(musl ARM64 ELF), or the ext4-tools step fails with a clear message.

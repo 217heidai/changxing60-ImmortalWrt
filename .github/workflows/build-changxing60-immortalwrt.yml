@@ -254,7 +254,33 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3 gzip tar xz-utils
+          sudo apt-get install -y python3 gzip tar xz-utils e2fsprogs \
+            gcc-aarch64-linux-gnu binutils zip unzip file lz4
+
+      # The installer bundle files are e5's flash.py and its runtime
+      # helpers; openwrt-tools loads OpenWrt-Installer.py (flash.py) and
+      # calls its functions, so the packager copies them verbatim.
+      # Clone e5-linux (shallow, with its installer submodule) and stage
+      # the bundle files flat; package.sh validates the full list.
+      - name: Fetch the e5 installer bundle
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/217heidai/e5-linux.git e5
+          mkdir -p installer-bundle
+          cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
+            e5/openwrt/bundle/part-two-stage.py \
+            e5/openwrt/bundle/collect-device-files.sh \
+            e5/openwrt/bundle/part-write.sh \
+            e5/openwrt/bundle/userdata-image.sh \
+            e5/openwrt/bundle/android-loop.sh \
+            e5/openwrt/bundle/ext4-geometry.sh installer-bundle/
+          cp e5/tools/e5-update.py installer-bundle/
+          cp e5/boot/storage.sh installer-bundle/storage-lib.sh
+          cp e5/boot/boot-args.sh installer-bundle/boot-args.sh
+          cp e5/installer/backend/storage.py installer-bundle/storage-api.py
+          cp e5/installer/backend/gpt.py installer-bundle/gpt-api.py
+          cp e5/installer/backend/boot_image.py installer-bundle/boot-control.py
+          ls installer-bundle/
 
       - name: Download the kernel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -306,11 +332,17 @@ jobs:
             echo "::error::changxing60/package.sh not yet written (packager step, see changxing60/README.md)"
             exit 1
           fi
+          # The packager needs root for mke2fs/chown; it uses sudo itself
+          # for those steps, so run it as the normal user here.
           sh changxing60/package.sh \
             --kernel kmods/Image --modules kmods \
             --rootfs out/changxing60-immortalwrt-*.tar.gz \
             --busybox work/busybox/ext/usr/bin/busybox \
             --dumps dumps/changxing60-stock \
+            --installer-bundle installer-bundle \
+            --mu300-tree mu300 \
+            --profile changxing60/files/device-profile.json \
+            --version "$(date -u +%Y%m%d)-immortalwrt-25.12.2-$(cut -c1-7 mu300-rev.txt)-r${{ github.run_id }}" \
             --out out/releases
           ls -la out/releases/
 
