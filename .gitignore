@@ -1,0 +1,8 @@
+# Fetched at build time, never committed.
+mu300/
+# Build outputs.
+out/
+ci-work/
+# Stock phone dumps (64 MB boot image; GitHub web UI cannot upload it).
+# Add with: git add -f dumps/changxing60-stock/boot_a.img dumps/changxing60-stock/misc-head.bin
+dumps/
