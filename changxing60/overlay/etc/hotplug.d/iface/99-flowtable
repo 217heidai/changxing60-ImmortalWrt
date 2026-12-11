@@ -1,0 +1,15 @@
+#!/bin/sh
+# Rebuild the fw4 flowtable once the interfaces exist (humanxp).
+#
+# fw4 builds the flowtable before wlan0 exists, so the table holds only
+# br-lan/br-wifi. When wlan0 or sipa_eth0 comes up, rebuild it with all five
+# devices via /etc/flowtable-on.sh. Runs in the background: hotplug waits for
+# no one, and the rebuild itself waits up to 30 s for the interfaces.
+[ "$ACTION" = ifup ] || exit 0
+case ${INTERFACE:-} in wlan0|sipa_eth0) ;; *) exit 0 ;; esac
+[ -x /etc/flowtable-on.sh ] || exit 0
+# Only once per boot: the ifup of wlan0 and of sipa_eth0 would each trigger a
+# rebuild. The first run creates the marker; the second sees it and stops.
+[ -e /tmp/flowtable-on.done ] && exit 0
+touch /tmp/flowtable-on.done
+( /etc/flowtable-on.sh >/dev/null 2>&1; logger -t changxing60 "flowtable rebuilt on $INTERFACE ifup" ) </dev/null >/dev/null 2>&1 &
