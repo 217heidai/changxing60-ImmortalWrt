@@ -1,0 +1,337 @@
+name: Build changxing60-ImmortalWrt package
+
+# Builds the changxing60 (ZTE 7552N) ImmortalWrt installer package from source
+# on clean ARM64 runners, reusing mu300-linux's own local-build entry points
+# with the changxing60 overlay applied on top.
+# Manual trigger only. Needs the stock dumps in the repo first (see below).
+#
+# Required inputs that are NOT in this repo and must be added to it:
+#   dumps/changxing60-stock/boot_a.img   (64 MiB stock boot, from the phone backup)
+#   dumps/changxing60-stock/misc-head.bin (4096 bytes, bootloader_control from misc)
+# Without them the package job stops with instructions.
+#
+# Layout (v3 overlay-only repo): this repo holds only the 7552N difference.
+# Each job fetches mu300-linux at the pinned revision (mu300-rev.txt) and
+# applies changxing60/apply-overlay.sh before building. The mu300 tree is
+# never committed here; following upstream is a mu300-rev.txt bump.
+#
+# Split into jobs so a failure resumes by re-running only the failed job
+# (GitHub "Re-run failed jobs"): each job uploads its outputs as artifacts
+# and downstream jobs download them. Docker images do not survive across
+# runners, so the package job recreates what it needs from the artifacts.
+#
+# Packager: the package job runs changxing60/package.sh (not yet written;
+# see changxing60/README.md). Until it exists, the package job fails with a
+# clear message. The kernel and rootfs jobs run independently of it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the finished package as a workflow artifact
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  TZ: CST-8
+  # ImmortalWrt release (mu300-linux default flavour; OpenWrt still builds
+  # with MU300_FLAVOUR=openwrt).
+  MU300_WRT_VER: '25.12.2'
+  MU300_FLAVOUR: immortalwrt
+  # ccache directory for the kernel build (restored by actions/cache below).
+  CCACHE_DIR: ${{ github.workspace }}/ci-work/ccache
+  WORKSPACE: ${{ github.workspace }}/ci-work
+
+jobs:
+  # Vendor 5.4 kernel + static busybox. Uploads the kernel Image, the kernel
+  # modules the rootfs step needs, and the static busybox.
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch mu300-linux at the pinned revision and apply the overlay
+        run: |
+          sh scripts/fetch-mu300.sh
+          sh changxing60/apply-overlay.sh
+          git -C mu300 rev-parse HEAD
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make bc bison flex libssl-dev libelf-dev dwarves \
+            gcc-aarch64-linux-gnu cpio lz4 e2fsprogs binutils python3 \
+            gzip tar xz-utils ccache docker.io
+          sudo usermod -aG docker "$USER" || true
+
+      - name: Restore the kernel ccache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ci-work/ccache
+          key: ccache-kernel-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          # Save the cache even when the run fails, so the next run reuses
+          # the kernels that did compile instead of starting cold again.
+          save-always: true
+          restore-keys: |
+            ccache-kernel-${{ runner.os }}-
+
+      - name: Build a static ARM64 busybox
+        run: |
+          mkdir -p work/busybox/ext/usr/bin
+          curl -fsSL -o /tmp/busybox.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          tar -xjf /tmp/busybox.tar.bz2 -C /tmp
+          cd /tmp/busybox-1.36.1
+          make defconfig
+          sed -i 's/# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          # tc references the CBQ qdisc (TCA_CBQ_*), removed from Linux 6.8
+          # headers; the boot/flash flow never uses tc, so drop the applet.
+          sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+          # The installer probes the staged busybox with PATH cleared and
+          # calls its sha256sum as a bare applet name; that needs the
+          # standalone shell, which defconfig leaves off (default n), or
+          # the install fails with "sh: sha256sum: not found"
+          # (217heidai/e5-linux issue #8).
+          sed -i 's/# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' .config
+          make -j4 CROSS_COMPILE=aarch64-linux-gnu-
+          cp busybox "$GITHUB_WORKSPACE/work/busybox/ext/usr/bin/busybox"
+          file "$GITHUB_WORKSPACE/work/busybox/ext/usr/bin/busybox"
+
+      - name: Build the vendor 5.4 kernel
+        run: |
+          cd mu300
+          # build-all.sh downloads the pinned ZTE 5.4 kernel source and the
+          # realme modules, builds the Docker image, and runs build-linux.sh
+          # (changxing60 fragment) + build-wlan.sh + build-display.sh.
+          # Outputs: out/Image, out/modules/*.ko, out/modules.builtin*.
+          sh kernel/build-all.sh
+          ls -la out/Image out/modules/ | head -20
+
+      - name: Stage the kernel modules for the rootfs job
+        run: |
+          mkdir -p kmods
+          cp mu300/out/modules/*.ko kmods/ 2>/dev/null || true
+          cp mu300/out/modules.builtin* kmods/ 2>/dev/null || true
+          cp mu300/out/Image kmods/Image
+          n=$(find kmods -name '*.ko' | wc -l)
+          [ "$n" -gt 0 ] || { echo "no kernel modules staged" >&2; exit 1; }
+          echo "staged $n modules"
+
+      - name: Upload the kernel and modules
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-kernel
+          path: |
+            kmods
+            mu300/out/Image
+          if-no-files-found: error
+
+      - name: Upload the static busybox
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-busybox
+          path: work/busybox/ext/usr/bin/busybox
+          if-no-files-found: error
+
+      - name: Upload intermediate build outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-intermediates-kernel-${{ github.run_id }}
+          path: |
+            mu300/out/
+            mu300/kernel/merge.log
+            mu300/kernel/fragment-rejected.txt
+          if-no-files-found: ignore
+
+  # ImmortalWrt rootfs (official rootfs tarball + changxing60 overlay +
+  # patches). Downloads the kernel modules and busybox from the kernel job.
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    needs: [kernel]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch mu300-linux at the pinned revision and apply the overlay
+        run: |
+          sh scripts/fetch-mu300.sh
+          sh changxing60/apply-overlay.sh
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu cpio lz4 e2fsprogs binutils python3 \
+            gzip tar xz-utils docker.io
+          sudo usermod -aG docker "$USER" || true
+
+      - name: Download the kernel modules
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changxing60-kernel
+          path: kmods
+
+      - name: Download the static busybox
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changxing60-busybox
+          path: work/busybox/ext/usr/bin
+
+      # download-artifact v4 drops the executable bit (all files land 644);
+      # build-rootfs.sh requires an executable busybox. Restore it here.
+      - name: Restore the static busybox executable bit
+        run: |
+          chmod +x work/busybox/ext/usr/bin/busybox
+          ls -l work/busybox/ext/usr/bin/busybox
+
+      - name: Stage the rootfs build inputs
+        run: |
+          # build-rootfs.sh reads the kernel modules from out/modules and
+          # the busybox from the inputs dir. Stage them where it expects.
+          mkdir -p mu300/out/modules
+          cp kmods/*.ko mu300/out/modules/
+          cp kmods/modules.builtin* mu300/out/ 2>/dev/null || true
+          mkdir -p work/inputs
+          cp work/busybox/ext/usr/bin/busybox work/inputs/busybox
+          ls mu300/out/modules/ | head -5
+
+      - name: Build the ImmortalWrt rootfs
+        run: |
+          cd mu300
+          # The overlay's build-rootfs.sh defaults to ImmortalWrt 25.12.2
+          # (MU300_FLAVOUR=immortalwrt). It downloads the official rootfs
+          # tarball, verifies the usign signature, applies the fw4/wifi
+          # patches, and layers the changxing60 overlay on top.
+          MU300_FLAVOUR=immortalwrt CHANGXING60_INPUTS="$GITHUB_WORKSPACE/work/inputs" \
+            openwrt/build-rootfs.sh "$GITHUB_WORKSPACE/out/changxing60-immortalwrt-$MU300_WRT_VER-rootfs.tar.gz"
+          ls -la "$GITHUB_WORKSPACE/out/"
+
+      - name: Upload the rootfs tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-rootfs
+          path: out/changxing60-immortalwrt-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload intermediate build outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-intermediates-rootfs-${{ github.run_id }}
+          path: |
+            out/
+            mu300/openwrt/
+          if-no-files-found: ignore
+
+  # Assemble and publish the openwrt-tools installer package. Downloads the
+  # kernel, rootfs and busybox; the packager is changxing60/package.sh.
+  package:
+    runs-on: ubuntu-24.04-arm
+    needs: [kernel, rootfs]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch mu300-linux at the pinned revision and apply the overlay
+        run: |
+          sh scripts/fetch-mu300.sh
+          sh changxing60/apply-overlay.sh
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 gzip tar xz-utils
+
+      - name: Download the kernel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changxing60-kernel
+          path: kmods
+
+      - name: Download the rootfs tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changxing60-rootfs
+          path: out
+
+      - name: Download the static busybox
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: changxing60-busybox
+          path: work/busybox/ext/usr/bin
+
+      # download-artifact v4 drops the executable bit (all files land 644);
+      # the packager expects an executable busybox. Restore it here.
+      - name: Restore the static busybox executable bit
+        run: |
+          chmod +x work/busybox/ext/usr/bin/busybox
+          ls -l work/busybox/ext/usr/bin/busybox
+
+      - name: Check the stock dumps
+        id: dumps
+        run: |
+          if [ -f dumps/changxing60-stock/boot_a.img ] && [ -f dumps/changxing60-stock/misc-head.bin ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            ls -la dumps/changxing60-stock/
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Missing stock dumps. Add to this repo and re-run:"
+            echo "::error::  dumps/changxing60-stock/boot_a.img (64 MiB stock boot from the phone backup)"
+            echo "::error::  dumps/changxing60-stock/misc-head.bin (4096 bytes, bootloader_control at 0x800 in misc)"
+            exit 1
+          fi
+
+      - name: Assemble the changxing60 package
+        if: steps.dumps.outputs.present == 'true'
+        run: |
+          # The packager emits the e5-layout openwrt-tools package
+          # (files/device-profile.json with profile changxing60, kernel +
+          # rootfs + boot material + busybox). It is the one piece not yet
+          # written; see changxing60/README.md ("Packager").
+          if [ ! -f changxing60/package.sh ]; then
+            echo "::error::changxing60/package.sh not yet written (packager step, see changxing60/README.md)"
+            exit 1
+          fi
+          sh changxing60/package.sh \
+            --kernel kmods/Image --modules kmods \
+            --rootfs out/changxing60-immortalwrt-*.tar.gz \
+            --busybox work/busybox/ext/usr/bin/busybox \
+            --dumps dumps/changxing60-stock \
+            --out out/releases
+          ls -la out/releases/
+
+      - name: Upload the finished package
+        if: steps.dumps.outputs.present == 'true' && inputs.publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-package-${{ github.run_id }}
+          path: |
+            out/releases/*/changxing60-*.zip
+            out/releases/*/changxing60-*.zip.sha256
+            out/releases/*/changxing60-*.json
+            out/releases/*/BUILD-RUN.json
+          if-no-files-found: error
+
+      - name: Upload intermediate build outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-intermediates-package-${{ github.run_id }}
+          path: |
+            out/
+            kmods/
+          if-no-files-found: ignore
