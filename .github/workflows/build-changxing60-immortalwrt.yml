@@ -67,7 +67,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y make bc bison flex libssl-dev libelf-dev dwarves \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio lz4 e2fsprogs \
-            binutils python3 gzip tar xz-utils docker.io
+            binutils python3 gzip tar xz-utils
+          # Do NOT install docker.io: the runner already ships Docker, and
+          # docker.io's containerd.io conflicts with the runner's
+          # pre-installed containerd (run #1 failed on this, exit 100).
+          # Just verify the pre-installed Docker works.
+          docker --version
           sudo usermod -aG docker "$USER" || true
 
       # The kernel build is incremental inside the Docker volume mu300-kernel
@@ -252,7 +257,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y make bc bison flex libssl-dev libelf-dev \
             gcc-aarch64-linux-gnu cpio lz4 e2fsprogs binutils python3 \
-            gzip tar xz-utils docker.io
+            gzip tar xz-utils
+          # Do NOT install docker.io: the runner already ships Docker, and
+          # docker.io's containerd.io conflicts with the runner's
+          # pre-installed containerd (run #1 failed on this, exit 100).
+          docker --version
           sudo usermod -aG docker "$USER" || true
 
       - name: Download the kernel modules
