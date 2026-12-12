@@ -299,7 +299,7 @@ PYEOF
 
 # --- zip + sidecars ---
 mkdir -p "$OUTDIR"
-ARCHIVE="$OUTDIR/$PKGNAME.zip"
+ARCHIVE="$(cd "$OUTDIR" && pwd)/$PKGNAME.zip"
 (cd "$STAGE" && zip -q -r "$ARCHIVE" .)
 [ -f "$ARCHIVE" ] || die "zip failed: $ARCHIVE"
 (cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
