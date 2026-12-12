@@ -275,12 +275,32 @@ pick_root() {
     done
 }
 mkdir -p /disk
-rootloop=$(losetup -f 2>/run/rootmount.err)
-if [ -n "$rootloop" ] && losetup -o $ROOT_OFFSET "$rootloop" /dev/$rootdisk 2>>/run/rootmount.err \
+# openwrt-tools installs (small userdata shrink) put OpenWrt in its own e5root
+# GPT partition, rootfs at the filesystem root; prefer it. The fixed-offset
+# changxing60root region below stays as the legacy fallback.
+rootdir=
+for u in /sys/class/block/*/uevent; do
+    grep -qx PARTNAME=e5root "$u" 2>/dev/null || continue
+    rootloop=/dev/$(basename "$(dirname "$u")")
+    if [ -b "$rootloop" ] && mount -t ext4 -o noatime "$rootloop" /disk 2>>/run/rootmount.err; then
+        rootdir=$(pick_root)
+        [ -n "$rootdir" ] || { has_init /disk && rootdir=/disk; }
+    fi
+    if [ -n "$rootdir" ]; then
+        log "stage=e5root-root dev=$rootloop root=$rootdir"
+    else
+        log "stage=e5root-unusable dev=$rootloop"
+        umount /disk 2>/dev/null
+        rootloop=
+    fi
+    break
+done
+[ -n "$rootdir" ] || rootloop=$(losetup -f 2>>/run/rootmount.err)
+if [ -n "$rootdir" ] || { [ -n "$rootloop" ] && losetup -o $ROOT_OFFSET "$rootloop" /dev/$rootdisk 2>>/run/rootmount.err \
    && [ "$(cat /sys/block/${rootloop#/dev/}/loop/offset)" = "$ROOT_OFFSET" ] \
    && [ "$(dd if="$rootloop" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' ')" = 53ef ] \
    && mount -t ext4 -o noatime "$rootloop" /disk 2>>/run/rootmount.err \
-   && rootdir=$(pick_root) && [ -n "$rootdir" ]; then
+   && rootdir=$(pick_root) && [ -n "$rootdir" ]; }; then
     if [ "$rootdir" = /disk ]; then
         mount --move /disk /newroot
     else
