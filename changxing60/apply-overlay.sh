@@ -6,14 +6,20 @@
 # Idempotent for the copy and delete steps. Patches are applied once; a second
 # run detects they are already applied and skips them.
 set -eu
+
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 OVL=$TOP/changxing60
 WORK=$TOP/mu300
-
 [ -d "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
 
 # 1. Copy overlay files into the mu300 tree (overwrites same-path files, adds new ones).
 cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
+
+# Overlay scripts edited through the GitHub API lose their executable bit
+# (stored 100644), so the cp above can overwrite mu300's executable script
+# with a non-executable one and direct invocation fails (run #19:
+# openwrt/build-rootfs.sh Permission denied). Restore +x on all scripts.
+find "$WORK" -name '*.sh' -exec chmod +x {} +
 
 # 2. Apply unified-diff patches. A patch that does not apply cleanly stops the
 # build: it means upstream changed the same lines, and the change needs review
