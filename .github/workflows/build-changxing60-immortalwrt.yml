@@ -401,6 +401,15 @@ jobs:
           cp e5/installer/backend/storage.py installer-bundle/storage-api.py
           cp e5/installer/backend/gpt.py installer-bundle/gpt-api.py
           cp e5/installer/backend/boot_image.py installer-bundle/boot-control.py
+          cp e5/tools/android-bootchain.sh installer-bundle/
+          cp e5/tools/sprd-bt-config.py installer-bundle/
+          cp e5/tools/vbc-profile/vbc-profile.py installer-bundle/
+          cp e5/openwrt/bundle/android-tf.sh installer-bundle/
+          cp e5/openwrt/device-flash-boot.sh installer-bundle/
+          cp e5/openwrt/luci-app-t551m/root/usr/lib/e5/nv_persistence.py installer-bundle/nv-persistence.py
+          cp e5/boot/storage.sh installer-bundle/storage.sh
+          # changxing60 is UFS: flash.py requires the static identity helper.
+          python3 e5/tools/build-ufs-id.py --out installer-bundle/e5-ufs-id
           ls installer-bundle/
 
       - name: Download the kernel
