@@ -172,7 +172,9 @@ apk_retry add wpad-basic-mbedtls wifi-scripts iwinfo wireless-regdb iw bash ip-f
 # ethtool and strace are the two that were actually missed (this rootfs had neither); the rest are
 # the usual reach-for-it tools. apk still works on the device (repositories.d/distfeeds.list), but
 # use "apk add <pkg>" only: "apk upgrade" would pull the armsr 6.12 kernel package at this rootfs.
-apk_retry add ethtool strace lsof iperf3 mtr socat drill usbutils htop iftop nload openssl-util >/dev/null
+# resize2fs is its own OpenWrt package (base ships e2fsck only); package.sh
+# copies usr/sbin/{e2fsck,resize2fs} out of the rootfs into ext4-tools.tar.
+apk_retry add ethtool strace lsof iperf3 mtr socat drill usbutils htop iftop nload openssl-util resize2fs >/dev/null
 # No interpreter, no python3 -- that has cost time twice now (a one-off check with no way to run it).
 apk_retry add python3-light >/dev/null
 # Call audio needs libasound.so.2 for the PCM half of the voice path (changxing60-voice-audio),

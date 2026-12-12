@@ -130,8 +130,6 @@ done
 PKGNAME="changxing60-$VERSION"
 OUTDIR="$OUT/$VERSION"
 WORK=$(mktemp -d)
-# Cleanup needs sudo too: the rootfs tree is chowned to root:root below,
-# so a plain rm cannot delete it and would fail the whole step.
 trap '$SUDO rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/pkg"
 mkdir -p "$STAGE/files" "$STAGE/scripts/installer" "$STAGE/scripts/tools"
