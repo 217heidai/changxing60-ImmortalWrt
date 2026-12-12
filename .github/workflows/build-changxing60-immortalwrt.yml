@@ -6,8 +6,8 @@ name: Build changxing60-ImmortalWrt package
 # Manual trigger only. Needs the stock dumps in the repo first (see below).
 #
 # Required inputs that are NOT in this repo and must be added to it:
-#   dumps/changxing60-stock/boot_a.img   (64 MiB stock boot, from the phone backup)
-#   dumps/changxing60-stock/misc-head.bin (4096 bytes, bootloader_control from misc)
+#   dumps/changxing60-stock/boot_a.bin  (64 MiB stock boot, from the phone backup)
+#   dumps/changxing60-stock/misc.bin    (stock misc partition; first 4096 bytes used)
 # Without them the package job stops with instructions.
 #
 # Layout (v3 overlay-only repo): this repo holds only the 7552N difference.
@@ -442,14 +442,24 @@ jobs:
       - name: Check the stock dumps
         id: dumps
         run: |
-          if [ -f dumps/changxing60-stock/boot_a.img ] && [ -f dumps/changxing60-stock/misc-head.bin ]; then
+          D=dumps/changxing60-stock
+          # Accept the raw phone-backup files and derive what the packager
+          # needs: boot_a.img is boot_a.bin renamed; misc-head.bin is the
+          # first 4096 bytes of misc.bin (bootloader_control at 0x800).
+          if [ ! -f "$D/boot_a.img" ] && [ -f "$D/boot_a.bin" ]; then
+            cp "$D/boot_a.bin" "$D/boot_a.img"
+          fi
+          if [ ! -f "$D/misc-head.bin" ] && [ -f "$D/misc.bin" ]; then
+            dd if="$D/misc.bin" of="$D/misc-head.bin" bs=4096 count=1 status=none
+          fi
+          if [ -f "$D/boot_a.img" ] && [ -f "$D/misc-head.bin" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
-            ls -la dumps/changxing60-stock/
+            ls -la "$D/"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::error::Missing stock dumps. Add to this repo and re-run:"
-            echo "::error::  dumps/changxing60-stock/boot_a.img (64 MiB stock boot from the phone backup)"
-            echo "::error::  dumps/changxing60-stock/misc-head.bin (4096 bytes, bootloader_control at 0x800 in misc)"
+            echo "::error::  dumps/changxing60-stock/boot_a.bin (64 MiB stock boot from the phone backup)"
+            echo "::error::  dumps/changxing60-stock/misc.bin (stock misc partition from the phone backup)"
             exit 1
           fi
 
