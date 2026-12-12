@@ -1,0 +1,7 @@
+diff --git a/kernel/build-all.sh b/kernel/build-all.sh
+index 10df3c6..160e85c 100755
+--- a/kernel/build-all.sh
++++ b/kernel/build-all.sh
+@@ -31 +31 @@ cp -R "$TOP/kernel/." "$W/"
+-cp "$TOP/kernel/f50-stock-B09.config" "$W/device.config"
++# changxing60: keep the overlay device.config (7552N); do not reset it to the F50 stock config
