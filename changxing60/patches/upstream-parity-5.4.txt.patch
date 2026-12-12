@@ -1,13 +1,30 @@
 diff --git a/upstream/parity-5.4.txt b/upstream/parity-5.4.txt
-index 3475e6a..0ed295e 100644
+index 3475e6a..ad7ef64 100644
 --- a/upstream/parity-5.4.txt
 +++ b/upstream/parity-5.4.txt
-@@ -230 +230 @@ extra sprd_drm missing group:display boards:f50,u30air,v50 # Unisoc DRM (DPU1 +
+@@ -96 +95,0 @@ builtin usb_f_serial ok cfg:USB_CONFIGFS_SERIAL
+-builtin usb_f_ecm_subset ok cfg:USB_CONFIGFS_ECM_SUBSET
+@@ -230 +229 @@ extra sprd_drm missing group:display boards:f50,u30air,v50 # Unisoc DRM (DPU1 +
 -extra mu300_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
 +extra changxing60_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
-@@ -263,0 +264,5 @@ builtin rpmsg_core na # as rpmsg_char
+@@ -241 +239,0 @@ builtin videobuf2_dma_contig na # V4L2 buffers for SoC camera/codec drivers; nei
+-builtin of_touchscreen na # touchscreen helpers; no touchscreen
+@@ -263,0 +262,5 @@ builtin rpmsg_core na # as rpmsg_char
 +builtin sch_fq na # upstream fq qdisc; mainline has NET_SCH_FQ, not enabled in mu300's mainline build
 +builtin tcp_bbr na # upstream BBR congestion control; mainline has TCP_CONG_BBR, not enabled in mu300's mainline build
 +module tcp_bic na # upstream BIC congestion control; mainline has TCP_CONG_BIC, not enabled in mu300's mainline build
 +module tcp_htcp na # upstream H-TCP congestion control; mainline has TCP_CONG_HTCP, not enabled in mu300's mainline build
 +module tcp_westwood na # upstream Westwood congestion control; mainline has TCP_CONG_WESTWOOD, not enabled in mu300's mainline build
+@@ -289 +292,9 @@ module zte_stats_info na # ZTE's usage statistics for Android; not loaded on 5.4
+-builtin board_state ok = cfg:ZTE_BOARD_STATE # ZTE's board state: /dev/zte_board_state, /proc/driver/board_id (upstream/port/drivers/misc/board_state.c)
++module zlog_common_dlkm na # ZTE Android log common module (7552N phone); no Android log service on Linux
++module zlog_exception_dlkm na # ZTE Android exception log module (7552N); as zlog_common_dlkm
++module zlog_test_dlkm na # ZTE Android log test module (7552N); as zlog_common_dlkm
++module zte_tpd na # ZTE touch panel driver for the 7552N phone screen; mu300 mainline has no phone display/touch
++module zte_lcdbl_vsp_vsn na # ZTE LCD backlight (VSP/VSN) for the 7552N phone screen; as zte_tpd
++module lcd_state_notify na # display state notifications for the 7552N phone screen; as zte_tpd
++module sensorhub na # the 7552N phone sensor hub for Android sensor HAL; no sensor HAL on Linux
++module ion_cma_heap na # ION CMA heap (7552N); ION became dma-buf heaps upstream, no ION user on Linux
++module ion_ipc_trusty na # ION heap shared with Trusty (7552N); as ion_cma_heap
+@@ -291 +301,0 @@ module zte_sar na boards:f50,u30air # the AW9610x SAR sensor at i2c-2 0x12 is no
+-module zte_sar_stk ok = bind:i2c/stk501xx_sar # the U30 Air's STK501xx SAR sensor (i2c-2 0x28): ZTE's driver as an out-of-tree module, upstream/modules/zte_sar_stk
