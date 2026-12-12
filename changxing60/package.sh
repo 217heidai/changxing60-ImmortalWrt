@@ -104,7 +104,9 @@ need_file "$MU300_TREE/android-vendor/ueventd-perms.sh"
 # The packager copies them verbatim; it never edits them.
 for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py \
     storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh \
-    part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh; do
+    part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh \
+    android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
+    device-flash-boot.sh e5-ufs-id sprd-bt-config.py vbc-profile.py; do
     need_file "$INSTALLER_BUNDLE/$f"
 done
 
@@ -228,6 +230,46 @@ for p in sorted(stage.rglob('*')):
 PYEOF
 tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/ext4-tools.tar" -C "$EXT" .
 
+# --- install-lock-tools.tar (flock addon, same format as e5's lock_addon) ---
+# part-write.sh extracts this over the ext4-tools stage and verifies
+# INSTALL-LOCK-SHA256SUMS; only files not already in ext4-tools.tar ship.
+LOCK="$WORK/install-lock-tools"
+mkdir -p "$LOCK"
+pending="usr/bin/flock"
+lockseen=""
+while [ -n "$pending" ]; do
+    set -- $pending; pending=""
+    for name in "$@"; do
+        case " $lockseen " in *" $name "*) continue;; esac
+        lockseen="$lockseen $name"
+        src="$ROOT/$name"
+        [ -f "$src" ] || die "install-lock-tools: $name not in rootfs (need flock in the image)"
+        head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
+            die "install-lock-tools: $name is not an ARM64 ELF"
+        case " $seen " in
+            *" $name "*) ;;  # already in ext4-tools.tar, identical bytes
+            *) mkdir -p "$LOCK/$(dirname "$name")"
+               cp "$src" "$LOCK/$name"; chmod 755 "$LOCK/$name";;
+        esac
+        for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
+            for d in lib usr/lib; do
+                if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
+            done
+        done
+    done
+done
+[ -f "$LOCK/usr/bin/flock" ] || die "install-lock-tools: flock missing from addon"
+python3 - "$LOCK" <<'PYEOF2'
+import hashlib, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+hashes = {p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+          for p in sorted(stage.rglob('*')) if p.is_file()}
+(stage / 'INSTALL-LOCK-SHA256SUMS').write_text(
+    ''.join(v + '  ' + k + '\n' for k, v in sorted(hashes.items())))
+PYEOF2
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/install-lock-tools.tar" -C "$LOCK" .
+
 # --- installer bundle files (copied verbatim, never edited) ---
 cp "$INSTALLER_BUNDLE/flash.py" "$STAGE/OpenWrt-Installer.py"
 chmod 755 "$STAGE/OpenWrt-Installer.py"
@@ -238,9 +280,14 @@ for f in storage-lib.sh boot-args.sh gpt-api.py; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/scripts/installer/$f"
 done
 cp "$INSTALLER_BUNDLE/e5-update.py" "$STAGE/scripts/tools/e5-update.py"
-for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh; do
+for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh \
+    android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
+    device-flash-boot.sh e5-ufs-id; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/files/$f"; chmod 755 "$STAGE/files/$f"
 done
+cp "$INSTALLER_BUNDLE/sprd-bt-config.py" "$STAGE/scripts/tools/sprd-bt-config.py"
+mkdir -p "$STAGE/scripts/tools/vbc-profile"
+cp "$INSTALLER_BUNDLE/vbc-profile.py" "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"
 
 # --- device files ---
 cp "$BUSYBOX" "$STAGE/files/busybox"; chmod 755 "$STAGE/files/busybox"
@@ -293,9 +340,11 @@ info = dict(release, boot_sha256=boot.get('sha256'),
 (files / 'BUILD.json').write_text(json.dumps(info, indent=2) + '\n')
 PYEOF
 
-# --- SHA256SUMS: every file under files/ except SHA256SUMS itself ---
-(cd "$STAGE/files" && find . -type f ! -name SHA256SUMS -print0 | sort -z | \
-    xargs -0 sha256sum | sed 's| \./|  |' | sort -k2 > SHA256SUMS)
+# --- SHA256SUMS: package-root-relative paths, every file except itself ---
+# openwrt-tools' inspect_package and flash.py's check_package both resolve
+# entries against the package root (files/boot.img, scripts/..., ...).
+(cd "$STAGE" && find . -type f ! -path ./files/SHA256SUMS -print0 | sort -z | \
+    xargs -0 sha256sum | sed 's| \./|  |' | sort -k2 > files/SHA256SUMS)
 
 # --- zip + sidecars ---
 mkdir -p "$OUTDIR"
@@ -330,8 +379,20 @@ with zipfile.ZipFile(archive) as z:
     assert len(names) == len(set(names)), 'duplicate zip entries'
     for req in ('files/device-profile.json', 'files/SHA256SUMS',
                 'files/boot.img', 'files/openwrt.ext4.gz',
-                'files/ext4-tools.tar', 'OpenWrt-Installer.py'):
+                'files/ext4-tools.tar', 'files/install-lock-tools.tar',
+                'files/e5-ufs-id', 'files/android-bootchain.sh',
+                'files/nv-persistence.py', 'OpenWrt-Installer.py'):
         assert req in names, 'missing in zip: ' + req
+    sums = {}
+    for line in z.read('files/SHA256SUMS').decode().splitlines():
+        digest, name = line.split(None, 1)
+        sums[name.strip()] = digest
+    for name, digest in sums.items():
+        assert name in names, 'SHA256SUMS entry not in zip: ' + name
+        assert hashlib.sha256(z.read(name)).hexdigest() == digest, 'SHA256SUMS mismatch: ' + name
+    for name in names:
+        if not name.endswith('/'):
+            assert name == 'files/SHA256SUMS' or name in sums, 'file not in SHA256SUMS: ' + name
     prof = json.loads(z.read('files/device-profile.json'))
     assert re.fullmatch(r'[A-Za-z0-9_-]+', prof['profile']), 'bad profile'
     assert prof['profile'] == 'changxing60', 'profile is not changxing60'
