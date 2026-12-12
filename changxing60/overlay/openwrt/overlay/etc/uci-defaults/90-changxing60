@@ -23,9 +23,9 @@ uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/
 uci -q batch <<UCI
 set system.@system[0].hostname='changxing60'
 set system.@system[0].description='Changxing 60 (ZTE 7552N) - OpenWrt'
-set system.@system[0].zonename='Europe/Istanbul'
-set system.@system[0].timezone='<+03>-3'
-set network.lan.ipaddr='192.168.77.1'
+set system.@system[0].zonename='Asia/Shanghai'
+set system.@system[0].timezone='CST-8'
+set network.lan.ipaddr='192.168.9.1'
 set network.lan.netmask='255.255.255.0'
 delete network.wan6
 set network.wan=interface
@@ -40,6 +40,27 @@ if [ -n "$dev" ]; then
 fi
 uci commit system
 uci commit network
+# openwrt-tools first-boot bridge: installer writes hotspot SSID/key, APN and
+# default-boot into etc/e5/install.conf + etc/e5linux/default-boot (e5
+# conventions); translate into hotspot.conf / APN / etc/changxing60/default-boot.
+if [ -f /etc/e5/install.conf ]; then
+    e5conf() { sed -n "s/^$1='\(.*\)'$/\1/p" /etc/e5/install.conf | head -1; }
+    mkdir -p /etc/changxing60
+    {
+        echo "SSID=$(e5conf E5_WIFI_SSID)"
+        echo "PSK=$(e5conf E5_WIFI_KEY)"
+        echo "CHANNEL=$(e5conf E5_WIFI_CHANNEL)"
+        echo "COUNTRY=CN"
+    } > /etc/changxing60/hotspot.conf
+    chmod 600 /etc/changxing60/hotspot.conf
+    apn=$(e5conf E5_APN)
+    [ -n "$apn" ] && { uci -q set network.wan.apn="$apn"; uci commit network; }
+fi
+if [ "$(cat /etc/e5linux/default-boot 2>/dev/null)" = linux ]; then
+    mkdir -p /etc/changxing60
+    echo linux > /etc/changxing60/default-boot
+fi
+rm -f /etc/e5/part-trial
 # br-lan is now the USB management link only; the hotspot moves to br-wifi/192.168.8.0/24 so the
 # device stops handing the PC on the other end of the cable a default route and a DNS server.
 # net-split holds the whole change (and the reason for it) and is idempotent, so an install made

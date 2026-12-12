@@ -10,7 +10,7 @@
 // runs that script and parses its `state` output rather than touching uci directly, so the page, the terminal
 // and the running dnsmasq can never come to three different conclusions about which mode is in force. The whole
 // reason the switch is safe in both directions is documented in the script; the short version is that
-// 192.168.77.1 stays on-link either way, so nothing here can lock anybody out of the device.
+// 192.168.9.1 stays on-link either way, so nothing here can lock anybody out of the device.
 //
 // `set` waits. It restarts dnsmasq and odhcpd, which takes a couple of seconds -- far inside rpcd's 30 s call
 // limit, and unlike the call page's dials there is no modem to wait 90 s for. A failure is reported as a
@@ -23,7 +23,7 @@ import { popen, readfile } from 'fs';
 
 const USB      = getenv('CHANGXING60_USB_MODE_BIN') || '/opt/changxing60/bin/changxing60-usb-mode';
 const LEASES   = getenv('CHANGXING60_USB_LEASES')   || '/tmp/dhcp.leases';
-const LAN_PFX  = '192.168.77.';
+const LAN_PFX  = '192.168.9.';
 
 function q(s) {
 	return "'" + replace(s, /'/g, "'\\''") + "'";

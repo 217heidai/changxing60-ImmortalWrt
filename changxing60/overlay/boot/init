@@ -177,6 +177,19 @@ log "stage=persist-target dev=${bootb:-none} rootdisk=$rootdisk"
 persist
 (while :; do sleep 15; persist; done) &
 
+# openwrt-tools two-stage install (encrypted userdata): the PC side only arms
+# a device-bound e5.part_prepare request in the boot image; the destructive
+# GPT carve + recovery wipe trigger happens here, in the initramfs, exactly
+# as e5-linux's init does it. No request -> part_prepare returns 0 at once.
+. /etc/boot-args.sh
+. /etc/storage.sh
+. /etc/part-prepare.sh
+if ! part_prepare; then
+    . /etc/part-progress.sh
+    part_fail 'partition preparation stopped; inspect /run/part-carve.log'
+    while :; do sleep 10; done
+fi
+
 hostname changxing60-linux
 # One-line state of the USB chain, written to the persist window: which phys registered,
 # whether the glue's phy device is bound, and what is still deferred.
@@ -310,7 +323,8 @@ if [ -n "$rootdir" ] || { [ -n "$rootloop" ] && losetup -o $ROOT_OFFSET "$rootlo
     fi
     # Default-Linux mode: leave LK's decremented tries (b: tries 1, not successful). Userspace re-arms slot b
     # (tries 2) once the system is up; if it never gets there, LK falls back to Android on the next boot.
-    if [ "$(cat /newroot/etc/changxing60/default-boot 2>/dev/null)" = linux ]; then
+    if [ "$(cat /newroot/etc/changxing60/default-boot 2>/dev/null)" = linux ] || \
+       [ "$(cat /newroot/etc/e5linux/default-boot 2>/dev/null)" = linux ]; then
         log "stage=default-boot-linux (slot a restore skipped)"
     else
         restore_slot_a
@@ -408,11 +422,11 @@ fi
 log "stage=rootfs-unavailable $(cat /run/rootmount.err)"
 diag rootfs-unavailable
 restore_slot_a
-ifconfig usb0 192.168.77.1 netmask 255.255.255.0 up
+ifconfig usb0 192.168.9.1 netmask 255.255.255.0 up
 log "stage=usb0 $(ifconfig usb0 2>&1 | head -1)"
 cat > /etc/udhcpd.conf <<'EOF'
-start 192.168.77.2
-end 192.168.77.9
+start 192.168.9.2
+end 192.168.9.9
 interface usb0
 option subnet 255.255.255.0
 option lease 600
@@ -421,9 +435,9 @@ pidfile /run/udhcpd.pid
 EOF
 touch /run/udhcpd.leases
 udhcpd /etc/udhcpd.conf
-telnetd -b 192.168.77.1 -p 23 -l /bin/sh
+telnetd -b 192.168.9.1 -p 23 -l /bin/sh
 mkdir -p /run/www
-echo "changxing60 standalone Linux v9 (NCM+ACM): telnet/http 192.168.77.1; serial console ttyGS0; auto reboot to Android after 300s unless /run/stay exists" > /run/www/index.html
+echo "changxing60 standalone Linux v9 (NCM+ACM): telnet/http 192.168.9.1; serial console ttyGS0; auto reboot to Android after 300s unless /run/stay exists" > /run/www/index.html
 # E23: the boot-time daemonized httpd came up BOTH in trial-7 and trial-8 as a socketless
 # 100%-CPU spinner (fd table = 0,1,2 only, no listen socket, poll() busy-looping on
 # POLLNVAL; utime+stime == process lifetime), while telnetd/udhcpd started fine and the
@@ -431,10 +445,10 @@ echo "changxing60 standalone Linux v9 (NCM+ACM): telnet/http 192.168.77.1; seria
 # (daemonize-path race in the init environment); bypass it: run httpd with -f (never
 # daemonizes) inside a respawn loop, plus a 5s listener watchdog that restarts telnetd or
 # kills+respawns httpd if :23/:80 stop LISTENing (state 0A in /proc/net/tcp).
-( while :; do httpd -f -p 192.168.77.1:80 -h /run/www 2>/dev/null; sleep 1; done ) &
+( while :; do httpd -f -p 192.168.9.1:80 -h /run/www 2>/dev/null; sleep 1; done ) &
 ( while :; do
     sleep 5
-    awk '$4=="0A" && $2 ~ /:0017$/{f=1} END{exit !f}' /proc/net/tcp 2>/dev/null || telnetd -b 192.168.77.1 -p 23 -l /bin/sh
+    awk '$4=="0A" && $2 ~ /:0017$/{f=1} END{exit !f}' /proc/net/tcp 2>/dev/null || telnetd -b 192.168.9.1 -p 23 -l /bin/sh
     awk '$4=="0A" && $2 ~ /:0050$/{f=1} END{exit !f}' /proc/net/tcp 2>/dev/null || { killall httpd 2>/dev/null; log "stage=httpd-watchdog-respawn"; }
   done ) &
 # E22 fallback: ACM serial console. Trial-6 proved Windows binds usbser (COM15) and even

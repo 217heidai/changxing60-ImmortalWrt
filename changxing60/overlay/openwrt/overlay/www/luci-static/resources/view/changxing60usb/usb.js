@@ -10,7 +10,7 @@
 // itself: the mode is dhcp.lan's options, that script is the only thing that writes them, and a page with its
 // own opinion of the current mode is a page that shows "share" while the PC's packets go nowhere.
 //
-// Both directions are safe to press. 192.168.77.1 stays on-link whatever the mode and whatever state the PC's
+// Both directions are safe to press. 192.168.9.1 stays on-link whatever the mode and whatever state the PC's
 // routing table is in, so the cable that just switched the mode is also the way back -- which is exactly why
 // this is a page and not a config file somebody edits over ssh.
 
@@ -90,11 +90,11 @@ return view.extend({
 
 		this.modeBox.replaceChildren(
 			btn('manage', _('Management link (default)'),
-				_('The PC gets an address on 192.168.77.0/24 and nothing else — no router, no DNS. It keeps its ' +
+				_('The PC gets an address on 192.168.9.0/24 and nothing else — no router, no DNS. It keeps its ' +
 				  'own uplink. This is the safe state: on Windows a router advertised here becomes a default ' +
 				  'route with a lower metric than the machine\'s real one.')),
 			btn('share', _('Share the connection (tethering)'),
-				_('The PC is also offered 192.168.77.1 as its router and DNS, and an IPv6 address relayed from ' +
+				_('The PC is also offered 192.168.9.1 as its router and DNS, and an IPv6 address relayed from ' +
 				  'the carrier, so it routes through this device. While this is on, the PC\'s internet ' +
 				  'depends on this device\'s cellular WAN.')),
 			E('p', { 'class': 'cbi-map-descr' },
@@ -158,7 +158,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-map-descr' }, _(
 				'The USB cable is this device\'s management link. It can also be its uplink: switch it here and ' +
 				'the PC on the other end of the cable routes through this device\'s cellular connection. ' +
-				'192.168.77.1 stays reachable either way, so this page cannot lock you out.')),
+				'192.168.9.1 stays reachable either way, so this page cannot lock you out.')),
 			this.modeBox,
 			E('h3', {}, _('Current state')),
 			this.statusBox

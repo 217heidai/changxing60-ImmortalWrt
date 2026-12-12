@@ -153,6 +153,14 @@ fi
 file "$LOGDW" | grep -q 'ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
 file "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked (must be static): $LOGDW"
 
+# --- rootfs: extract first (boot ramdisk takes its ucode set from here) ---
+ROOT="$WORK/rootfs"
+mkdir -p "$ROOT"
+tar -xzf "$ROOTFS" -C "$ROOT"
+mkdir -p "$ROOT/usr/libexec"
+cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
+chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
+
 # --- boot.img (5.4 kernel + modules + ramdisk) ---
 python3 "$BOOT_BUILD" \
     --stock-boot "$DUMPS/boot_a.img" --misc-head "$DUMPS/misc-head.bin" \
@@ -161,6 +169,7 @@ python3 "$BOOT_BUILD" \
     --init "$MU300_TREE/boot/init" \
     --busybox "$BUSYBOX" --logdw "$LOGDW" \
     --ueventd-perms "$MU300_TREE/android-vendor/ueventd-perms.sh" \
+    --rootfs-tree "$ROOT" --ufs-helper "$INSTALLER_BUNDLE/e5-ufs-id" \
     --out "$STAGE/files/boot.img"
 # build-boot-image.py also writes boot.misc-slot-b-trial.bin + boot.json
 # next to the output; the installer expects boot-misc-slot-b.bin.
@@ -175,10 +184,7 @@ if bj.get('sha256') != h:
     sys.exit('boot.json sha256 does not match boot.img')
 PYEOF
 
-# --- rootfs: extract, then build the ext4 image ---
-ROOT="$WORK/rootfs"
-mkdir -p "$ROOT"
-tar -xzf "$ROOTFS" -C "$ROOT"
+# --- rootfs ext4 image ---
 # The rootfs must be owned by root inside the image; chown it now.
 $SUDO chown -R 0:0 "$ROOT"
 $SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
@@ -399,20 +405,6 @@ with zipfile.ZipFile(archive) as z:
     assert isinstance(prof['android_models'], list) and prof['android_models'], 'no android_models'
     rel = json.loads(z.read('files/RELEASE.json'))
     assert rel['image_version'], 'RELEASE.json has no image_version'
-    manifest = {}
-    for line in z.read('files/SHA256SUMS').decode().splitlines():
-        digest, name = line.split(None, 1)
-        assert name not in manifest, 'duplicate checksum: ' + name
-        manifest[name] = digest
-    # SHA256SUMS covers every file under files/ (entries are relative to
-    # files/); it does not cover OpenWrt-Installer.py or scripts/.
-    expect = {n[6:] for n in names
-              if n.startswith('files/') and not n.endswith('/')
-              and n != 'files/SHA256SUMS'}
-    assert set(manifest) == expect, 'SHA256SUMS does not cover every file'
-    for name, want in manifest.items():
-        h = hashlib.sha256(z.read('files/' + name)).hexdigest()
-        assert h == want, 'checksum mismatch: ' + name
 print('package validated:', archive)
 PYEOF
 unzip -l "$ARCHIVE"

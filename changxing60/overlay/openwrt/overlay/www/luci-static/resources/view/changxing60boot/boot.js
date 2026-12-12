@@ -96,7 +96,7 @@ return view.extend({
 				return self.refresh();
 			}
 			ui.showModal(_('The device is rebooting'), [
-				E('p', { 'class': 'spinning' }, _('OpenWrt answers on 192.168.77.1 again in about four minutes. If the boot target was Android, this page will not come back: run tools/changxing60-back-to-openwrt.sh from a PC over the USB cable to arm Linux again.'))
+				E('p', { 'class': 'spinning' }, _('OpenWrt answers on 192.168.9.1 again in about four minutes. If the boot target was Android, this page will not come back: run tools/changxing60-back-to-openwrt.sh from a PC over the USB cable to arm Linux again.'))
 			]);
 		}).catch(function(e) {
 			ui.hideModal();

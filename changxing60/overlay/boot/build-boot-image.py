@@ -28,7 +28,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PAGE = 4096
-BOOT_CMDLINE = b'loglevel=5'
+BOOT_CMDLINE = b'loglevel=5 e5.part_v=2'
 MISC_BC_OFFSET = 0x800
 # persistent init log lives at 56 MiB inside boot_b (4 MiB); the image must end before it.
 # path C: kernel 30.5MB + openwrt tarball 14.7MB + ramdisk 7.5MB ≈ 52 MiB body, past the old
@@ -103,6 +103,8 @@ def main():
     ap.add_argument('--ueventd-perms', required=True, type=Path)
     ap.add_argument('--android-subset', type=Path, help='directory produced by android-vendor/extract-subset.sh')
     ap.add_argument('--openwrt-tarball', type=Path, help='OpenWrt rootfs tarball; path C ships it as /openwrt.tar.gz in the ramdisk (extract + switch_root)')
+    ap.add_argument('--rootfs-tree', type=Path, help='extracted OpenWrt rootfs; ucode set for the part-prepare GPT tool is taken from it')
+    ap.add_argument('--ufs-helper', type=Path, help='static e5-ufs-id binary; embedded at usr/libexec/e5-ufs-id for UFS identity')
     ap.add_argument('--out', required=True, type=Path)
     a = ap.parse_args()
 
@@ -121,7 +123,25 @@ def main():
         'etc/misc-bc-slot-b-trial.bin': (slot_b_bc, stat.S_IFREG | 0o644),
         'etc/module-order': (a.module_order.read_bytes(), stat.S_IFREG | 0o644),
     }
-    dirs = {'bin', 'sbin', 'etc', 'proc', 'sys', 'dev', 'run', 'tmp', 'root', 'config', 'linux-modules'}
+    # openwrt-tools two-stage install protocol (vendored from e5-linux boot/):
+    # init sources these to execute an armed e5.part_prepare request.
+    for name in ('boot-args.sh', 'storage.sh', 'part-prepare.sh', 'part-progress.sh'):
+        files['etc/' + name] = ((HERE / name).read_bytes(), stat.S_IFREG | 0o644)
+    files['usr/share/e5-gpt'] = ((HERE / 'e5-gpt').read_bytes(), stat.S_IFREG | 0o755)
+    if a.ufs_helper:
+        files['usr/libexec/e5-ufs-id'] = (a.ufs_helper.read_bytes(), stat.S_IFREG | 0o755)
+    if a.rootfs_tree:
+        names = ['usr/bin/ucode', 'usr/lib/ucode/fs.so', 'lib/ld-musl-aarch64.so.1']
+        names += sorted(str(p.relative_to(a.rootfs_tree)) for p in (a.rootfs_tree / 'lib').glob('libucode.so.*'))
+        names += sorted(str(p.relative_to(a.rootfs_tree)) for p in (a.rootfs_tree / 'lib').glob('libjson-c.so.*'))
+        for name in names:
+            src = a.rootfs_tree / name
+            if not src.is_file():
+                sys.exit(f'rootfs tree missing {name} (ucode set for e5-gpt)')
+            files[name] = (src.read_bytes(), stat.S_IFREG | 0o755)
+        files['lib/libc.so'] = (b'ld-musl-aarch64.so.1', stat.S_IFLNK | 0o777)
+    dirs = {'bin', 'sbin', 'etc', 'proc', 'sys', 'dev', 'run', 'tmp', 'root', 'config', 'linux-modules',
+            'usr', 'usr/bin', 'usr/lib', 'usr/lib/ucode', 'usr/libexec', 'usr/share', 'lib'}
     for name in a.module_order.read_text().split():
         ko = a.modules / name
         if not ko.exists():
