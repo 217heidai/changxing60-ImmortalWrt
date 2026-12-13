@@ -128,6 +128,24 @@ for _p in fw4-sipa-offload fw4-old-kernel-flowtable wifi-scripts-no-dfs wifi-scr
     [ -s "$TOP/openwrt/patches/$_p.patch" ] || { echo "missing $TOP/openwrt/patches/$_p.patch" >&2; exit 1; }
 done
 
+# Device tools built from source in the checkout: screen status page +
+# keyinject + wifimac, the modem daemon, and the Bluetooth init helper.
+# Their build scripts use a host aarch64-linux-gnu-gcc when present (CI
+# installs it) and fall back to the cross docker image otherwise. Build
+# them here, where the optional-input mounts below pick them up, and fail
+# loudly if any is missing -- the opt/optt mounts expand to nothing for an
+# absent file, which is how these silently shipped missing before.
+sh "$TOP/tools/screen/build.sh" >/dev/null
+sh "$TOP/tools/modem/build.sh" >/dev/null
+mkdir -p "$IN/tools/bt-init"
+sh "$TOP/tools/bt-init/build.sh" "$IN/tools/bt-init" >/dev/null
+for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyinject" \
+    "$TOP/tools/screen/out/wifimac" "$TOP/tools/modem/changxing60-modemd" \
+    "$IN/tools/bt-init/changxing60-bt-init"; do
+    [ -x "$_b" ] || { echo "build-rootfs: device tool missing after build: $_b" >&2; exit 1; }
+done
+echo "device tools: screen keyinject wifimac modemd bt-init built"
+
 # shellcheck disable=SC2046
 docker run --rm --platform linux/arm64 \
   -v "$TOP/rootfs/overlay/opt/changxing60":/in/opt-changxing60:ro -v "$TOP/openwrt/overlay":/in/overlay:ro \
@@ -175,6 +193,8 @@ apk_retry add wpad-basic-mbedtls wifi-scripts iwinfo wireless-regdb iw bash ip-f
 # resize2fs is its own OpenWrt package (base ships e2fsck only); package.sh
 # copies usr/sbin/{e2fsck,resize2fs} out of the rootfs into ext4-tools.tar.
 apk_retry add ethtool strace lsof iperf3 mtr socat drill usbutils htop iftop nload openssl-util resize2fs flock >/dev/null
+# btattach for bluetooth-start (BlueZ H4 attach after changxing60-bt-init)
+apk_retry add bluez-utils >/dev/null
 # flock ships as /usr/bin/util-linux-flock; the ALTERNATIVES symlink apk
 # creates is absolute, so it dangles once the rootfs is extracted elsewhere
 # (package.sh cp failed on it, run #25) and on the device layout. Force a

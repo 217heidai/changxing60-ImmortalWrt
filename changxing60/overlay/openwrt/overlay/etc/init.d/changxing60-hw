@@ -7,8 +7,8 @@ boot() {
 	/opt/changxing60/bin/extra-modules >/tmp/changxing60-extra-modules.log 2>&1
 	# Vendor drivers Android loads that the boot set does not carry: CPU crypto offload, USB-Ethernet,
 	# sensor hub, ION/DMA/DVFS glue. Staged from the same 5.4 build as the boot set, so the vermagic
-	# matches; see docs/changxing60/drivers.md. The touchscreen is NOT one of them -- it stays opt-in
-	# through touch-ctl, see the note in that script.
+	# matches; see docs/changxing60/drivers.md. vendor-modules also loads the touchscreen by
+	# default (owner decision 2026-12-13); touch-ctl off keeps it off, see that script.
 	/opt/changxing60/bin/vendor-modules >>/tmp/changxing60-vendor-modules.log 2>&1
 	# charge-fix re-pins the bq2560x registers the vendor probe leaves at POR defaults (ITERM/VREG/
 	# ICHG/IINLIM -- see the charging doc; the chip sat at 960 mA input on USB detection otherwise).

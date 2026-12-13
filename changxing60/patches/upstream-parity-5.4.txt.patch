@@ -29,3 +29,34 @@ index 3475e6a..7a21191 100644
 +module phy_sprd_dummy na # the 7552N DT dummy USB PHY (usb3.usb-phy[0], external module ext-dummy-phy); mu300 boards have no dummy PHY
 @@ -291 +302,0 @@ module zte_sar na boards:f50,u30air # the AW9610x SAR sensor at i2c-2 0x12 is no
 -module zte_sar_stk ok = bind:i2c/stk501xx_sar # the U30 Air's STK501xx SAR sensor (i2c-2 0x28): ZTE's driver as an out-of-tree module, upstream/modules/zte_sar_stk
+@@ -276,0 +280,30 @@
++module sprd_drm missing group:display boards:f50,u30air,v50 # internal panel DRM (DPU0+DSI), kernel/build-internal-display.sh
++module sprd_vpu_pd missing group:display boards:f50,u30air,v50 # genpd provider for sprd,vpu-pd, kernel/build-internal-display.sh
++module audio_mem missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module agdsp_access missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module mcdt_hw_r2p0 missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module saudio missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_card missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_codec_ump9620_power_dev missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_dummy_codec missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_unisoc_dp_codec missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_apipe missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_platform_pcm_routing missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module voice_trigger_node missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_codec_ump9620 missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_codec_ump9620_power missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_tdm missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_vaudio missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module audio_sipc missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module voice_trigger_irq missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_dai missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_pdm_r2p0 missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_vbc_v4 missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_dmaengine_pcm missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module audio_dsp_dump missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module audio_pipe missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_compr_2stage_dma missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_audcp_boot missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module sprd_audcp_dvfs missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_vbc_fe missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh
++module snd_soc_sprd_pa_ucp1301 missing group:sound boards:f50,u30air,v50 # Unisoc ASoC/AGDSP set, kernel/build-audio.sh

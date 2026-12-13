@@ -1,5 +1,5 @@
 #!/bin/sh
-# Touchscreen, on demand. DEFAULT IS OFF, and nothing loads it behind your back.
+# Touchscreen. DEFAULT IS ON at boot (owner decision 2026-12-13).
 #
 # The panel and the digitizer are separate stacks: the picture is sprd-drm (DPU0 + DSI, see
 # display-modules) and this is the SPI controller, the ZTE touch framework and the axs15205
@@ -8,12 +8,13 @@
 # firmware is compiled into the kernel (CONFIG_EXTRA_FIRMWARE), so the only missing pieces are the
 # three modules staged in /lib/modules/$(uname -r) next to the boot set.
 #
-# That is why this is a script and not a line in an init script: the digitizer on this unit
-# misbehaves and its owner asked for touch to stay off, so turning it on is a deliberate act.
+# History: the digitizer on this unit was reported misbehaving and touch used to be opt-in
+# (default off, `touch-ctl on --persist` to enable). The owner reversed that on 2026-12-13:
+# vendor-modules loads it on every boot unless the flag says off.
 #
-#   touch-ctl on              load it now (until the next boot)
-#   touch-ctl on --persist    load it now and on every boot (/etc/changxing60/touch=on)
-#   touch-ctl off             unload it and clear the flag
+#   touch-ctl on              load it now and clear any off flag (default at boot)
+#   touch-ctl on --persist    same as on (kept for compatibility)
+#   touch-ctl off             unload it and keep it off across boots (flag=off)
 #   touch-ctl status          what is loaded, and what the input layer sees
 #
 # If the panel flickers or the pointer jumps while this is on, `touch-ctl off` puts it back without a
@@ -28,11 +29,8 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 
 case "${1:-status}" in
 on)
-	if [ "${2:-}" = --persist ]; then
-		mkdir -p /etc/changxing60
-		echo on > $FLAG
-		echo "touch will also be loaded on every boot ($FLAG=on)"
-	fi
+	mkdir -p /etc/changxing60
+	echo on > $FLAG
 	for m in $LOAD; do
 		if [ ! -f "$MODDIR/$m.ko" ]; then
 			echo "MISSING $m.ko in $MODDIR"
@@ -66,14 +64,15 @@ off)
 		rmmod "$m" 2>/tmp/changxing60-touch-$m.err && echo "unloaded $m" || \
 			echo "FAILED to unload $m: $(cat /tmp/changxing60-touch-$m.err)"
 	done
-	rm -f $FLAG
-	echo "touch off (flag cleared)"
+	mkdir -p /etc/changxing60
+	echo off > $FLAG
+	echo "touch off (flag=off, stays off at boot)"
 	;;
 status)
 	for m in $LOAD; do
 		loaded "$m" && echo "loaded     $m" || echo "not loaded $m"
 	done
-	echo "flag: $([ -e "$FLAG" ] && cat $FLAG || echo 'none (off at boot)')"
+	echo "flag: $([ -e "$FLAG" ] && cat $FLAG || echo 'none (on at boot, the default)')"
 	grep -i -A4 'axs_ts' /proc/bus/input/devices 2>/dev/null | grep -E 'Name|Handlers' || true
 	;;
 *)

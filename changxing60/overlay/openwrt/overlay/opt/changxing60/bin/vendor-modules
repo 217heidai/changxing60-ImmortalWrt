@@ -221,7 +221,8 @@ status)
 	;;
 esac
 
-# The touchscreen stays off unless somebody asked for it by name: `touch-ctl on --persist` writes
-# that flag, nothing else does.
-[ "$(cat /etc/changxing60/touch 2>/dev/null)" = on ] && /opt/changxing60/bin/touch-ctl on
+# The touchscreen loads by default (owner decision 2026-12-13; the digitizer on this unit was
+# reported misbehaving, which is why it used to be opt-in -- see touch-ctl). `touch-ctl off`
+# writes off to the flag and keeps it off across boots.
+[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on
 true
