@@ -476,6 +476,25 @@ test -x $R/usr/libexec/unisoc-modem/lock || { echo "build-rootfs: unisoc-modem/l
 test -x $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: unisoc-modem/lock.real missing" >&2; exit 1; }
 test -e $R/etc/config/unisoc_modem || { echo "build-rootfs: unisoc_modem config missing" >&2; exit 1; }
 ln -sf ../init.d/ufi-tools $R/etc/rc.d/S92ufi-tools
+# The ufi-tools console replaces the changxing60 LuCI panels (user decision
+# 2026-12-13): remove panel UI only -- menu, ACL and views for boot/net/sms/
+# usb/voice/fwd plus their i18n. Backends stay: rpcd ucode objects, AT/SMS/
+# voice/USB tools, and changxing60-next-boot (the CLI default-boot switch
+# the boot panel wrapped; the ufi console has no equivalent).
+rm -f $R/usr/share/luci/menu.d/luci-app-changxing60*.json \
+    $R/usr/share/rpcd/acl.d/luci-app-changxing60*.json \
+    $R/usr/lib/lua/luci/i18n/changxing60.zh-cn.lmo
+rm -rf $R/www/luci-static/resources/view/changxing60boot \
+    $R/www/luci-static/resources/view/changxing60net \
+    $R/www/luci-static/resources/view/changxing60sms \
+    $R/www/luci-static/resources/view/changxing60usb \
+    $R/www/luci-static/resources/view/changxing60voice \
+    $R/www/luci-static/resources/view/changxing60fwd
+if ls $R/usr/share/luci/menu.d/luci-app-changxing60*.json >/dev/null 2>&1; then
+    echo "build-rootfs: changxing60 panel menu still present" >&2; exit 1
+fi
+test -x $R/opt/changxing60/bin/changxing60-next-boot || { echo "build-rootfs: changxing60-next-boot missing" >&2; exit 1; }
+test -e $R/usr/share/luci/menu.d/luci-app-ufi-tools.json || { echo "build-rootfs: ufi-tools LuCI entry missing" >&2; exit 1; }
 # out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
 # the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
 # against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel
