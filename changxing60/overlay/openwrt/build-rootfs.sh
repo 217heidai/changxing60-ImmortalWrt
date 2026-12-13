@@ -197,6 +197,17 @@ apk_retry add wpad-basic-mbedtls wifi-scripts iwinfo wireless-regdb iw bash ip-f
 apk_retry add ethtool strace lsof iperf3 mtr socat drill usbutils htop iftop nload openssl-util resize2fs flock >/dev/null
 # btattach for bluetooth-start (BlueZ H4 attach after changxing60-bt-init)
 apk_retry add bluez-utils >/dev/null
+# PassWall + Argon theme, matching the OpenWrt-Builder config: nftables transparent proxy,
+# Xray core only. The ImmortalWrt feed build of luci-app-passwall bakes in every INCLUDE
+# default (sing-box, haproxy, smartdns, geoview, shadowsocks-rust, v2ray-plugin, simple-obfs:
+# roughly 30M of extra cores), so the non-Xray payloads are purged in the slimming pass
+# below, the same shape as the kmod-sound-core and attendedsysupgrade purges. Kernel side
+# is already there: NFT_SOCKET, NFT_TPROXY and NFT_REJECT are builtin in the 5.4 fragment.
+# The kmod-nft-* packages this pulls carry 6.12 payload, removed with /lib/modules/6.*
+# below; their modules.d entries name builtin modules, so kmodloader stays satisfied.
+# luci-theme-argon also provides luci-app-argon-config; 91-luci-zh-cn makes it the default
+# theme at first boot, bootstrap stays installed to switch back.
+apk_retry add luci-app-passwall luci-i18n-passwall-zh-cn luci-theme-argon luci-i18n-argon-config-zh-cn >/dev/null
 # flock ships as /usr/bin/util-linux-flock; the ALTERNATIVES symlink apk
 # creates is absolute, so it dangles once the rootfs is extracted elsewhere
 # (package.sh cp failed on it, run #25) and on the device layout. Force a
@@ -362,6 +373,17 @@ rm -rf $R/usr/share/alsa/ucm2 $R/usr/share/alsa/cards $R/usr/share/hwdata/usb.id
 for b in hcidump hcitool hciconfig bdaddr ciptool rctest bluemoon l2test rfcomm l2ping hex2hcd hciattach; do
     rm -f $R/usr/bin/$b
 done
+# PassWall non-Xray cores (see the apk add above): purge the payload, keep the apk db
+# entries so the solver stays consistent on the device. OpenWrt-Builder enables Xray only;
+# passwall scripts only reach for these binaries when a node of that type is selected.
+for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-rust-ssserver \
+         v2ray-plugin simple-obfs-client; do
+    apk info -L "$p" 2>/dev/null | while read -r f; do
+        case "$f" in lib/apk/*) continue ;; esac
+        [ -f "$R/$f" ] && rm -f "$R/$f"
+    done
+done
+rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy
 # Hard gate for the apk del block above: no attendedsysupgrade/owut payload and no seccomp preload
 # may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
 find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) -exec rm -rf {} + 2>/dev/null || true
@@ -371,6 +393,14 @@ if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; t
 fi
 test ! -e $R/lib/libpreload-seccomp.so
 test -x $R/usr/bin/btattach
+# PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
+# and the purged non-Xray cores must not.
+test -x $R/usr/bin/xray
+test -e $R/etc/init.d/passwall
+test -d $R/www/luci-static/argon
+test ! -e $R/usr/bin/sing-box
+test ! -e $R/usr/sbin/haproxy
+test ! -e $R/usr/bin/smartdns
 # out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
 # the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
 # against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel
@@ -390,8 +420,8 @@ if [ -e $R/etc/init.d/openclash ] || [ -e $R/etc/openclash ]; then
     echo "openclash: present in this rootfs"
 else
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-    echo "!! WARNING: this rootfs contains NO OpenClash."
-    echo "!! The proxy stack lives only on the device, so flashing this tarball drops it."
+    echo "!! WARNING: this rootfs contains NO OpenClash (PassWall + Xray are baked in)."
+    echo "!! The OpenClash stack lives only on the device, so flashing this tarball drops it."
     echo "!! Reinstalling needs a working WAN. See docs/changxing60/backlog.md section 4."
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
 fi

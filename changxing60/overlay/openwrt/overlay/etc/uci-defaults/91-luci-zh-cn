@@ -26,5 +26,10 @@
 uci -q delete luci.languages.main        # drop the malformed entry if present
 uci -q set luci.languages.zh_cn='简体中文' # register in the dropdown + auto-detect
 uci -q set luci.main.lang='zh_cn'        # force active language
+# Argon is the default theme (luci-theme-argon baked into the rootfs, its own
+# uci-defaults registers luci.themes.Argon). Bootstrap stays installed, so the
+# theme can be switched back in LuCI; this script is deleted after first boot
+# and will not fight a later manual switch.
+uci -q set luci.main.mediaurlbase='/luci-static/argon'
 uci -q commit luci
 exit 0
