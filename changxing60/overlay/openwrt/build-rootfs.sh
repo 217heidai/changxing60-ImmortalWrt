@@ -174,8 +174,10 @@ rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
     echo "build-rootfs: ufi-vroot cargo build failed" >&2; exit 1; }
 cp "$UFI_DIR/plugin/vroot/target/aarch64-unknown-linux-musl/release/ufi-vroot" "$UFI_DIR/ufi-vroot"
 chmod 755 "$UFI_DIR/ufi-vroot"
-cp "$TOP/openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock" "$UFI_DIR/lock.real"
-cp "$TOP/openwrt/luci-app-mu300/root/usr/share/unisoc-modem/lib.sh" "$UFI_DIR/lib.sh"
+# apply-overlay deletes openwrt/luci-app-mu300 from the work tree
+# (delete-list.txt), so take lock/lib.sh from the mu300 checkout HEAD.
+git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock > "$UFI_DIR/lock.real"
+git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/share/unisoc-modem/lib.sh > "$UFI_DIR/lib.sh"
 chmod 755 "$UFI_DIR/lock.real"
 echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/dev/null || stat -f%z "$UFI_DIR/ufi-vroot") bytes"
 
