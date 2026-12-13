@@ -243,6 +243,9 @@ LOCK="$WORK/install-lock-tools"
 mkdir -p "$LOCK"
 # flock may ship as util-linux-flock (ALTERNATIVES); normalize the name.
 if [ ! -f "$ROOT/usr/bin/flock" ] && [ -f "$ROOT/usr/bin/util-linux-flock" ]; then
+    # flock may be a dangling (absolute-target) symlink in the extracted
+    # rootfs; cp refuses to write through it, so remove it first.
+    rm -f "$ROOT/usr/bin/flock"
     cp "$ROOT/usr/bin/util-linux-flock" "$ROOT/usr/bin/flock"
 fi
 pending="usr/bin/flock"
