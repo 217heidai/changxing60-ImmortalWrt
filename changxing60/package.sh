@@ -160,6 +160,14 @@ tar -xzf "$ROOTFS" -C "$ROOT"
 mkdir -p "$ROOT/usr/libexec"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
 chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
+# flock may ship as util-linux-flock (ALTERNATIVES) with /usr/bin/flock a
+# dangling absolute-target symlink in the extracted rootfs; normalize to a
+# real file now so both the ext4 image and install-lock-tools.tar get a
+# working flock (cp refuses to write through a dangling symlink: rm first).
+if [ ! -f "$ROOT/usr/bin/flock" ] && [ -f "$ROOT/usr/bin/util-linux-flock" ]; then
+    rm -f "$ROOT/usr/bin/flock"
+    cp "$ROOT/usr/bin/util-linux-flock" "$ROOT/usr/bin/flock"
+fi
 
 # --- boot.img (5.4 kernel + modules + ramdisk) ---
 python3 "$BOOT_BUILD" \
@@ -196,30 +204,36 @@ rm -f "$WORK/openwrt.ext4"
 # Same contents as e5's prepare-ext4-tools.py: the two tools, their loader
 # and every NEEDED shared lib (resolved with readelf), plus
 # ext4-geometry.sh, a manifest.json and a SHA256SUMS.
-EXT="$WORK/ext4-tools"
-mkdir -p "$EXT"
-pending="usr/sbin/e2fsck usr/sbin/resize2fs lib/ld-musl-aarch64.so.1"
+# copy_closure DEST SEED...: copy each seed plus its NEEDED-library closure
+# from $ROOT into DEST. Files already copied by an earlier call (tracked in
+# $seen) are skipped, so a second addon tar ships only what the first lacks.
 seen=""
-while [ -n "$pending" ]; do
-    set -- $pending; pending=""
-    for name in "$@"; do
-        case " $seen " in *" $name "*) continue;; esac
-        seen="$seen $name"
-        src="$ROOT/$name"
-        [ -f "$src" ] || die "ext4-tools: $name not in rootfs (need e2fsprogs in the image)"
-        # Must be an ARM64 ELF (musl), or the on-device tools cannot run.
-        head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
-            die "ext4-tools: $name is not an ARM64 ELF"
-        mkdir -p "$EXT/$(dirname "$name")"
-        cp "$src" "$EXT/$name"; chmod 755 "$EXT/$name"
-        # Resolve its NEEDED libraries from the rootfs lib dirs.
-        for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
-            for d in lib usr/lib; do
-                if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
+copy_closure() {
+    dest=$1; shift
+    pending="$*"
+    while [ -n "$pending" ]; do
+        set -- $pending; pending=""
+        for name in "$@"; do
+            case " $seen " in *" $name "*) continue;; esac
+            seen="$seen $name"
+            src="$ROOT/$name"
+            [ -f "$src" ] || die "copy_closure: $name not in rootfs"
+            # Must be an ARM64 ELF (musl), or the on-device tools cannot run.
+            head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
+                die "copy_closure: $name is not an ARM64 ELF"
+            mkdir -p "$dest/$(dirname "$name")"
+            cp "$src" "$dest/$name"; chmod 755 "$dest/$name"
+            for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
+                for d in lib usr/lib; do
+                    if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
+                done
             done
         done
     done
-done
+}
+EXT="$WORK/ext4-tools"
+mkdir -p "$EXT"
+copy_closure "$EXT" usr/sbin/e2fsck usr/sbin/resize2fs lib/ld-musl-aarch64.so.1
 cp "$INSTALLER_BUNDLE/ext4-geometry.sh" "$EXT/ext4-geometry.sh"
 chmod 755 "$EXT/ext4-geometry.sh"
 # manifest.json + SHA256SUMS inside the tar (same format as e5's builder).
@@ -241,36 +255,7 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/ext4-tools
 # INSTALL-LOCK-SHA256SUMS; only files not already in ext4-tools.tar ship.
 LOCK="$WORK/install-lock-tools"
 mkdir -p "$LOCK"
-# flock may ship as util-linux-flock (ALTERNATIVES); normalize the name.
-if [ ! -f "$ROOT/usr/bin/flock" ] && [ -f "$ROOT/usr/bin/util-linux-flock" ]; then
-    # flock may be a dangling (absolute-target) symlink in the extracted
-    # rootfs; cp refuses to write through it, so remove it first.
-    rm -f "$ROOT/usr/bin/flock"
-    cp "$ROOT/usr/bin/util-linux-flock" "$ROOT/usr/bin/flock"
-fi
-pending="usr/bin/flock"
-lockseen=""
-while [ -n "$pending" ]; do
-    set -- $pending; pending=""
-    for name in "$@"; do
-        case " $lockseen " in *" $name "*) continue;; esac
-        lockseen="$lockseen $name"
-        src="$ROOT/$name"
-        [ -f "$src" ] || die "install-lock-tools: $name not in rootfs (need flock in the image)"
-        head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
-            die "install-lock-tools: $name is not an ARM64 ELF"
-        case " $seen " in
-            *" $name "*) ;;  # already in ext4-tools.tar, identical bytes
-            *) mkdir -p "$LOCK/$(dirname "$name")"
-               cp "$src" "$LOCK/$name"; chmod 755 "$LOCK/$name";;
-        esac
-        for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
-            for d in lib usr/lib; do
-                if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
-            done
-        done
-    done
-done
+copy_closure "$LOCK" usr/bin/flock
 [ -f "$LOCK/usr/bin/flock" ] || die "install-lock-tools: flock missing from addon"
 python3 - "$LOCK" <<'PYEOF2'
 import hashlib, sys
@@ -356,8 +341,17 @@ PYEOF
 # --- SHA256SUMS: package-root-relative paths, every file except itself ---
 # openwrt-tools' inspect_package and flash.py's check_package both resolve
 # entries against the package root (files/boot.img, scripts/..., ...).
-(cd "$STAGE" && find . -type f ! -path ./files/SHA256SUMS -print0 | sort -z | \
-    xargs -0 sha256sum | sed 's| \./|  |' | sort -k2 > files/SHA256SUMS)
+python3 - "$STAGE" <<'PYEOF'
+import hashlib, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+lines = []
+for p in sorted(stage.rglob('*')):
+    if p.is_file() and p != stage / 'files/SHA256SUMS':
+        lines.append(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' +
+                     p.relative_to(stage).as_posix())
+(stage / 'files/SHA256SUMS').write_text('\n'.join(lines) + '\n')
+PYEOF
 
 # --- zip + sidecars ---
 mkdir -p "$OUTDIR"

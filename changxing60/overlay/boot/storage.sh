@@ -1,3 +1,4 @@
+# vendored 2026-12-12 from 217heidai/e5-linux boot/storage.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Shared eMMC/UFS topology. Geometry in sysfs and public callers is always
 # 512-byte sectors; only GPT encoders use the device's logical block size.
 # No disk selection by enumeration order and no removable/USB disk fallback.

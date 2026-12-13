@@ -1,3 +1,4 @@
+# vendored 2026-12-12 from 217heidai/e5-linux boot/part-progress.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Shared installation progress. No fabricated percentage for filesystem work.
 part_seconds() { cut -d. -f1 /proc/uptime; }
 part_progress_start() {

@@ -1,4 +1,5 @@
 #!/usr/bin/ucode
+// vendored 2026-12-12 from 217heidai/e5-linux openwrt/overlay/usr/libexec/e5-gpt (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 // The SD card's partition table, for the card install's update (openwrt/device-install-image.sh): OpenWrt
 // has no sgdisk, and the card's root is mounted while it runs, so the kernel is not asked to re-read the
 // table -- a partition added here is written through the whole disk at its offset, and appears as a node

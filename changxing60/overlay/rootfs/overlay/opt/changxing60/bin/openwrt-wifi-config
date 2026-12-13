@@ -38,12 +38,14 @@ set wireless.ap0.device='$radio'
 set wireless.ap0.network='wifi'
 set wireless.ap0.mode='ap'
 set wireless.ap0.ifname='wlan0'
-set wireless.ap0.ssid='$SSID'
 set wireless.ap0.encryption='psk2'
-set wireless.ap0.key='$PSK'
 set wireless.ap0.bss_load_update_period='0'
 set wireless.ap0.chan_util_avg_period='0'
 UCI
+# ssid/key go through uci set, not the batch heredoc: a quote in either
+# would break the batch parse and leave wireless half-written.
+uci -q set wireless.ap0.ssid="$SSID"
+uci -q set wireless.ap0.key="$PSK"
 uci commit wireless
 touch /etc/changxing60/wifi-configured
 echo "wireless configured: $band channel $CHANNEL"

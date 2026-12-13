@@ -1,3 +1,4 @@
+# vendored 2026-12-12 from 217heidai/e5-linux boot/boot-args.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Read installer flags without changing the kernel's board command line.
 # Prefer an image-bound request; CONFIG_CMDLINE_FORCE hides LK's arguments
 # from /proc/cmdline and chosen/bootargs is usable only when LK forwards them.

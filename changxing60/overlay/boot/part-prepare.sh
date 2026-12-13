@@ -1,3 +1,4 @@
+# vendored 2026-12-12 from 217heidai/e5-linux boot/part-prepare.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Destructive first stage, activated by a device-bound boot command line.
 # Userdata is never read/mounted. The stock recovery owns formatting/encryption.
 part_prepare() {

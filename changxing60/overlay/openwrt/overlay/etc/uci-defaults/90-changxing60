@@ -46,10 +46,15 @@ uci commit network
 if [ -f /etc/e5/install.conf ]; then
     e5conf() { sed -n "s/^$1='\(.*\)'$/\1/p" /etc/e5/install.conf | head -1; }
     mkdir -p /etc/changxing60
+    channel=$(e5conf E5_WIFI_CHANNEL)
+    # wifi-config defaults to 5g and rewrites a 2.4g channel to 36; carry
+    # the band across so a 2.4g choice in the installer stays 2.4g.
+    case "$channel" in ''|*[!0-9]*) band=5 ;; *) [ "$channel" -le 14 ] && band=2.4 || band=5 ;; esac
     {
         echo "SSID=$(e5conf E5_WIFI_SSID)"
         echo "PSK=$(e5conf E5_WIFI_KEY)"
-        echo "CHANNEL=$(e5conf E5_WIFI_CHANNEL)"
+        echo "BAND=$band"
+        echo "CHANNEL=$channel"
         echo "COUNTRY=CN"
     } > /etc/changxing60/hotspot.conf
     chmod 600 /etc/changxing60/hotspot.conf
