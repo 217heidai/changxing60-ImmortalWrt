@@ -404,7 +404,8 @@ test -x $R/usr/bin/btattach
 # BlueZ stack + PulseAudio hard gate (see the apk add above): daemon, bus and PA must ship.
 # dbus and bluetoothd are enabled at boot (bluetoothd picks up hci0 whenever btattach
 # creates it); pulseaudio stays disabled on purpose, voiced owns the ALSA card.
-test -x $R/usr/libexec/bluetooth/bluetoothd || test -x $R/usr/sbin/bluetoothd || { echo "build-rootfs: bluetoothd missing" >&2; exit 1; }
+# OpenWrt bluez-daemon installs bluetoothd to /usr/bin (its init script PROG=/usr/bin/bluetoothd), not libexec/sbin
+test -x $R/usr/bin/bluetoothd || { echo "build-rootfs: bluetoothd missing" >&2; exit 1; }
 test -x $R/usr/bin/dbus-daemon || { echo "build-rootfs: dbus-daemon missing" >&2; exit 1; }
 test -x $R/usr/bin/pulseaudio || { echo "build-rootfs: pulseaudio missing" >&2; exit 1; }
 if [ -e $R/etc/init.d/dbus ]; then ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus; fi
