@@ -1,0 +1,18 @@
+#!/bin/sh
+# unisoc-modem/lock adapter for ufi-tools: the real implementation is the
+# mu300-linux lock adapter, installed beside this wrapper as lock.real by
+# build-rootfs.sh (it reads/writes SPTESTMODE/SP5GRAN/SPENDC/SPLBAND/
+# SPFORCEFRQ through unisoc-modem/at, i.e. through changxing60-atd).
+# This wrapper only translates the two calls the plugin makes that the
+# mu300 adapter does not take:
+#   apply reset auto   -> reset            (plugin lockReset)
+#   apply vonr|volte   -> refused          (no verified AT write for either
+#                                           on this modem; the plugin reads
+#                                           both states back over AT itself)
+case "${1:-} ${2:-}" in
+    "apply reset") exec /usr/libexec/unisoc-modem/lock.real reset ;;
+    "apply vonr"|"apply volte")
+        printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
+        exit 1 ;;
+esac
+exec /usr/libexec/unisoc-modem/lock.real "$@"

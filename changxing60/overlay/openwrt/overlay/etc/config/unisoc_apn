@@ -1,0 +1,2 @@
+# APN profiles for the ufi-tools console (its apn.uc fallback reads
+# unisoc_apn profiles and network.wan.apn; no unisoc-modem/apn tool here).

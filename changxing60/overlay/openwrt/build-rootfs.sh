@@ -148,6 +148,37 @@ for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyi
 done
 echo "device tools: screen keyinject wifimac modemd bt-init built"
 
+# ufi-tools console (kanoqwq/ufi_tools_openwrt_plugin, GPL-3.0): Web console
+# on :2333 plus the Android-compat plugin runtime, fetched at a pinned
+# revision like mu300 itself (the tree carries prebuilt bionic/busybox
+# binaries, which do not belong in this repository). The only compiled part
+# is ufi-vroot, a zero-dependency Rust binary; build it static musl on the
+# host (the CI runner is arm64 with cargo preinstalled) and fail loudly if
+# cargo is unavailable rather than shipping a console without its runtime.
+# The backend shims the plugin calls (unisoc-modem/at, lock, sms pool,
+# unisoc.traffic) live in openwrt/overlay; lock.real and its lib.sh are the
+# mu300-linux adapters from this tree, staged here.
+UFI_REV=7f725a2e58d9e86c6fbb98b637b8cbbdf7b66eca
+UFI_DIR=$IN/ufi-tools
+if [ ! -d "$UFI_DIR/plugin" ]; then
+    mkdir -p "$UFI_DIR"
+    git clone -q https://github.com/kanoqwq/ufi_tools_openwrt_plugin "$UFI_DIR/plugin"
+    git -C "$UFI_DIR/plugin" checkout -q "$UFI_REV"
+fi
+[ "$(git -C "$UFI_DIR/plugin" rev-parse HEAD)" = "$UFI_REV" ] || {
+    echo "build-rootfs: ufi-tools plugin checkout is not at $UFI_REV" >&2; exit 1; }
+command -v cargo >/dev/null 2>&1 || {
+    echo "build-rootfs: cargo not found; ufi-vroot cannot be built" >&2; exit 1; }
+rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
+(cd "$UFI_DIR/plugin/vroot" && cargo build --release --offline --target aarch64-unknown-linux-musl >/dev/null) || {
+    echo "build-rootfs: ufi-vroot cargo build failed" >&2; exit 1; }
+cp "$UFI_DIR/plugin/vroot/target/aarch64-unknown-linux-musl/release/ufi-vroot" "$UFI_DIR/ufi-vroot"
+chmod 755 "$UFI_DIR/ufi-vroot"
+cp "$TOP/openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock" "$UFI_DIR/lock.real"
+cp "$TOP/openwrt/luci-app-mu300/root/usr/share/unisoc-modem/lib.sh" "$UFI_DIR/lib.sh"
+chmod 755 "$UFI_DIR/lock.real"
+echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/dev/null || stat -f%z "$UFI_DIR/ufi-vroot") bytes"
+
 # shellcheck disable=SC2046
 docker run --rm --platform linux/arm64 \
   -v "$TOP/rootfs/overlay/opt/changxing60":/in/opt-changxing60:ro -v "$TOP/openwrt/overlay":/in/overlay:ro \
@@ -162,6 +193,7 @@ docker run --rm --platform linux/arm64 \
   $(opt tools/logdw/logdw logdw) $(opt tools/bt-init/changxing60-bt-init bt-init) $(opt tools/gpu/cltest cltest) \
   $(opt busybox busybox) $(optt upstream/out/modules mainline-modules) -v "$TOP/openwrt":/out -v "$REGDB":/in/regdb:ro \
   $(optt out/display display) $(optt tools/screen/out screen-tools) \
+  -v "$UFI_DIR":/in/ufi-tools:ro \
   -e KREL=$KREL -e OUT="$(basename "$OUT")" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
@@ -212,6 +244,7 @@ apk_retry add bluez-utils bluez-daemon dbus pulseaudio-daemon >/dev/null
 # below; their modules.d entries name builtin modules, so kmodloader stays satisfied.
 # luci-theme-argon also provides luci-app-argon-config; 91-luci-zh-cn makes it the default
 # theme at first boot, bootstrap stays installed to switch back.
+apk_retry add uhttpd ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-socket liblucihttp-ucode ca-bundle >/dev/null
 apk_retry add luci-app-passwall luci-i18n-passwall-zh-cn luci-theme-argon luci-i18n-argon-config-zh-cn >/dev/null
 # flock ships as /usr/bin/util-linux-flock; the ALTERNATIVES symlink apk
 # creates is absolute, so it dangles once the rootfs is extracted elsewhere
@@ -256,6 +289,21 @@ done
 mkdir -p $R/proc $R/sys $R/dev $R/tmp $R/run $R/opt
 cp -a /in/opt-changxing60 $R/opt/changxing60
 cp -a /in/overlay/. $R/
+# ufi-tools console payload (GPL-3.0, fetched and built host-side above):
+# files/ verbatim, ufi-vroot to /usr/bin, and the mu300 lock adapter as
+# lock.real behind the overlay wrapper. Modes per the plugin Makefile.
+cp -a /in/ufi-tools/plugin/files/. $R/
+cp /in/ufi-tools/ufi-vroot $R/usr/bin/ufi-vroot; chmod 755 $R/usr/bin/ufi-vroot
+mkdir -p $R/usr/libexec/unisoc-modem $R/usr/share/unisoc-modem $R/etc/ufi-tools/uploads
+cp /in/ufi-tools/lock.real $R/usr/libexec/unisoc-modem/lock.real
+cp /in/ufi-tools/lib.sh $R/usr/share/unisoc-modem/lib.sh
+chmod 755 $R/etc/init.d/ufi-tools $R/etc/uci-defaults/95-ufi-tools \
+    $R/usr/libexec/ufi-tools/daemon.uc $R/usr/libexec/ufi-tools/vroot-mgr \
+    $R/usr/libexec/ufi-tools/shims/* $R/usr/libexec/ufi-tools/bin/* \
+    $R/usr/libexec/ufi-tools/bionic/bin/* $R/usr/share/ufi-tools/www/cgi-bin/ufi-api \
+    $R/usr/libexec/unisoc-modem/at $R/usr/libexec/unisoc-modem/lock \
+    $R/usr/libexec/unisoc-modem/lock.real
+chmod 600 $R/etc/config/ufi_tools
 # The mode bit is the entire interface for anything invoked by path, and it is the one property of a
 # script that nobody reads. On 2026-10-16 six of these were committed 644 while every caller reached
 # them by path -- net-split (from uci-defaults, so the hotspot never got a firewall zone and no
@@ -419,6 +467,15 @@ test -d $R/www/luci-static/argon || { echo "build-rootfs: argon theme missing" >
 test ! -e $R/usr/bin/sing-box || { echo "build-rootfs: sing-box not purged" >&2; exit 1; }
 test ! -e $R/usr/sbin/haproxy || { echo "build-rootfs: haproxy not purged" >&2; exit 1; }
 test ! -e $R/usr/bin/smartdns || { echo "build-rootfs: smartdns not purged" >&2; exit 1; }
+# ufi-tools hard gate: runtime, console, init and the backend shims must ship.
+test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
+test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }
+test -e $R/etc/init.d/ufi-tools || { echo "build-rootfs: ufi-tools init missing" >&2; exit 1; }
+test -x $R/usr/libexec/unisoc-modem/at || { echo "build-rootfs: unisoc-modem/at shim missing" >&2; exit 1; }
+test -x $R/usr/libexec/unisoc-modem/lock || { echo "build-rootfs: unisoc-modem/lock shim missing" >&2; exit 1; }
+test -x $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: unisoc-modem/lock.real missing" >&2; exit 1; }
+test -e $R/etc/config/unisoc_modem || { echo "build-rootfs: unisoc_modem config missing" >&2; exit 1; }
+ln -sf ../init.d/ufi-tools $R/etc/rc.d/S92ufi-tools
 # out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
 # the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
 # against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel

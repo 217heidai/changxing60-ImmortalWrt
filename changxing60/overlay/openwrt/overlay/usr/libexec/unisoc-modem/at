@@ -1,0 +1,13 @@
+#!/bin/sh
+# unisoc-modem/at adapter for ufi-tools (kanoqwq/ufi_tools_openwrt_plugin):
+# the plugin sends every AT command through /usr/libexec/unisoc-modem/at
+# (-t SECONDS "AT..."), the mu300-linux adapter contract. On this device the
+# AT channel is owned by changxing60-atd (nr1, URCs on nr0); changxing60-at
+# is its client and takes the same -t signature, so this is a plain exec --
+# never open a raw /dev/stty_nr* here, a second reader splits every reply.
+# MU300_SIM_SLOT is set by the plugin per call; single-SIM here, ignore it.
+if [ "${1:-}" = --available ]; then
+    [ -x /opt/changxing60/bin/changxing60-at ]
+    exit $?
+fi
+exec /opt/changxing60/bin/changxing60-at "$@"

@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# Replay the saved unisoc-modem lock settings (band/mode/cell locks the
+# ufi-tools console applied) once the AT daemon is up, when auto_apply is
+# on. The mu300 adapter itself decides: with nothing saved, or auto_apply
+# off, replay is a no-op. Backgrounded and bounded by the adapter; a lock
+# replay must never hold up boot or the hotspot.
+START=96
+
+start() {
+    [ -x /usr/libexec/unisoc-modem/lock ] || return 0
+    ( sleep 20; /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 ) &
+}
