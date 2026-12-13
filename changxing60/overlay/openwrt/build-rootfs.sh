@@ -135,10 +135,12 @@ done
 # them here, where the optional-input mounts below pick them up, and fail
 # loudly if any is missing -- the opt/optt mounts expand to nothing for an
 # absent file, which is how these silently shipped missing before.
-sh "$TOP/tools/screen/build.sh" >/dev/null
-sh "$TOP/tools/modem/build.sh" >/dev/null
+# bash, not sh: these three use pipefail and BASH_SOURCE, and sh is dash on
+# the CI runner (run #30 died on screen/build.sh line 12).
+bash "$TOP/tools/screen/build.sh" >/dev/null
+bash "$TOP/tools/modem/build.sh" >/dev/null
 mkdir -p "$IN/tools/bt-init"
-sh "$TOP/tools/bt-init/build.sh" "$IN/tools/bt-init" >/dev/null
+bash "$TOP/tools/bt-init/build.sh" "$IN/tools/bt-init" >/dev/null
 for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyinject" \
     "$TOP/tools/screen/out/wifimac" "$TOP/tools/modem/changxing60-modemd" \
     "$IN/tools/bt-init/changxing60-bt-init"; do
