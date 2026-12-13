@@ -7,8 +7,9 @@ index 3475e6a..7a21191 100644
 @@ -230 +229 @@ extra sprd_drm missing group:display boards:f50,u30air,v50 # Unisoc DRM (DPU1 +
 -extra mu300_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
 +extra changxing60_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
-@@ -241 +239,0 @@ builtin videobuf2_dma_contig na # V4L2 buffers for SoC camera/codec drivers; nei
+@@ -241 +240 @@ builtin videobuf2_dma_contig na # V4L2 buffers for SoC camera/codec drivers; nei
 -builtin of_touchscreen na # touchscreen helpers; no touchscreen
++builtin of_touchscreen na # touchscreen helpers for the 7552N touch panel (zte_tpd); mainline has no of_touchscreen
 @@ -263,0 +262,5 @@ builtin rpmsg_core na # as rpmsg_char
 +builtin sch_fq na # upstream fq qdisc; mainline has NET_SCH_FQ, not enabled in mu300's mainline build
 +builtin tcp_bbr na # upstream BBR congestion control; mainline has TCP_CONG_BBR, not enabled in mu300's mainline build
