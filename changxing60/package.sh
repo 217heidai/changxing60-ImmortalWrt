@@ -241,6 +241,10 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/ext4-tools
 # INSTALL-LOCK-SHA256SUMS; only files not already in ext4-tools.tar ship.
 LOCK="$WORK/install-lock-tools"
 mkdir -p "$LOCK"
+# flock may ship as util-linux-flock (ALTERNATIVES); normalize the name.
+if [ ! -f "$ROOT/usr/bin/flock" ] && [ -f "$ROOT/usr/bin/util-linux-flock" ]; then
+    cp "$ROOT/usr/bin/util-linux-flock" "$ROOT/usr/bin/flock"
+fi
 pending="usr/bin/flock"
 lockseen=""
 while [ -n "$pending" ]; do
