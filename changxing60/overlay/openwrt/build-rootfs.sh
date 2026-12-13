@@ -380,7 +380,10 @@ for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-
          v2ray-plugin simple-obfs-client; do
     apk info -L "$p" 2>/dev/null | while read -r f; do
         case "$f" in lib/apk/*) continue ;; esac
-        [ -f "$R/$f" ] && rm -f "$R/$f"
+        # if-form, not [ -f ] && rm: a trailing non-file line (header, blank,
+        # directory) made the pipeline return 1 and set -e killed the build
+        # silently right after the debug-tools line (run #33).
+        if [ -f "$R/$f" ]; then rm -f "$R/$f"; fi
     done
 done
 rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy
@@ -395,12 +398,12 @@ test ! -e $R/lib/libpreload-seccomp.so
 test -x $R/usr/bin/btattach
 # PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
 # and the purged non-Xray cores must not.
-test -x $R/usr/bin/xray
-test -e $R/etc/init.d/passwall
-test -d $R/www/luci-static/argon
-test ! -e $R/usr/bin/sing-box
-test ! -e $R/usr/sbin/haproxy
-test ! -e $R/usr/bin/smartdns
+test -x $R/usr/bin/xray || { echo "build-rootfs: xray missing" >&2; exit 1; }
+test -e $R/etc/init.d/passwall || { echo "build-rootfs: passwall init missing" >&2; exit 1; }
+test -d $R/www/luci-static/argon || { echo "build-rootfs: argon theme missing" >&2; exit 1; }
+test ! -e $R/usr/bin/sing-box || { echo "build-rootfs: sing-box not purged" >&2; exit 1; }
+test ! -e $R/usr/sbin/haproxy || { echo "build-rootfs: haproxy not purged" >&2; exit 1; }
+test ! -e $R/usr/bin/smartdns || { echo "build-rootfs: smartdns not purged" >&2; exit 1; }
 # out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
 # the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
 # against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel
