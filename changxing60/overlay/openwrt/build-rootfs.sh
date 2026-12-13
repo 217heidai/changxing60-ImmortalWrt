@@ -195,8 +195,13 @@ apk_retry add wpad-basic-mbedtls wifi-scripts iwinfo wireless-regdb iw bash ip-f
 # resize2fs is its own OpenWrt package (base ships e2fsck only); package.sh
 # copies usr/sbin/{e2fsck,resize2fs} out of the rootfs into ext4-tools.tar.
 apk_retry add ethtool strace lsof iperf3 mtr socat drill usbutils htop iftop nload openssl-util resize2fs flock >/dev/null
-# btattach for bluetooth-start (BlueZ H4 attach after changxing60-bt-init)
-apk_retry add bluez-utils >/dev/null
+# btattach for bluetooth-start (BlueZ H4 attach after changxing60-bt-init), plus the full
+# BlueZ stack and PulseAudio for the muse-gadget-sdk port: bluetoothd on dbus gives BLE GATT
+# and pairing, bluetoothctl comes with bluez-utils. PulseAudio is the only Bluetooth-audio
+# option in this feed (no BlueALSA, no PipeWire); it ships installed but NOT auto-started,
+# because voiced drives the sprd ALSA card directly and a running PA would hold the PCM
+# device. Enable it by hand (/etc/init.d/pulseaudio enable) when the gadget needs it.
+apk_retry add bluez-utils bluez-daemon dbus pulseaudio-daemon >/dev/null
 # PassWall + Argon theme, matching the OpenWrt-Builder config: nftables transparent proxy,
 # Xray core only. The ImmortalWrt feed build of luci-app-passwall bakes in every INCLUDE
 # default (sing-box, haproxy, smartdns, geoview, shadowsocks-rust, v2ray-plugin, simple-obfs:
@@ -396,6 +401,15 @@ if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; t
 fi
 test ! -e $R/lib/libpreload-seccomp.so
 test -x $R/usr/bin/btattach
+# BlueZ stack + PulseAudio hard gate (see the apk add above): daemon, bus and PA must ship.
+# dbus and bluetoothd are enabled at boot (bluetoothd picks up hci0 whenever btattach
+# creates it); pulseaudio stays disabled on purpose, voiced owns the ALSA card.
+test -x $R/usr/libexec/bluetooth/bluetoothd || test -x $R/usr/sbin/bluetoothd || { echo "build-rootfs: bluetoothd missing" >&2; exit 1; }
+test -x $R/usr/bin/dbus-daemon || { echo "build-rootfs: dbus-daemon missing" >&2; exit 1; }
+test -x $R/usr/bin/pulseaudio || { echo "build-rootfs: pulseaudio missing" >&2; exit 1; }
+if [ -e $R/etc/init.d/dbus ]; then ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus; fi
+if [ -e $R/etc/init.d/bluetoothd ]; then ln -sf ../init.d/bluetoothd $R/etc/rc.d/S45bluetoothd; fi
+rm -f $R/etc/rc.d/*pulseaudio
 # PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
 # and the purged non-Xray cores must not.
 test -x $R/usr/bin/xray || { echo "build-rootfs: xray missing" >&2; exit 1; }
