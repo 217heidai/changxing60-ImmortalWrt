@@ -219,10 +219,18 @@ apk_retry add alsa-lib alsa-utils >/dev/null
 # theory, so remove the payload instead of leaving it. apk still lists the package as installed
 # because apk del refuses to break the alsa-lib dependency, and the library itself uses none of it.
 rm -f /lib/modules/6.12.94/snd-*.ko /etc/modules.d/30-sound-core
-# ujail drops CAP_PERFMON (38), which this 5.4 kernel does not know: jailed services (dnsmasq, ntpd) crash-loop
-apk del procd-ujail procd-seccomp >/dev/null 2>&1 || true
-# online firmware upgrades flash whole-disk armsr images: that would overwrite the eMMC, so remove them
-apk del luci-app-attendedsysupgrade attendedsysupgrade-common owut >/dev/null 2>&1 || true
+# ujail drops CAP_PERFMON (38), which this 5.4 kernel does not know: jailed services (dnsmasq, ntpd) crash-loop.
+# Online firmware upgrades flash whole-disk armsr images: that would overwrite the eMMC, so remove them.
+# Delete one package at a time: a single apk del naming a package that is not installed (owut) or is
+# still depended on (procd-seccomp, the luci collection) aborts the whole transaction, and the old
+# "|| true" hid exactly that -- run #31 still shipped the attendedsysupgrade LuCI entry and
+# libpreload-seccomp.so. A failed del is reported here, and the payload purge after the copy below
+# is the hard gate: anything left matching fails the build.
+for p in procd-ujail procd-seccomp luci-app-attendedsysupgrade attendedsysupgrade-common owut; do
+    if apk info -e "$p" >/dev/null 2>&1; then
+        apk del "$p" >/dev/null 2>&1 || echo "build-rootfs: apk del $p failed, payload purge below must remove it" >&2
+    fi
+done
 R=/build/root; mkdir -p $R
 # copy the live filesystem of this container (the OpenWrt rootfs plus packages), without runtime mounts
 for e in /*; do
@@ -338,6 +346,31 @@ for f in $R/etc/init.d/changxing60-*; do
 done
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device
 rm -rf $R/lib/modules/6.* $R/boot
+# Slimming pass (2026-12-13 audit, tier 1): payload nothing on this hotspot references.
+# Modules are removed here, downstream of the kernel job, so check-parity (which runs in the
+# kernel job against the full module set) is unaffected. NFS/CIFS clients and server, kheaders
+# (BPF), spare TCP congestion modules, and assorted unreferenced vendor modules: about 9M.
+for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_krb5 \
+         dns_resolver lockd grace tcp_bic tcp_htcp tcp_westwood md4 virtio_crypto spidev \
+         usblp ifb cpufreq_userspace leds-sc27xx-keypad sprd_npu_cooling \
+         sprd_typec_displayport mipi_driver sprd_mipi zlog_test_dlkm; do
+    rm -f $M/$m.ko
+done
+# ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only
+# names devices for lsusb, and bluetooth-start uses btattach alone out of bluez-utils.
+rm -rf $R/usr/share/alsa/ucm2 $R/usr/share/alsa/cards $R/usr/share/hwdata/usb.ids
+for b in hcidump hcitool hciconfig bdaddr ciptool rctest bluemoon l2test rfcomm l2ping hex2hcd hciattach; do
+    rm -f $R/usr/bin/$b
+done
+# Hard gate for the apk del block above: no attendedsysupgrade/owut payload and no seccomp preload
+# may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
+find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) -exec rm -rf {} + 2>/dev/null || true
+rm -f $R/lib/libpreload-seccomp.so
+if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; then
+    echo "build-rootfs: attendedsysupgrade payload still present" >&2; exit 1
+fi
+test ! -e $R/lib/libpreload-seccomp.so
+test -x $R/usr/bin/btattach
 # out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
 # the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
 # against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel
