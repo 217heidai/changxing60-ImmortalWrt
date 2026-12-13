@@ -477,6 +477,8 @@ test -x $R/usr/libexec/unisoc-modem/at || { echo "build-rootfs: unisoc-modem/at 
 test -x $R/usr/libexec/unisoc-modem/lock || { echo "build-rootfs: unisoc-modem/lock shim missing" >&2; exit 1; }
 test -x $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: unisoc-modem/lock.real missing" >&2; exit 1; }
 test -e $R/etc/config/unisoc_modem || { echo "build-rootfs: unisoc_modem config missing" >&2; exit 1; }
+test -e $R/etc/config/unisoc_apn || { echo "build-rootfs: unisoc_apn config missing" >&2; exit 1; }
+test -e $R/etc/mu300/model || { echo "build-rootfs: etc/mu300/model missing" >&2; exit 1; }
 ln -sf ../init.d/ufi-tools $R/etc/rc.d/S92ufi-tools
 # The ufi-tools console replaces the changxing60 LuCI panels (user decision
 # 2026-12-13): remove panel UI only -- menu, ACL and views for boot/net/sms/

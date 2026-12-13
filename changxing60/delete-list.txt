@@ -9,7 +9,7 @@
 openwrt/luci-app-mu300
 openwrt/luci-overlay
 openwrt/overlay/etc/board.d
-openwrt/overlay/etc/config
+openwrt/overlay/etc/config/dockerd
 openwrt/overlay/etc/docker
 openwrt/overlay/etc/hotplug.d/iface/10-mu300-usb
 openwrt/overlay/etc/hotplug.d/iface/19-mu300-fw4
@@ -33,7 +33,7 @@ openwrt/overlay/etc/init.d/mu300-traffic
 openwrt/overlay/etc/init.d/mu300-user-packages
 openwrt/overlay/etc/init.d/mu300-vendor
 openwrt/overlay/etc/init.d/mu300-wifi-client
-openwrt/overlay/etc/mu300
+openwrt/overlay/etc/mu300/update-source.example
 openwrt/overlay/etc/profile.d/mu300-update.sh
 openwrt/overlay/etc/profile.d/mu300.sh
 openwrt/overlay/etc/sysctl.d
