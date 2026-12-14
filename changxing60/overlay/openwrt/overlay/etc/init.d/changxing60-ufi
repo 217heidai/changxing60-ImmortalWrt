@@ -8,16 +8,23 @@ START=96
 
 start() {
     [ -x /usr/libexec/unisoc-modem/lock ] || return 0
-    # Bounded wait for changxing60-atd to own the AT channel instead of a
-    # fixed sleep: replay writes through it, and the adapter marks replay
-    # done even when its writes never landed. If atd never comes up, skip
-    # replay entirely -- no done marker, so the next boot retries.
+    # Bounded wait for the AT channel to actually answer instead of a fixed
+    # sleep: replay writes through changxing60-atd, and the adapter marks
+    # replay done even when its writes never landed. Readiness is all
+    # three: atd owns the channel, its command fifo exists, and a bare AT
+    # gets a final result code back (changxing60-at exits 0 only then) --
+    # an owner pid alone proves a process started, not that the modem
+    # answers; replaying into a silent channel burns the one replay this
+    # boot gets. Up to 240 s: modem bring-up after a cold boot can take
+    # longer than the old 120 s cap. If it never answers, skip replay
+    # entirely -- no done marker, so the next boot retries.
     (
         i=0
-        while [ "$i" -lt 120 ]; do
+        while [ "$i" -lt 240 ]; do
             owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)
-            if [ -n "$owner" ] && [ -d "/proc/$owner" ] &&
-               { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd; then
+            if [ -n "$owner" ] && [ -d "/proc/$owner" ] && [ -p /run/changxing60-at/cmd ] &&
+               { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd &&
+               /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
                 /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1
                 exit 0
             fi

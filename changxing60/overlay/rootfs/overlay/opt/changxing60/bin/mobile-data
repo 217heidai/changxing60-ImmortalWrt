@@ -114,6 +114,12 @@ up_locked() {
     fi
     echo $$ > "$ATTACH_LOCK/pid"
     trap 'rm -rf "$ATTACH_LOCK"' EXIT INT TERM
+    # The dial itself is a radio state machine: hold the radio lock for the
+    # whole attach, not just skip when a lock apply holds it (the check in
+    # watch() races the apply starting). A lock apply's SFUN restart ifups
+    # the WAN from inside the lock; that attach waits here until the apply
+    # releases, which is the point. Bounded: netifd retries a failed setup.
+    radio_acquire
     up "$@"
 }
 
@@ -548,7 +554,10 @@ watch() {
             sleep 2
             ifup "${CHANGXING60_WAN:-wan}"
         else
-            ( up ) || echo "reconnect failed, retrying" >&2
+            # up_locked, in a subshell: the attach lock and the radio lock
+            # (fd 9) must be released when the attach ends, not held by the
+            # watchdog for its whole life.
+            ( up_locked ) || echo "reconnect failed, retrying" >&2
         fi
         fails=0
         ticks=0
@@ -559,7 +568,7 @@ watch() {
             # RIL does and the only thing short of a reboot known to clear a stuck AT port here.
             backoff=0
             echo "re-attach did not restore the data path 3 times, resetting the radio" >&2
-            sim_reset >&2 || true
+            ( radio_acquire; sim_reset ) >&2 || true
         fi
     done
 }
@@ -579,13 +588,26 @@ status() {
 # The radio lock: one radio state machine at a time. The ufi-tools lock
 # adapter runs its SFUN restart through here (unisoc-modem lib.sh
 # radio_locked, waiting MU300_RADIO_LOCK_WAIT seconds, status 75 when the
-# lock stayed busy and the command did not run); the watchdog below skips
-# its repair while the lock is held, so an SFUN dance and a re-dial never
-# interleave. flock on a /run file: the holder dying releases it.
+# lock stayed busy and the command did not run); the dial (up_locked) and
+# sim-reset take it too, and the watchdog skips its repair while it is
+# held, so an SFUN dance and a re-dial never interleave. flock on a /run
+# file: the holder dying releases it. MU300_RADIO_LOCKED=1 (lib.sh sets it
+# for commands already running under the lock) means do not re-acquire:
+# flock is per open-file-description, so a nested dial would wait on its
+# own parent until the timeout.
 RADIO_LOCK=${CHANGXING60_RADIO_LOCK:-/run/changxing60-radio.lock}
 radio_busy() {  # true when a live process holds the radio lock
     command -v flock >/dev/null 2>&1 || return 1
     ! ( exec 9>>"$RADIO_LOCK" && flock -n 9 ) 2>/dev/null
+}
+radio_acquire() {  # hold the radio lock on fd 9 until this process exits
+    [ "${MU300_RADIO_LOCKED:-}" = 1 ] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>>"$RADIO_LOCK"
+    if ! flock -w "${CHANGXING60_RADIO_LOCK_WAIT:-180}" 9; then
+        echo "mobile-data: radio lock busy, not dialling" >&2
+        exit 75
+    fi
 }
 radio_locked() {  # radio_locked CMD...
     [ $# -ge 1 ] || { echo "usage: $0 radio-locked CMD..." >&2; exit 2; }
@@ -595,14 +617,14 @@ radio_locked() {  # radio_locked CMD...
         echo "mobile-data: radio lock busy, command not run" >&2
         exit 75
     fi
-    "$@"
+    MU300_RADIO_LOCKED=1 "$@"
 }
 
 case "${1:-status}" in
     up) up_locked "${2:-}" ;;
     down) down ;;
     status) status ;;
-    sim-reset) sim_reset ;;
+    sim-reset) radio_acquire; sim_reset ;;
     cp-reset) cp_reset ;;          # subsystem-level recovery: restart the CP (see cp_reset above)
     watch) watch ;;
     radio-locked) shift; radio_locked "$@" ;;

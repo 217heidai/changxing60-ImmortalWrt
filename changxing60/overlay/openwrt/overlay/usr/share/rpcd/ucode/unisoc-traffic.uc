@@ -57,12 +57,20 @@ function load_state() {
 
 // Atomic replace: a crash or power cut mid-write must not leave a torn
 // JSON behind -- read_json would return null and the ledger (with the
-// data-limit enforcement reading it) would restart from zero.
+// data-limit enforcement reading it) would restart from zero. The tmp
+// name is unique per write: a fixed '<path>.tmp' lets two writers (the
+// lock holder and a round that stole its stale lock) interleave into
+// one tmp file and rename a torn mix over the ledger.
+let tmp_seq = 0;
 function write_atomic(path, data) {
-	let tmp = path + '.tmp';
+	let tmp = path + '.tmp.' + time() + '.' + (tmp_seq++) + '.' + length(data);
 	if (fs.writefile(tmp, data) == null)
 		return false;
-	return fs.rename(tmp, path);
+	if (!fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 function save_state(st, force) {
@@ -99,16 +107,20 @@ function lock_release() {
 }
 
 function sample() {
-	// If the lock cannot be had the round still runs: the atomic write
-	// keeps the file whole, and a dropped delta beats no answer.
+	// If the lock cannot be had the round still answers, but it must not
+	// save: an unlocked load->sample->save racing the holder's round
+	// overwrites the holder's newer ledger with a stale one (the atomic
+	// write keeps the file whole, it does not keep it current). The
+	// delta is not lost -- st.last stays where the holder left it, so
+	// the next locked round counts these bytes.
 	let locked = lock_acquire();
-	let reply = sample_locked();
+	let reply = sample_locked(locked);
 	if (locked)
 		lock_release();
 	return reply;
 }
 
-function sample_locked() {
+function sample_locked(may_save) {
 	let st = load_state();
 	let dev = wan_device();
 	let cur = counters(dev);
@@ -130,7 +142,8 @@ function sample_locked() {
 			st.months[mon].tx += dtx;
 		}
 		st.last = { dev, rx: cur.rx, tx: cur.tx };
-		save_state(st, false);
+		if (may_save)
+			save_state(st, false);
 	}
 	let days = [], months = [];
 	for (let k in reverse(sort(keys(st.days))))
