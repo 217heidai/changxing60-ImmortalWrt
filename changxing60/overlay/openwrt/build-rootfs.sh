@@ -222,6 +222,10 @@ else
     echo "build-rootfs: mu300-rev.txt not found next to $TOP" >&2; exit 1
 fi
 [ -n "$MU300_REV" ] || { echo "build-rootfs: mu300-rev.txt is empty" >&2; exit 1; }
+# Exactly one full commit id, as in package.sh: a short rev or branch
+# name must fail here with its own message, not as a HEAD mismatch.
+case "$MU300_REV" in *[!0-9a-f]*) echo "build-rootfs: mu300-rev.txt is not 40 lowercase hex: $MU300_REV" >&2; exit 1 ;; esac
+[ "${#MU300_REV}" -eq 40 ] || { echo "build-rootfs: mu300-rev.txt is not 40 lowercase hex: $MU300_REV" >&2; exit 1; }
 [ "$(git -C "$TOP" rev-parse HEAD)" = "$MU300_REV" ] || {
     echo "build-rootfs: mu300 checkout is not at $MU300_REV" >&2; exit 1; }
 git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock > "$UFI_DIR/lock.real"
@@ -497,10 +501,14 @@ ln -sfn /tmp/resolv.conf $R/etc/resolv.conf
 # 2026-10-15, was absent from the old list and would have been dead on arrival.)
 for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
-    n=$(sed -n "s/^START=//p" "$f")
+    # Parse START the way the shell would read it, not byte-exact: the
+    # last START= line wins, and spaces, double quotes, a trailing
+    # comment or a CR are all legitimate. A byte-exact read false-killed
+    # those forms; a non-numeric value still yields empty and fails.
+    n=$(sed -n "s/^START=[[:space:]]*\"\?\([0-9][0-9]*\)\"\?[[:space:]]*\(#.*\)\?$/\1/p" "$f" | tail -n 1)
     case "$n" in
         ""|*[!0-9]*)
-            echo "build-rootfs: $s has no single numeric START= (got: $n), it would ship disabled" >&2
+            echo "build-rootfs: $s has no numeric START=, it would ship disabled" >&2
             exit 1 ;;
     esac
     ln -sf ../init.d/$s $R/etc/rc.d/S$n$s
@@ -577,9 +585,10 @@ rm -f $R/lib/libpreload-seccomp.so
 # and no ujail may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
 # Check only, never delete here: deleting first and checking after is a tautology that hid a
 # failed apk del. If this fires, the apk del above is what needs fixing.
-if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; then
+leftover=$(find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \)) || { echo "build-rootfs: attendedsysupgrade scan failed" >&2; exit 1; }
+if [ -n "$leftover" ]; then
     echo "build-rootfs: attendedsysupgrade payload still present:" >&2
-    find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) >&2
+    echo "$leftover" >&2
     exit 1
 fi
 test ! -e $R/lib/libpreload-seccomp.so || { echo "build-rootfs: libpreload-seccomp.so still present" >&2; exit 1; }
@@ -656,16 +665,33 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/power-policy opt/changxing60/bin/quiet-console \
          opt/changxing60/bin/regdb-load opt/changxing60/bin/wifi-mac \
          opt/changxing60/bin/wifi-start opt/changxing60/bin/zram-start \
-         opt/changxing60/bin/bootdiag; do
-    test -x $R/$b || { echo "build-rootfs: key binary missing from image: $b" >&2; exit 1; }
+         opt/changxing60/bin/bootdiag \
+         opt/changxing60/bin/android-gpu-run opt/changxing60/bin/changxing60-cmt-spool \
+         opt/changxing60/bin/changxing60-net-status opt/changxing60/bin/changxing60-os \
+         opt/changxing60/bin/changxing60-sms opt/changxing60/bin/changxing60-sms-forward \
+         opt/changxing60/bin/changxing60-usb-mode opt/changxing60/bin/changxing60-voice \
+         opt/changxing60/bin/changxing60-voice-audio opt/changxing60/bin/hotspot-start \
+         opt/changxing60/bin/hotspot-stop opt/changxing60/bin/hotspot-verify \
+         opt/changxing60/bin/lan-start opt/changxing60/bin/rootfs-fixups \
+         opt/changxing60/bin/sms opt/changxing60/bin/ueventd-perms.sh \
+         opt/changxing60/bin/changxing60-sms-job opt/changxing60/bin/changxing60-voice-job; do
+    # -x alone passes a directory (search permission) and an empty file;
+    # both ship as a key binary that cannot run. Require a non-empty
+    # regular file, executable, and not a symlink.
+    test -f $R/$b || { echo "build-rootfs: key binary missing or not a regular file: $b" >&2; exit 1; }
+    test -s $R/$b || { echo "build-rootfs: key binary is empty: $b" >&2; exit 1; }
+    test -x $R/$b || { echo "build-rootfs: key binary not executable: $b" >&2; exit 1; }
     test ! -L $R/$b || { echo "build-rootfs: key binary is a symlink, not staged content: $b" >&2; exit 1; }
 done
 # No SSH authorized_keys may ship, from any source (overlay, base rootfs,
 # apk package, ufi plugin): dropbear is password + LAN-only, and a shipped
 # key grants its holder root on every device. Check only, never delete.
-if find $R -name authorized_keys | grep -q .; then
+# Capture first and check the find rc: piped into grep, a find that could
+# not walk part of the image reported the grep rc and passed as clean.
+keys=$(find $R -name authorized_keys) || { echo "build-rootfs: authorized_keys scan failed" >&2; exit 1; }
+if [ -n "$keys" ]; then
     echo "build-rootfs: authorized_keys present in image:" >&2
-    find $R -name authorized_keys >&2
+    echo "$keys" >&2
     exit 1
 fi
 # Audio module list gate: every module changxing60-audio-load loads by name

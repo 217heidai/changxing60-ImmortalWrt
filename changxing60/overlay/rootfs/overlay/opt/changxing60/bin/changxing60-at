@@ -128,11 +128,20 @@ if [ -p "$DIR/cmd" ]; then
                # borrowing then runs unlocked beside the real holder. The
                # holder keeps fd 8 on $lock for the whole transaction, so
                # require that descriptor to still be open in that process.
-               for _fd in "/proc/$CHANGXING60_AT_LOCK_HELD/fd/"*; do
-                   case $(readlink "$_fd" 2>/dev/null) in
-                       "$lock"|*/"$lock") held=1; break ;;
-                   esac
-               done
+               # -ef (same inode) first: it needs no readlink, whose
+               # absence in a busybox build silently made held never
+               # true and every transaction command queue behind its own
+               # holder until the lock wait expired. The readlink scan
+               # stays as the fallback for a holder on another fd.
+               if [ "/proc/$CHANGXING60_AT_LOCK_HELD/fd/8" -ef "$lock" ] 2>/dev/null; then
+                   held=1
+               elif command -v readlink >/dev/null 2>&1; then
+                   for _fd in "/proc/$CHANGXING60_AT_LOCK_HELD/fd/"*; do
+                       case $(readlink "$_fd" 2>/dev/null) in
+                           "$lock"|*/"$lock") held=1; break ;;
+                       esac
+                   done
+               fi
            fi ;;
     esac
     # The wait is in seconds of the clock, not in rounds: a round is meant to be 0.1 s, but where no sleep takes a

@@ -113,8 +113,15 @@ const LOCKDIR = '/run/unisoc-traffic.lockdir';
 let lock_token = null;
 function unique_token() {
 	let d = fs.mkdtemp('/run/.unisoc-traffic-tok-XXXXXX');
-	if (d == null)
-		return sprintf('%d', time());
+	if (d == null) {
+		// pid+time, not time alone: two rounds in the same second
+		// (the holder and the round that stole its stale lock) got
+		// the same token, and the old holder then still read the
+		// lock as its own -- saving over, and releasing, the thief's.
+		let stat = fs.readfile('/proc/self/stat');
+		let pid = stat ? split(trim(stat), ' ')[0] : '0';
+		return sprintf('%s-%d', pid, time());
+	}
 	fs.rmdir(d);
 	return d;
 }
@@ -127,7 +134,15 @@ function lock_acquire() {
 			// Owner token: a holder whose lock was stolen as stale must
 			// not release the thief's lock on its way out.
 			lock_token = unique_token();
-			fs.writefile(LOCKDIR + '/token', lock_token);
+			// A token that did not land is no lock at all: lock_mine()
+			// would read false for ever (nothing ever saved) and
+			// lock_release() would leave the lockdir behind to go
+			// stale. Give the lock up and answer unsaved instead.
+			if (fs.writefile(LOCKDIR + '/token', lock_token) == null) {
+				lock_token = null;
+				fs.rmdir(LOCKDIR);
+				return false;
+			}
 			return true;
 		}
 		let st = fs.stat(LOCKDIR);

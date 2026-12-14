@@ -45,7 +45,10 @@ uci -q delete network.wan6 2>/dev/null || true
 # Virgin first boot seeds the bridge as the named section network.brlan (above), which the
 # anonymous-@device search below cannot see -- usb0 silently never joined br-lan there. Use
 # brlan directly when it is the br-lan device; the search stays for installs whose bridge is
-# an anonymous section. No bridge found at all is a failure, not a silent skip.
+# an anonymous section. No br-lan while lan still points at br-lan is a failure, not a silent
+# skip -- but if the owner renamed/replaced the bridge (lan.device is some other device),
+# that is their config, not a broken first boot: failing here would keep this script in
+# uci-defaults re-running every boot forever instead of being deleted.
 if [ "$(uci -q get network.brlan.name)" = br-lan ]; then
 	dev=brlan
 else
@@ -57,6 +60,8 @@ if [ -n "$dev" ]; then
 	*' usb0 '*) ;;
 	*) uci add_list network.$dev.ports='usb0' || fail=1 ;;
 	esac
+elif [ -n "$(uci -q get network.lan.device)" ] && [ "$(uci -q get network.lan.device)" != br-lan ]; then
+	: # owner-renamed bridge; leave it and let uci-defaults delete this script
 else
 	fail=1
 fi
@@ -92,7 +97,11 @@ if [ -f /etc/e5/install.conf ]; then
     [ "${#ssid}" -ge 1 ] && [ "${#ssid}" -le 32 ] || ssid=
     case "$psk" in *[![:print:]]*) psk= ;; esac
     [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ] || psk=
-    case "$channel" in ''|*[!0-9]*|????*) channel= ;; esac
+    case "$channel" in ''|*[!0-9]*) channel= ;; esac
+    # Normalise leading zeros (036 -> 36, 006 -> 6): downstream readers may
+    # parse CHANNEL as octal or reject it, and 08/09 break shell arithmetic.
+    while case "$channel" in 0?*) true ;; *) false ;; esac; do channel=${channel#0}; done
+    case "$channel" in ????*) channel= ;; esac
     # Only real channels: 1-14 (2.4g) or 36-165 (5g). Anything else (0, 15-35, 166+)
     # drops to empty and the wifi-config default takes over. wifi-config defaults to
     # 5g and rewrites a 2.4g channel to 36; carry the band across so a 2.4g choice in
@@ -105,9 +114,17 @@ if [ -f /etc/e5/install.conf ]; then
     fi
     if [ ! -e /etc/changxing60/hotspot.conf ]; then
         # printf, not echo: echo may interpret backslash escapes in the values as new lines.
-        printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
-            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/hotspot.conf || fail=1
-        chmod 600 /etc/changxing60/hotspot.conf || fail=1
+        # Write to a temp file and mv: a power cut mid-write used to leave an
+        # empty/partial hotspot.conf that the ! -e guard then kept forever.
+        if printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
+            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/.hotspot.conf.tmp &&
+           chmod 600 /etc/changxing60/.hotspot.conf.tmp &&
+           mv /etc/changxing60/.hotspot.conf.tmp /etc/changxing60/hotspot.conf; then
+            :
+        else
+            rm -f /etc/changxing60/.hotspot.conf.tmp
+            fail=1
+        fi
     fi
     apn=$(e5conf E5_APN)
     case "$apn" in *[!A-Za-z0-9._-]*) apn= ;; esac

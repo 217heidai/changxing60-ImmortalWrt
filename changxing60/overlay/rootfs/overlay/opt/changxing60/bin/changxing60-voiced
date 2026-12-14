@@ -191,6 +191,16 @@ poll() {
     ldir=out
     [ "$new_dir" = 1 ] && ldir=in
 
+    # A different idx in a ringing/dialing/alerting state is a different
+    # call, not this one continuing: the old call ended between polls
+    # (the two-miss rule never saw it go) and a new one is already up.
+    # Finalize the old one first, or the new call inherits its number
+    # (the fallback below), its start time and its name -- a withheld
+    # second caller shown as the first.
+    if [ "$cur" != idle ] && [ -n "$curidx" ] && [ "$new_idx" != "$curidx" ]; then
+        case $lstate in ringing|dialing|alerting) finalize ;; esac
+    fi
+
     # The number: the modem's, and the URC's when the modem reports none (a withheld number stays empty).
     lnum=$new_num
     [ -n "$lnum" ] || lnum=$ring_num

@@ -14,13 +14,34 @@ BC_A=/run/changxing60/misc-bc-slot-a.bin
 BC_B=/run/changxing60/misc-bc-slot-b-trial.bin
 MISC=$(cat /run/changxing60/misc-dev 2>/dev/null || readlink -f /dev/block/by-name/misc)
 
+# Parent disk of a block node name: a partition's sysfs parent, a loop
+# device's backing file (older init wrote the root loop into disk-dev), or
+# the node itself for a whole disk.
+parent_disk() {
+    if [ -f "/sys/class/block/$1/partition" ]; then
+        basename "$(dirname "$(readlink -f "/sys/class/block/$1")")"
+    elif [ -r "/sys/class/block/$1/loop/backing_file" ]; then
+        basename "$(cat "/sys/class/block/$1/loop/backing_file")"
+    else
+        echo "$1"
+    fi
+}
 # Never write bootloader_control into whatever a stale misc-dev file or a
 # renamed partition points at: target must be a block device whose uevent
-# PARTNAME is misc, payload the exact 32-byte BC struct.
+# PARTNAME is misc, on the same disk init anchored as disk-dev (a by-name
+# misc on another/removable disk must not be overwritten), payload the exact
+# 32-byte BC struct. No disk-dev reference -> refuse rather than guess.
 check_misc() {
     [ -b "$MISC" ] || { echo "misc target $MISC is not a block device; refusing" >&2; exit 1; }
-    grep -qx PARTNAME=misc "/sys/class/block/$(basename "$(readlink -f "$MISC")")/uevent" 2>/dev/null \
+    mnode=$(basename "$(readlink -f "$MISC")")
+    grep -qx PARTNAME=misc "/sys/class/block/$mnode/uevent" 2>/dev/null \
         || { echo "misc target $MISC is not PARTNAME=misc; refusing" >&2; exit 1; }
+    disk=$(cat /run/changxing60/disk-dev 2>/dev/null) || disk=
+    [ -n "$disk" ] && [ -b "$disk" ] \
+        || { echo "no anchored disk-dev reference; refusing to write misc" >&2; exit 1; }
+    dnode=$(basename "$(readlink -f "$disk")")
+    [ "$(parent_disk "$mnode")" = "$(parent_disk "$dnode")" ] \
+        || { echo "misc target $MISC is not on anchored disk $disk; refusing" >&2; exit 1; }
     [ -f "$1" ] && [ "$(wc -c < "$1")" -eq 32 ] || { echo "boot control payload $1 missing or not 32 bytes; refusing" >&2; exit 1; }
 }
 write_bc() {

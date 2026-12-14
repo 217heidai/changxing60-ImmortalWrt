@@ -13,9 +13,30 @@
 #     BSSID leaves hostapd "ENABLED" in ubus while nothing goes out on air
 [ -e /sys/class/net/wlan0 ] || exit 0        # chip did not init at all; a restart will not help
 [ -e /sys/class/ieee80211/phy0 ] || exit 0
-# Wifi the user turned off in uci (disabled='1' on the radio or the AP iface) is not beaconing
-# on purpose: restarting it here would undo their choice at every boot. Same test as hotspot-watch.
-uci -q show wireless 2>/dev/null | grep -Eq "\.disabled='?1'?$" && exit 0
+# Wifi the user turned off in uci (disabled='1' on the radio, or on every AP iface) is not
+# beaconing on purpose: restarting it here would undo their choice at every boot. One disabled
+# iface among others is not that. Same test as hotspot-watch's wifi_disabled().
+wifi_disabled() {
+	uci -q show wireless 2>/dev/null | awk '
+		{
+			eq = index($0, "="); if (!eq) next
+			key = substr($0, 1, eq - 1); val = substr($0, eq + 1)
+			gsub(/^'\''|'\''$/, "", val)
+			n = split(key, part, ".")
+			if (n == 2) type[part[2]] = val
+			else if (n == 3 && part[3] == "disabled" && val == "1") { disabled[part[2]] = 1; any = 1 }
+			else if (n == 3 && part[3] == "mode") mode[part[2]] = val
+		}
+		END {
+			for (s in type) if (type[s] == "wifi-device" && disabled[s]) exit 0
+			for (s in mode) if (mode[s] == "ap") { ap++; if (disabled[s]) ap_off++ }
+			if (ap > 0) exit !(ap_off == ap)
+			# No type/mode lines to judge by (a partial config): any
+			# disabled=1 counts, as before.
+			exit !any
+		}' 
+}
+wifi_disabled && exit 0
 # Same repair, same lock. hotspot-watch can also be firing `wifi down; wifi up` (its own first pass
 # comes after a 50 s grace, but a slow boot puts this past it -- a timed grace is a guess, a lock is
 # not, and a second concurrent down/up on top of the first is exactly the stacked-restart pattern

@@ -57,13 +57,11 @@ need_dir() { [ -d "$1" ] || die "missing required directory: $1"; }
 need_exec() { [ -x "$1" ] || die "not executable: $1"; }
 # Revision stamps, located from this script (changxing60/package.sh in the
 # repo), never from the cwd: a cwd guess silently stamped "unknown" when
-# the packager ran from anywhere but the repo root. Missing/empty is fatal.
+# the packager ran from anywhere but the repo root. They are read after
+# argument parsing below, once a stale BUILD-RUN stamp is deleted, so a
+# bad rev file cannot leave a previous run's verified stamp standing.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$SCRIPT_DIR/.." && pwd)
-MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
-[ -n "$MU300_REV" ] || die "empty $TOP/mu300-rev.txt"
-E5_REV=$(cat "$SCRIPT_DIR/e5-rev.txt") || die "cannot read $SCRIPT_DIR/e5-rev.txt"
-[ -n "$E5_REV" ] || die "empty $SCRIPT_DIR/e5-rev.txt"
 
 KERNEL= MODULES= ROOTFS= BUSYBOX= DUMPS= PROFILE= INSTALLER_BUNDLE=
 MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
@@ -99,6 +97,43 @@ done
 [ -n "$OUT" ] || die "missing --out"
 [ -z "$PROFILE" ] && PROFILE=changxing60/files/device-profile.json
 
+# A previous run's verified stamp must not survive this run: delete it
+# as soon as the output directory is known, before any check below can
+# fail and leave BUILD-RUN.json claiming state=verified for a package
+# this run never produced. An explicit --version (the CI path) needs
+# nothing else to locate it; the default version derives from the
+# mu300 rev, so that path deletes right after the rev is read. The new
+# stamp is written last, after validation (end of this script).
+if [ -n "$VERSION" ]; then
+    case "$VERSION" in *[!A-Za-z0-9._-]*) die "bad --version: $VERSION";; esac
+    rm -f "$OUT/$VERSION/BUILD-RUN.json"
+fi
+MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
+# Exactly one full commit id: a short rev, a branch name or trailing
+# junk would stamp a package that does not identify its mu300 source,
+# and could never equal the tree HEAD checked below.
+case "$MU300_REV" in *[!0-9a-f]*|'') die "bad mu300-rev.txt (want 40 lowercase hex): $MU300_REV";; esac
+[ "${#MU300_REV}" -eq 40 ] || die "bad mu300-rev.txt (want 40 lowercase hex): $MU300_REV"
+E5_REV=$(cat "$SCRIPT_DIR/e5-rev.txt") || die "cannot read $SCRIPT_DIR/e5-rev.txt"
+[ -n "$E5_REV" ] || die "empty $SCRIPT_DIR/e5-rev.txt"
+# Version: explicit --version wins, else date + flavour + mu300 short rev.
+if [ -z "$VERSION" ]; then
+    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
+    case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
+    rm -f "$OUT/$VERSION/BUILD-RUN.json"
+fi
+PKGNAME="changxing60-$VERSION"
+OUTDIR="$OUT/$VERSION"
+# The mu300 tree the boot material is taken from must be the pinned
+# revision the package stamps claim (build-rootfs.sh gates its tree
+# the same way); a tree at another HEAD would ship unpinned boot code
+# under a pinned rev stamp.
+need_dir "$MU300_TREE"
+MU300_HEAD=$(git -C "$MU300_TREE" rev-parse HEAD 2>/dev/null) || \
+    die "cannot read HEAD of --mu300-tree $MU300_TREE (not a git checkout?)"
+[ "$MU300_HEAD" = "$MU300_REV" ] || \
+    die "mu300 tree HEAD $MU300_HEAD is not the pinned mu300-rev.txt $MU300_REV"
+
 need_file "$KERNEL"
 need_dir "$MODULES"
 need_file "$ROOTFS"
@@ -108,7 +143,6 @@ need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
 need_file "$PROFILE"
 need_dir "$INSTALLER_BUNDLE"
-need_dir "$MU300_TREE"
 BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
 need_file "$BOOT_BUILD"
 need_file "$MU300_TREE/boot/init"
@@ -129,12 +163,6 @@ done
 n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 [ "$n_ko" -gt 0 ] || die "no .ko files in --modules $MODULES"
 
-# Version: explicit --version wins, else date + flavour + mu300 short rev.
-if [ -z "$VERSION" ]; then
-    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
-fi
-case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
-
 # Root (or sudo) is needed: mke2fs -d populates the image from the rootfs
 # tree, and the tree must be owned by root:root inside the image.
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
@@ -143,12 +171,6 @@ for cmd in python3 mke2fs e2fsck gzip readelf zip unzip; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
 
-PKGNAME="changxing60-$VERSION"
-OUTDIR="$OUT/$VERSION"
-# A previous run's verified stamp must not survive this run: if anything
-# below fails, a stale BUILD-RUN.json would still claim state=verified
-# for a package this run never produced.
-rm -f "$OUTDIR/BUILD-RUN.json"
 WORK=$(mktemp -d)
 trap '$SUDO rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/pkg"
@@ -175,6 +197,13 @@ file "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked
 ROOT="$WORK/rootfs"
 mkdir -p "$ROOT"
 tar -xzf "$ROOTFS" -C "$ROOT"
+# No SSH authorized_keys may ship inside the ext4 image (dropbear is
+# password + LAN-only): apply-overlay.sh and build-rootfs.sh gate their
+# trees, but the rootfs tarball is an input here, so re-check the
+# extracted tree that actually goes into the image. The find rc is
+# checked, not swallowed: an unwalkable subtree must fail, not pass.
+keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extracted rootfs failed"
+[ -z "$keys" ] || die "authorized_keys in rootfs (none may ship): $keys"
 mkdir -p "$ROOT/usr/libexec"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
 chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
@@ -230,7 +259,9 @@ seen=""
 # INSIDE $ROOT (an absolute target is rebased onto $ROOT, the way it will
 # resolve on the device). Plain [ -f ]/cp follow an absolute symlink to
 # the build host, so a rootfs entry pointing at /usr/lib/... shipped the
-# host file. A target escaping $ROOT (../ above the root) is fatal.
+# host file. A .. at the root stays at the root, exactly as the kernel
+# resolves it on the device: a root-level link to ../lib/libc.so is a
+# legitimate chain to /lib/libc.so, not an escape.
 resolve_in_root() {
     python3 - "$ROOT" "$1" <<'PYEOF'
 import os, sys
@@ -241,9 +272,8 @@ while parts:
     if part in ('', '.'):
         continue
     if part == '..':
-        if not resolved:
-            sys.exit('symlink escapes rootfs: ' + name)
-        resolved.pop()
+        if resolved:
+            resolved.pop()
         continue
     cand = '/'.join(resolved + [part])
     path = os.path.join(root, cand)
@@ -291,6 +321,31 @@ copy_closure() {
                 done
                 [ -n "$found" ] || die "copy_closure: $name needs $lib, not in rootfs lib/ or usr/lib/"
             done
+            # PT_INTERP is not a NEEDED entry, so the closure above never
+            # sees the program loader: a tool linked against a loader the
+            # rootfs does not carry (a glibc ld-linux in a musl image)
+            # shipped and then could not start. Resolve the interpreter
+            # inside the rootfs and queue it like a library, so the tar
+            # carries the loader the binary actually names. Shared
+            # libraries have no PT_INTERP and skip this.
+            prog=$(readelf -l "$src") || die "copy_closure: readelf -l failed on $name"
+            interp=$(printf '%s\n' "$prog" | sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p')
+            if [ -n "$interp" ]; then
+                case "$interp" in
+                    /*) ;;
+                    *) die "copy_closure: $name has a non-absolute PT_INTERP: $interp" ;;
+                esac
+                rel=${interp#/}
+                case "$rel" in
+                    ''|..|../*|*/..|*/../*|*[[:space:]]*|*[*?]*|*'['*)
+                        die "copy_closure: $name has a bad PT_INTERP: $interp" ;;
+                esac
+                resolved_interp=$(resolve_in_root "$rel") || \
+                    die "copy_closure: $name PT_INTERP $interp does not resolve inside rootfs"
+                [ -f "$ROOT/$resolved_interp" ] && [ ! -L "$ROOT/$resolved_interp" ] || \
+                    die "copy_closure: $name PT_INTERP $interp not in rootfs"
+                pending="$pending $rel"
+            fi
         done
     done
 }
@@ -334,21 +389,27 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/install-lo
 # --- installer bundle files (copied verbatim, never edited) ---
 cp "$INSTALLER_BUNDLE/flash.py" "$STAGE/OpenWrt-Installer.py"
 chmod 755 "$STAGE/OpenWrt-Installer.py"
-for f in boot-slots.py part-two-stage.py storage-api.py boot-control.py; do
+# scripts/ helpers are chmodded like files/ ones: cp preserves the
+# bundle mode, and a helper the installer executes by path must not
+# ship 644 because its source checkout stored it that way. The staging
+# exec gate below checks every one of these by name.
+for f in boot-slots.py part-two-stage.py storage-api.py boot-control.py \
+    storage-lib.sh boot-args.sh gpt-api.py; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/scripts/installer/$f"
-done
-for f in storage-lib.sh boot-args.sh gpt-api.py; do
-    cp "$INSTALLER_BUNDLE/$f" "$STAGE/scripts/installer/$f"
+    chmod 755 "$STAGE/scripts/installer/$f"
 done
 cp "$INSTALLER_BUNDLE/e5-update.py" "$STAGE/scripts/tools/e5-update.py"
+chmod 755 "$STAGE/scripts/tools/e5-update.py"
 for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
     device-flash-boot.sh e5-ufs-id; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/files/$f"; chmod 755 "$STAGE/files/$f"
 done
 cp "$INSTALLER_BUNDLE/sprd-bt-config.py" "$STAGE/scripts/tools/sprd-bt-config.py"
+chmod 755 "$STAGE/scripts/tools/sprd-bt-config.py"
 mkdir -p "$STAGE/scripts/tools/vbc-profile"
 cp "$INSTALLER_BUNDLE/vbc-profile.py" "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"
+chmod 755 "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"
 
 # --- device files ---
 cp "$BUSYBOX" "$STAGE/files/busybox"; chmod 755 "$STAGE/files/busybox"
@@ -406,13 +467,26 @@ PYEOF
 # Everything staged above is copied content; a symlink here means a copy
 # silently became a link (dangling on the device, or pointing at a host
 # path), and zip would store the link instead of the payload.
-links=$(find "$STAGE" -type l)
+links=$(find "$STAGE" -type l) || die "symlink scan of package staging failed"
 [ -z "$links" ] || die "symlinks in package staging: $links"
 # Everything the installer executes by path must keep its exec bit through
-# staging; a 644 copy fails only on the device, mid-install.
+# staging; a 644 copy fails only on the device, mid-install. scripts/ is
+# listed by name, not globbed: an unmatched glob would check a literal
+# pattern, and a helper dropped from the copy list above must fail here.
 for f in "$STAGE/OpenWrt-Installer.py" "$STAGE/files/busybox" \
-    "$STAGE/files/e5-ufs-id" "$STAGE"/files/*.sh; do
-    [ -x "$f" ] || die "not executable in package staging: $f"
+    "$STAGE/files/e5-ufs-id" "$STAGE/files/nv-persistence.py" \
+    "$STAGE"/files/*.sh \
+    "$STAGE/scripts/installer/boot-slots.py" \
+    "$STAGE/scripts/installer/part-two-stage.py" \
+    "$STAGE/scripts/installer/storage-api.py" \
+    "$STAGE/scripts/installer/boot-control.py" \
+    "$STAGE/scripts/installer/storage-lib.sh" \
+    "$STAGE/scripts/installer/boot-args.sh" \
+    "$STAGE/scripts/installer/gpt-api.py" \
+    "$STAGE/scripts/tools/e5-update.py" \
+    "$STAGE/scripts/tools/sprd-bt-config.py" \
+    "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"; do
+    [ -f "$f" ] && [ -x "$f" ] || die "not an executable file in package staging: $f"
 done
 
 # --- SHA256SUMS: package-root-relative paths, every file except itself ---
@@ -472,8 +546,10 @@ with zipfile.ZipFile(archive) as z:
     assert rel['image_version'], 'RELEASE.json has no image_version'
 print('package validated:', archive)
 PYEOF
-# BUILD-RUN.json claims state=verified, so it is written only now, after
-# the validation above passed -- never before it.
+unzip -l "$ARCHIVE"
+# BUILD-RUN.json claims state=verified, so it is written last: only
+# after the validation above passed and nothing after it can fail the
+# run and leave a verified stamp on an unfinished package.
 python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
@@ -487,5 +563,4 @@ z = out / (name + '.zip')
                 'sha256': hashlib.sha256(z.read_bytes()).hexdigest()}],
 }, indent=2) + '\n')
 PYEOF
-unzip -l "$ARCHIVE"
 echo "$PROG: wrote $ARCHIVE"

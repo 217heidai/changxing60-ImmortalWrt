@@ -175,8 +175,10 @@ write_misc_bc() {  # write_misc_bc FILE STAGE
 }
 restore_slot_a() { write_misc_bc /etc/misc-bc-slot-a.bin misc-restored; }
 
-[ -n "$rootdisk" ] || rootdisk=sda
-log "stage=persist-target dev=${bootb:-none} rootdisk=$rootdisk"
+# No fallback guess: an unanchored disk (userdata missing/ambiguous/not internal)
+# must not become sda by enumeration order -- the legacy-offset mount below is
+# gated on rootdisk and an empty one falls through to the rescue console.
+log "stage=persist-target dev=${bootb:-none} rootdisk=${rootdisk:-none}"
 persist
 (while :; do sleep 15; persist; done) &
 
@@ -280,10 +282,29 @@ EOF
     # printed here -- is the rescue token: telnet and the ACM console both ask for it.
     # Without a request there is no token anybody could know, so the shell stays open
     # on the USB link only, bounded by the timeouts below and the 300 s reboot timer.
+    # Fail closed on a request that is present but unparseable: boot_arg rc=1 is
+    # "no request" (open shell above), any other failure -- malformed/duplicate
+    # argument, bad boot-request file, or a token that is not 32 hex -- means
+    # somebody armed this boot and we cannot know their token. Clearing it used
+    # to turn exactly that case into an unauthenticated root shell; instead lock
+    # the console behind a random token nobody knows (and if even that cannot
+    # be generated, start no telnet/ACM listener at all, below).
     rescue_token=
-    req=$(boot_arg e5.part_prepare 2>/dev/null) && rescue_token=${req%%:*}
-    case "$rescue_token" in *[!0-9a-f]*|'') rescue_token= ;; esac
-    [ "${#rescue_token}" = 32 ] || rescue_token=
+    rescue_locked=
+    req=$(boot_arg e5.part_prepare 2>/dev/null); rc=$?
+    if [ "$rc" = 0 ]; then
+        rescue_token=${req%%:*}
+        case "$rescue_token" in *[!0-9a-f]*|'') rescue_token= ;; esac
+        [ "${#rescue_token}" = 32 ] || rescue_token=
+        [ -n "$rescue_token" ] || rescue_locked=1
+    elif [ "$rc" != 1 ]; then
+        rescue_locked=1
+    fi
+    if [ -n "$rescue_locked" ]; then
+        rescue_token=$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "${#rescue_token}" = 32 ] || rescue_token=
+        log "stage=rescue-token-parse-failed rc=$rc locked=$([ -n "$rescue_token" ] && echo random || echo no-listener)"
+    fi
     if [ -n "$rescue_token" ]; then
         printf '%s' "$rescue_token" > /run/rescue-token
         chmod 600 /run/rescue-token
@@ -314,7 +335,13 @@ export TMOUT=1800
 exec /bin/sh -i
 EOS
     chmod +x /run/rescue-login
-    telnetd -b 192.168.9.1 -p 23 -l /run/rescue-login
+    # Locked with no token to gate on: no listener, and rescue-expired stops the
+    # rootfs-unavailable watchdog from respawning telnetd unauthenticated.
+    if [ -n "$rescue_locked" ] && [ -z "$rescue_token" ]; then
+        touch /run/rescue-expired
+    else
+        telnetd -b 192.168.9.1 -p 23 -l /run/rescue-login
+    fi
     # The listener itself expires: a parked rescue (part_prepare failure) used to offer
     # telnet for ever. An authenticated operator keeps it with /run/rescue-keep.
     ( sleep 1800
@@ -324,14 +351,16 @@ EOS
           log "stage=rescue-telnet-expired"
           persist
       fi ) &
-    if [ -e /dev/ttyGS0 ]; then
-        ( stty raw -echo < /dev/ttyGS0 2>/dev/null
+    if [ -e /dev/ttyGS0 ] && { [ -z "$rescue_locked" ] || [ -n "$rescue_token" ]; }; then
+        # icrnl after raw: a CR-only terminal's Enter must reach read as LF,
+        # otherwise the token line never terminates (raw clears icrnl).
+        ( stty raw -echo icrnl < /dev/ttyGS0 2>/dev/null
           while :; do
               echo "changxing60-linux rescue console (type Enter)" > /dev/ttyGS0
               /run/rescue-login < /dev/ttyGS0 > /dev/ttyGS0 2>&1
           done ) &
     fi
-    log "stage=rescue-console telnet/http 192.168.9.1 ttyGS0=$([ -e /dev/ttyGS0 ] && echo on || echo missing) token=$([ -n "$rescue_token" ] && echo on || echo off)"
+    log "stage=rescue-console telnet/http 192.168.9.1 ttyGS0=$([ -e /dev/ttyGS0 ] && echo on || echo missing) token=$([ -n "$rescue_locked" ] && echo locked || { [ -n "$rescue_token" ] && echo on || echo off; })"
 }
 # openwrt-tools two-stage install (encrypted userdata): the PC side only arms
 # a device-bound e5.part_prepare request in the boot image; the destructive
@@ -382,8 +411,9 @@ for u in /sys/class/block/*/uevent; do
     grep -qx PARTNAME=e5root "$u" 2>/dev/null || continue
     cand=$(basename "$(dirname "$u")")
     # Same-disk only (see the rootdisk anchor above): an e5root on another disk
-    # neither mounts nor forbids the legacy offset fallback.
-    [ "$(e5_storage_parent "$cand" 2>/dev/null)" = "$rootdisk" ] || continue
+    # neither mounts nor forbids the legacy offset fallback. The non-empty check
+    # matters: with no anchor, a failed parent lookup would compare "" = "".
+    [ -n "$rootdisk" ] && [ "$(e5_storage_parent "$cand" 2>/dev/null)" = "$rootdisk" ] || continue
     e5root_seen=1
     rootloop=/dev/$cand
     if [ -b "$rootloop" ] && mount -t ext4 -o ro,noload,noatime "$rootloop" /disk 2>>/run/rootmount.err; then
@@ -403,7 +433,7 @@ for u in /sys/class/block/*/uevent; do
     break
 done
 [ -n "$rootdir" ] || [ -n "$e5root_seen" ] || rootloop=$(losetup -f 2>>/run/rootmount.err)
-if [ -n "$rootdir" ] || { [ -z "$e5root_seen" ] && [ -n "$rootloop" ] && losetup -o $ROOT_OFFSET "$rootloop" /dev/$rootdisk 2>>/run/rootmount.err \
+if [ -n "$rootdir" ] || { [ -z "$e5root_seen" ] && [ -n "$rootdisk" ] && [ -n "$rootloop" ] && losetup -o $ROOT_OFFSET "$rootloop" /dev/$rootdisk 2>>/run/rootmount.err \
    && [ "$(cat /sys/block/${rootloop#/dev/}/loop/offset)" = "$ROOT_OFFSET" ] \
    && [ "$(dd if="$rootloop" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' ')" = 53ef ] \
    && mount -t ext4 -o ro,noload,noatime "$rootloop" /disk 2>>/run/rootmount.err \
@@ -426,7 +456,10 @@ if [ -n "$rootdir" ] || { [ -z "$e5root_seen" ] && [ -n "$rootloop" ] && losetup
     fi
     mkdir -p /run/changxing60 && cp /etc/misc-bc-slot-a.bin /etc/misc-bc-slot-b-trial.bin /run/changxing60/
     [ -n "$misc" ] && echo "$misc" > /run/changxing60/misc-dev
-    echo "$rootloop" > /run/changxing60/disk-dev
+    # The anchored internal disk itself (not $rootloop, which is the e5root
+    # partition or a loop device): changxing60-next-boot verifies misc is on
+    # this disk before writing bootloader_control.
+    echo "/dev/$rootdisk" > /run/changxing60/disk-dev
     # Bring the modem CP up BEFORE switch_root. This is the proven 5.4 sequence (persist
     # log of the live 5.4 boot: ext4-modem_control-started pid=2540 -> "Modem Alive" at
     # +7 s, from this same block in the v10 ramdisk init). The rootfs S11 chroot start of

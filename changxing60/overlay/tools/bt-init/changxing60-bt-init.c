@@ -170,7 +170,14 @@ int main(int argc, char **argv)
 	if (addr) {
 		unsigned int m[6];
 		int ai = field_index(pskey_fields, "device_addr");
-		if (sscanf(addr, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
+		int consumed = 0;
+		/* %x alone accepts 1ff (truncated into the pskey byte below),
+		   -1, and trailing junk after the sixth segment: each segment
+		   is one byte, and the whole string must be the address. */
+		if (sscanf(addr, "%x:%x:%x:%x:%x:%x%n", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5],
+		           &consumed) != 6 || addr[consumed] != '\0' ||
+		    m[0] > 0xff || m[1] > 0xff || m[2] > 0xff ||
+		    m[3] > 0xff || m[4] > 0xff || m[5] > 0xff) {
 			fprintf(stderr, "bad address %s\n", addr);
 			return 2;
 		}

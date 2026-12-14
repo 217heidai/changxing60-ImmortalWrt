@@ -177,18 +177,39 @@ chmod 700 "$URCDIR"
 # a listing would take the PDU line for one of its own). Never an argument: argv is public.
 CMT_SPOOL=${CHANGXING60_CMT_SPOOL_BIN:-/opt/changxing60/bin/changxing60-cmt-spool}
 command -v timeout >/dev/null 2>&1 && SPOOL_TO="timeout 5" || SPOOL_TO=''
-cmt_frame() {  # cmt_frame HEADER FD LOG: the line after a +CMT header, from FD, with the header to the spooler
+now() { date +%s; }
+cmt_frame() {  # cmt_frame HEADER FD LOG [END]: the line after a +CMT header, from FD, with the header to the spooler
+    # END, when given, is the caller's budget deadline (drain's DRAIN_MAX
+    # end, collect's command end): the PDU reads and the spooler are
+    # capped by what is left of it. Uncapped, one frame cost up to
+    # 2+2 s of reads plus the spooler's 5 s inside a 3 s drain, and the
+    # client's own budget -- which assumes the drain cap -- expired
+    # first. A frame that does not fit stays unacknowledged, which the
+    # modem answers by storing it on the SIM: delayed, not lost. The
+    # URC drainers pass no END; no client is waiting on them.
     _pdu=
     # the PDU is the next line, written with the header; an empty line (the frame's own CRLF) is skipped once
     for _try in 1 2; do
-        IFS= read -r -t 2 _pdu <&"$2" || { _pdu=; break; }
+        _t=2
+        if [ -n "${4:-}" ]; then
+            _t=$(($4 - $(now)))
+            [ "$_t" -gt 0 ] || { _pdu=; break; }
+            [ "$_t" -gt 2 ] && _t=2
+        fi
+        IFS= read -r -t "$_t" _pdu <&"$2" || { _pdu=; break; }
         _pdu=${_pdu%"$CR"}
         [ -n "$_pdu" ] && break
     done
+    _to=$SPOOL_TO
+    if [ -n "${4:-}" ] && [ -n "$SPOOL_TO" ]; then
+        _t=$(($4 - $(now)))
+        if [ "$_t" -le 0 ]; then _to=__expired__
+        elif [ "$_t" -lt 5 ]; then _to="timeout $_t"; fi
+    fi
     # 3<&- 9<&-: the spooler must not inherit the command tty or the
     # owner lock -- a hung/orphaned spooler holding either keeps the
     # channel (and the next daemon) out. timeout bounds it outright.
-    if [ -x "$CMT_SPOOL" ] && printf '%s\n%s\n' "$1" "$_pdu" | $SPOOL_TO "$CMT_SPOOL" 3<&- 9<&-; then
+    if [ "$_to" != __expired__ ] && [ -x "$CMT_SPOOL" ] && printf '%s\n%s\n' "$1" "$_pdu" | $_to "$CMT_SPOOL" 3<&- 9<&-; then
         printf '%s\n' "+CMT (PDU spooled)" >> "$3" 2>/dev/null
     else
         echo "changxing60-atd: a message delivered directly (+CMT) could not be spooled; it stays unacknowledged" >&2
@@ -222,8 +243,6 @@ silent=0       # consecutive commands the modem did not answer
 clean=0        # the last reply ended in a final result code (the first command drains the slow way)
 started=0      # a command has been sent: only then can a final result code still be owed
 last_reopen=0  # when the device was last reopened (see the reopen rule in the loop)
-
-now() { date +%s; }
 
 # Has the modem said anything at all lately? The drainers above append every unsolicited line to a log, so a log
 # that has been written to in the last few minutes means the modem is running, whatever it thinks of our
@@ -275,7 +294,7 @@ drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nob
         # land here, and some of them matter. +CUSD is the plain case - the network's reply to *101# comes
         # seconds after the modem has already said OK - and +CMTI, announcing a new SMS, is another.
         junk=${junk%"$CR"}
-        case $junk in '+CMT:'*) cmt_frame "$junk" 3 "$URCDIR/$(basename "$DEV").log"; continue ;; esac
+        case $junk in '+CMT:'*) cmt_frame "$junk" 3 "$URCDIR/$(basename "$DEV").log" "$end"; continue ;; esac
         # the same final result codes collect() ends a reply on
         case $junk in OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) seen_final=1 ;; esac
         # The modem's echo of a command is no announcement, and a command can carry a secret (an APN password in
@@ -302,7 +321,7 @@ collect() {  # collect TIMEOUT -> the reply lines, up to the final result code; 
         l=${l%"$CR"}
         [ -n "$l" ] || continue
         # a message delivered while a reply was being collected: spooled, and kept out of the reply
-        case $l in '+CMT:'*) cmt_frame "$l" 3 "$URCDIR/$(basename "$DEV").log"; continue ;; esac
+        case $l in '+CMT:'*) cmt_frame "$l" 3 "$URCDIR/$(basename "$DEV").log" "$end"; continue ;; esac
         echo "$l"
         case $l in
             OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) return 0 ;;

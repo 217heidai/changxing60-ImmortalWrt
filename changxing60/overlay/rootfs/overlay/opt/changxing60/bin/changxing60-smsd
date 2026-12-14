@@ -109,9 +109,9 @@ set_aside() {
     case $_base in
         *.try[0-9])
             _n=${_base##*.try}; _stem=${_base%.try*}
-            if [ "$_n" -ge 3 ]; then
+            if [ "$_n" -ge 2 ]; then   # try2 failing is the third failed round
                 mv "$1" "$_stem.dead" 2>/dev/null || rm -f "$1"
-                echo "changxing60-smsd: $1 failed $_n rounds; isolated as $_stem.dead" >&2
+                echo "changxing60-smsd: $1 failed $((_n + 1)) rounds; isolated as $_stem.dead" >&2
             else
                 mv "$1" "$_stem.failed$((_n + 1))" 2>/dev/null || rm -f "$1"
             fi ;;
@@ -142,7 +142,13 @@ clear_spool() {
 # direct_on: ask for direct delivery; direct_off: the SIM path, and the frames still spooled set aside
 direct_on() {
     [ "${CHANGXING60_SMS_DIRECT:-1}" != 0 ] || return 1
-    clear_spool
+    # Clear the spool only when entering direct delivery (startup, or
+    # back from the SIM path): those frames are stale. The periodic
+    # re-assert below calls this with direct already on, and a frame
+    # that landed since process_spool is a live, unacknowledged
+    # message -- pooling it here without AT+CNMA leaves the modem
+    # holding it, forwarding nothing more, until it drops routing.
+    [ "$direct" = 1 ] || clear_spool
     at_ok 'AT+CMGF=0' && at_ok 'AT+CSMS=1' && at_ok "$DIRECT_CNMI" || return 1
     direct=1
     : > "$DIRECT_FLAG" 2>/dev/null || true

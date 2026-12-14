@@ -1,10 +1,11 @@
 # vendored 2026-12-12 from 217heidai/e5-linux boot/part-prepare.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Local divergence 2026-12-14 (review 13): power-loss resume below -- upstream re-sync must carry it or the fix is lost.
 # Local divergence 2026-12-14 (review 22): format gate right after field validation -- same re-sync rule.
+# Local divergence 2026-12-14 (review 17): misc PARTNAME/same-disk check + bs=512 marker zeroing -- same re-sync rule.
 # Destructive first stage, activated by a device-bound boot command line.
 # Userdata is never read/mounted. The stock recovery owns formatting/encryption.
 part_prepare() {
-    local request token cid node start previous target need bc extra dev disk u root_start mark actual rc part_rejected cur_size e5node prepared magic
+    local request token cid node start previous target need bc extra dev disk u root_start mark actual rc part_rejected cur_size e5node prepared magic miscnode
     request=$(boot_arg e5.part_prepare)
     [ -n "$request" ] || return 0
     . /etc/part-progress.sh
@@ -48,6 +49,11 @@ EOF
     [ -b "$dev" ] && [ -b "$disk" ] && [ -b "$misc" ] || part_reject
     [ "$(e5_storage_identity "$actual")" = "$cid" ] || part_reject
     grep -qx PARTNAME=userdata /sys/class/block/$node/uevent || part_reject
+    # $misc comes from init's anchor, but the BCB/BC writes below must not trust
+    # it blindly: it has to be the misc partition on the same disk as userdata.
+    miscnode=${misc##*/}
+    grep -qx PARTNAME=misc /sys/class/block/$miscnode/uevent 2>/dev/null || part_reject
+    [ "$(e5_storage_parent "$miscnode" 2>/dev/null)" = "$actual" ] || part_reject
     [ "$(cat /sys/class/block/$node/start)" = "$start" ] || part_reject
     cur_size=$(cat /sys/class/block/$node/size)
     [ -z "$(ls -A /sys/class/block/$node/holders)" ] || part_reject
@@ -117,7 +123,10 @@ EOF
         # A second boot recognises it (with the geometry) and resumes at the BCB
         # commit instead of repeating the carve or rejecting the request.
         printf 'E5-PART-PREPARED-V2 %s\n' "$token" > /run/part-prepared
-        dd if=/dev/zero of="$disk" bs=4096 seek=$((root_start / 8)) count=1 conv=notrunc,fsync || return 1
+        # bs=512: root_start is in 512-byte sectors and need not be 4 KiB
+        # aligned; bs=4096 seek=root_start/8 truncated and zeroed into the
+        # userdata tail before e5root instead of e5root's first 4 KiB.
+        dd if=/dev/zero of="$disk" bs=512 seek="$root_start" count=8 conv=notrunc,fsync || return 1
         dd if=/run/part-prepared of="$disk" bs=512 seek="$root_start" conv=notrunc,fsync || return 1
     fi
     echo '3/3 rebooting to stock recovery to format Android data' > /run/part-status

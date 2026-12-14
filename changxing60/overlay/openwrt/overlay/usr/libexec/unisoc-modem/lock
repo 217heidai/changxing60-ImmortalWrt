@@ -28,6 +28,7 @@ case "${1:-} ${2:-}" in
             # A null/absent serving cell extracts as empty; anything that is
             # not a plain non-negative integer (empty, null, junk) is refused
             # rather than handed to lock.real as a lock target.
+            last_out=; last_rc=1; tried=
             for rat in nr lte; do
                 case $rat in
                     nr)  fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.arfcn' 2>/dev/null)
@@ -42,8 +43,24 @@ case "${1:-} ${2:-}" in
                 # an unusable NR pci is not fatal: the LTE cell may be fine
                 case $pc in ''|*[!0-9]*|?????*) continue ;; esac
                 [ "$pc" -le "$pcmax" ] || continue
-                exec /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc"
+                # Not exec: a serving NR cell the modem refuses to lock
+                # to (NSA anchor, unsupported SPFORCEFRQ target) must
+                # fall back to the LTE cell, the same way an unusable
+                # NR pci already does above. Output is captured so a
+                # failed NR attempt's error JSON is not printed ahead
+                # of the LTE attempt's answer.
+                tried=1
+                last_out=$(/usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc" 2>&1)
+                last_rc=$?
+                if [ "$last_rc" = 0 ]; then
+                    [ -n "$last_out" ] && printf '%s\n' "$last_out"
+                    exit 0
+                fi
             done
+            if [ -n "$tried" ]; then
+                [ -n "$last_out" ] && printf '%s\n' "$last_out"
+                exit "$last_rc"
+            fi
             printf '{"ok":0,"error":"No serving cell to lock to"}\n'
             exit 1
         fi ;;

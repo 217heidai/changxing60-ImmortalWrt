@@ -52,6 +52,22 @@ BISECT_LIST=/etc/changxing60/vendor-candidates
 BISECT_BAD=/etc/changxing60/vendor-bad
 BISECT_LOG=/root/vendor-bisect.log
 BISECT_WINDOW=20
+# One loader at a time: the default path (boot) and bisect (bootdiag/cron)
+# both load modules, append TRYING/OK pairs to the same log and rewrite
+# vendor-good/vendor-bad. Run together, their log pairs interleave and a
+# verdict can blacklist a healthy module, or a drop race an append. The
+# default path waits for the lock (boot wants its modules); bisect skips
+# a busy round without marking itself ran, so the next cron retries.
+VENDOR_LOCK=${CHANGXING60_VENDOR_LOCK:-/run/changxing60-vendor-modules.lock}
+vendor_lock() {  # vendor_lock wait|try
+	command -v flock >/dev/null 2>&1 || return 0
+	exec 9>>"$VENDOR_LOCK" 2>/dev/null || return 0
+	if [ "$1" = try ]; then
+		flock -n 9 || { exec 9>&-; return 1; }
+	else
+		flock 9 || { exec 9>&-; return 1; }
+	fi
+}
 
 loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 
@@ -167,6 +183,7 @@ bisect_verdict() {
 bisect() {
 	[ -f "$BISECT_LIST" ] || { echo "no $BISECT_LIST"; return 1; }
 	[ -e /tmp/.bisect-ran ] && { echo "already ran this boot"; return 0; }
+	vendor_lock try || { echo "vendor-modules already running; bisect skipped this round"; return 0; }
 	: > /tmp/.bisect-ran
 	bisect_verdict
 	echo "--- run at uptime $(cut -d. -f1 /proc/uptime)s" >> "$BISECT_LOG"
@@ -224,6 +241,7 @@ status)
 	exit 0
 	;;
 '')
+	vendor_lock wait || { echo "cannot take $VENDOR_LOCK"; exit 1; }
 	rc=0
 	for g in $GROUPS; do
 		case "$g" in

@@ -118,14 +118,37 @@ lan_route() {
     return 0
 }
 
-drop_old_prefix() {
-    [ -n "$1" ] || return 0
+# drop_old_one PREFIX: delete PREFIX's LAN routes; true only when none
+# is left. A del that fails because the route is already gone is fine;
+# one that fails with the route still there is not, and the old code
+# forgot it either way -- last_prefix moved on and the stale /64 route
+# stayed for good, delivering the old prefix's replies to the LAN.
+drop_old_one() {
     ip -6 route del "$1" dev "$LAN_IF" metric $LAN_METRIC 2>/dev/null
     ip -6 route del "$1" dev "$LAN_IF" metric $OLD_METRIC 2>/dev/null
+    [ -z "$(ip -6 route show exact "$1" dev "$LAN_IF" metric $LAN_METRIC 2>/dev/null)" ] &&
+    [ -z "$(ip -6 route show exact "$1" dev "$LAN_IF" metric $OLD_METRIC 2>/dev/null)" ]
+}
+pending_old=
+drop_old_prefix() {
+    [ -n "$1" ] || return 0
+    drop_old_one "$1" && return 0
+    case " $pending_old " in *" $1 "*) ;; *) pending_old="$pending_old $1" ;; esac
+    logger -t ndp-learn "could not drop old prefix route $1 dev $LAN_IF; will retry"
+    return 1
+}
+retry_pending_old() {
+    [ -n "$pending_old" ] || return 0
+    _keep=
+    for _p in $pending_old; do
+        drop_old_one "$_p" || _keep="$_keep $_p"
+    done
+    pending_old=$_keep
 }
 
 last_prefix=
 learn_once() {
+    retry_pending_old
     prefix=$(bearer_prefix)
     if [ -z "$prefix" ] && [ -n "$last_prefix" ]; then
         drop_old_prefix "$last_prefix"
@@ -178,6 +201,10 @@ case ${1:-} in
     --once) learn_once; exit 0 ;;
 esac
 
+held_logged=
+v6_wait=0   # ticks left to skip the re-solicit flip (IPv4-only backoff below)
+v6_backoff=0
+
 while :; do
     learn_once
     # Self-heal the bearer's own public address. The carrier sends no unsolicited router
@@ -194,7 +221,16 @@ while :; do
     # This runs only while the bearer has no global address, which after a normal setup is never:
     # the advertisement's lifetimes are infinite, so the address does not expire and no renewal
     # traffic is needed. It is here for the redial case and for a boot that missed the RA.
-    if ! ip -6 addr show "$BEARER_IF" 2>/dev/null | grep -q 'scope global'; then
+    if ip -6 addr show "$BEARER_IF" 2>/dev/null | grep -q 'scope global'; then
+        v6_wait=0; v6_backoff=0
+    elif [ "$v6_wait" -gt 0 ]; then
+        # IPv4-only bearer (or a carrier that never answers): flipping
+        # disable_ipv6 every 10 s for ever is a flap, not a repair --
+        # each flip tears the bearer's v6 state down and re-solicits.
+        # Back off between flips (learn_once above still runs, so a
+        # prefix that arrives by itself is routed at once).
+        v6_wait=$((v6_wait - 1))
+    else
         # Gate (docs/changxing60/conflicts.md B4): "no global address" is also true while the bearer
         # is still being brought up -- the condition holds for the whole of changxing60cell.sh's
         # registration wait -- and this used to fire on ~every 10 s tick of it. The disable_ipv6
@@ -213,7 +249,15 @@ while :; do
             echo 0 > /proc/sys/net/ipv6/conf/$BEARER_IF/disable_ipv6 2>/dev/null
             sleep 2
             prefix=$(bearer_prefix)
-            [ -n "$prefix" ] && logger -t ndp-learn "bearer re-solicited, prefix $prefix"
+            if [ -n "$prefix" ]; then
+                logger -t ndp-learn "bearer re-solicited, prefix $prefix"
+                v6_wait=0; v6_backoff=0
+            else
+                # 1, 3, 7, 15, then 30 ticks (~5 min) between flips
+                v6_backoff=$((v6_backoff * 2 + 1))
+                [ "$v6_backoff" -gt 30 ] && v6_backoff=30
+                v6_wait=$v6_backoff
+            fi
         fi
     fi
     sleep 10

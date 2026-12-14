@@ -42,10 +42,13 @@ done
 # Validate the whole list before deleting anything: an absolute or parent-escaping
 # entry would rm -rf outside the work tree, and finding it halfway through the list
 # would already have deleted the entries above it.
-while IFS= read -r f; do
+# read returns nonzero on a final line with no trailing newline even
+# though it filled $f; the || arm keeps that last entry from being
+# silently skipped by both loops.
+while IFS= read -r f || [ -n "$f" ]; do
   case "$f" in ''|'#'*) continue ;; esac
   case "$f" in
-    /*|..|../*|*/..|*/../*)
+    /*|.|..|../*|*/..|*/../*)
       echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree)" >&2
       exit 1 ;;
     # Whitespace (incl. a CRLF carriage return) or a glob character makes
@@ -56,8 +59,23 @@ while IFS= read -r f; do
       echo "DELETE-LIST REJECTED: $f (no whitespace or glob characters)" >&2
       exit 1 ;;
   esac
+  # A symlinked intermediate component redirects the rm -rf below
+  # outside the work tree (openwrt/overlay -> /etc would delete
+  # /etc/init.d/...). Check every proper prefix; the final component
+  # itself may be a symlink, rm -rf unlinks it without following it.
+  # A trailing slash makes the final component intermediate too
+  # (rm -rf link/ deletes the target contents), and the loop checks it.
+  p= rest=$f
+  while case "$rest" in */*) true ;; *) false ;; esac; do
+    p=${p:+$p/}${rest%%/*}
+    rest=${rest#*/}
+    if [ -L "$WORK/$p" ]; then
+      echo "DELETE-LIST REJECTED: $f (intermediate component $p is a symlink)" >&2
+      exit 1
+    fi
+  done
 done < "$OVL/delete-list.txt"
-while IFS= read -r f; do
+while IFS= read -r f || [ -n "$f" ]; do
   case "$f" in ''|'#'*) continue ;; esac
   rm -rf "$WORK/$f"
   # Assert, do not assume: a delete that silently did not happen (read-only mount,
@@ -74,9 +92,14 @@ done < "$OVL/delete-list.txt"
 # in the mu300 tree are inert and kept, see delete-list.txt) and fail on any hit.
 # The one allowlisted name is etc/mu300/model, which ufi-tools reads for the device
 # model and build-rootfs.sh hard-gates on.
+# No 2>/dev/null and the find rc is checked: a scan that could not walk
+# part of the tree must fail the build, not report "nothing found".
 leftover=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -iname '*mu300*' \
   ! -path "$WORK/openwrt/overlay/etc/mu300" \
-  ! -path "$WORK/openwrt/overlay/etc/mu300/model" 2>/dev/null)
+  ! -path "$WORK/openwrt/overlay/etc/mu300/model") || {
+  echo "RESIDUAL mu300 scan failed (find could not walk the shipped overlays)" >&2
+  exit 1
+}
 if [ -n "$leftover" ]; then
   echo "RESIDUAL mu300 FILES in the shipped overlays (delete-list.txt needs them):" >&2
   echo "$leftover" >&2
@@ -87,7 +110,10 @@ fi
 # file in either shipped overlay -- ours or an upstream addition -- would
 # grant whoever holds that private key root on every device. build-rootfs.sh
 # re-checks the assembled image; this fails earlier, at overlay time.
-keys=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -name authorized_keys 2>/dev/null)
+keys=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -name authorized_keys) || {
+  echo "AUTHORIZED_KEYS scan failed (find could not walk the shipped overlays)" >&2
+  exit 1
+}
 if [ -n "$keys" ]; then
   echo "AUTHORIZED_KEYS in the shipped overlays (none may ship):" >&2
   echo "$keys" >&2

@@ -10,7 +10,17 @@ COOL=${CHANGXING60_THERMAL_COOL:-75000}
 CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
 
 zone_type() { cat "$1/type" 2>/dev/null; }
-is_cpu_zone() { case $(zone_type "$1") in *[Cc][Pp][Uu]*|*cluster*|*core*) return 0 ;; *) return 1 ;; esac; }
+is_cpu_zone() {
+    # No bare *core*: a GPU zone ("gpu_core", "mali_core") matched it, so
+    # its temperature fed the CPU reading and its trip points could make
+    # this guard exit believing the kernel throttles the CPU. A zone
+    # named only for a core still counts in hottest()'s fallback pass.
+    case $(zone_type "$1") in
+        *[Gg][Pp][Uu]*|*[Mm]ali*) return 1 ;;
+        *[Cc][Pp][Uu]*|*cluster*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 is_virtual_zone() { case $(zone_type "$1") in *virtual*) return 0 ;; *) return 1 ;; esac; }
 
 for z in /sys/class/thermal/thermal_zone*; do
@@ -66,7 +76,13 @@ step() {
         [ "$next" -gt "$cur" ] || return 0
     fi
     if echo "$next" > "$p/scaling_max_freq" 2>/dev/null; then
-        if [ "$dir" -lt 0 ] && [ -z "$ceil" ]; then eval "ceil_$name=$cur"; fi
+        # ceil is the lowest limit seen before we lowered, not the first:
+        # a cap the user set by hand below ours, then a hot step from
+        # there, must not be raised back past the hand-set value when it
+        # cools -- ceil=min(ceil, cur) on every lowering.
+        if [ "$dir" -lt 0 ] && { [ -z "$ceil" ] || [ "$cur" -lt "$ceil" ]; }; then
+            ceil=$cur; eval "ceil_$name=$cur"
+        fi
         eval "cap_$name=$next"
         if [ "$dir" -gt 0 ] && [ "$next" = "$ceil" ]; then
             eval "cap_$name="; eval "ceil_$name="
