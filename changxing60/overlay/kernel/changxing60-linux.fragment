@@ -168,3 +168,21 @@ CONFIG_NFT_FIB_NETDEV=y
 CONFIG_NFT_FWD_NETDEV=y
 CONFIG_NFT_BRIDGE_META=y
 CONFIG_NFT_BRIDGE_REJECT=y
+
+# --- 7552N phone modules (run #55: cache key v2 cold build exposed that these were
+# only ever stale .ko in the cached volume -- the F50 stock base config does not
+# enable them, the 7552N device.config that does is overwritten by build-all.sh.
+# Values from device.config; module-order/touch-ctl/display-modules/vendor-modules
+# load them. phy-sprd-dummy has no in-tree symbol: build-dummyphy.sh builds it.)
+CONFIG_VENDOR_ZTE_LOG_EXCEPTION=m
+CONFIG_VENDOR_ZTE_LOG_COMMON=m
+CONFIG_VENDOR_ZTE_LOG_E_TEST=m
+CONFIG_TOUCHSCREEN_VENDOR_V2=m
+CONFIG_TOUCHSCREEN_AXS=y
+CONFIG_TOUCHSCREEN_BOARD_NAME="camelia"
+CONFIG_TOUCHSCREEN_POINT_REPORT_CHECK=y
+CONFIG_TOUCHSCREEN_LCD_NOTIFY=y
+CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN=m
+CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN_ENHANCE=y
+CONFIG_SPRD_SENSOR_HUB_NEW=m
+CONFIG_ION_CMA_HEAP=m

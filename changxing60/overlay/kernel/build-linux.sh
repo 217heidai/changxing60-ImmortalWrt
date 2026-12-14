@@ -29,6 +29,9 @@ for b in bad: print('  '+b)
 raise SystemExit(1 if bad else 0)
 P
 cp $OUT/.config /work/linux.config
+# no module of an earlier build may linger (run #55: stale .ko in the cached
+# volume masked modules the config no longer builds, until a cold build)
+find $OUT -name '*.ko' -delete
 start=$(date +%s)
 # pipefail above makes a failed make fail the script; the grep is masked
 # locally because "no line matched" (exit 1) is not a build failure.
