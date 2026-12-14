@@ -101,8 +101,16 @@ jobs:
         run: |
           if [ -f ci-work/kernel-volume.tar.zst ]; then
             echo "cached kernel volume: $(du -sh ci-work/kernel-volume.tar.zst | cut -f1)"
-            docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol'
-            docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+            # A corrupt archive must not self-lock the cache: failing here
+            # left the same bad entry to be restored (restore-keys) and
+            # fail every later run. Clear the half-unpacked volume and
+            # cold-build instead; the pack step re-caches a good archive.
+            if docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol'; then
+              docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+            else
+              echo "::warning::cached kernel volume is corrupt; clearing it and cold-building"
+              docker volume rm -f mu300-kernel || true
+            fi
             rm -f ci-work/kernel-volume.tar.zst
           else
             echo "no cached kernel volume: cold build"
@@ -173,7 +181,16 @@ jobs:
         run: |
           docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
           docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst'
-          ls -lh ci-work/kernel-volume.tar.zst
+          # Verify before the save step caches it: a truncated archive
+          # cached under this key would be restored by every later run.
+          # On failure drop the archive so nothing corrupt is saved (the
+          # save step then has no file and is a no-op warning).
+          if docker run --rm -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -t /backup/kernel-volume.tar.zst'; then
+            ls -lh ci-work/kernel-volume.tar.zst
+          else
+            echo "::warning::packed kernel volume failed zstd -t; not caching it"
+            rm -f ci-work/kernel-volume.tar.zst
+          fi
 
       - name: Save the kernel build volume to cache
         if: success()
@@ -402,7 +419,6 @@ jobs:
           [ "$(git -C e5 rev-parse HEAD)" = "$E5_REV" ] || {
             echo "::error::e5-linux HEAD is not the pinned $E5_REV"; exit 1; }
           git -C e5 submodule update --init --depth 1
-          python3 -m py_compile e5/openwrt/bundle/flash.py
           mkdir -p installer-bundle
           cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
             e5/openwrt/bundle/part-two-stage.py \
@@ -426,6 +442,10 @@ jobs:
           cp e5/boot/storage.sh installer-bundle/storage.sh
           # changxing60 is UFS: flash.py requires the static identity helper.
           python3 e5/tools/build-ufs-id.py --out installer-bundle/e5-ufs-id
+          # Compile-check every staged bundle .py, not just flash.py: the
+          # helpers are imported/called by the installer on the host, and
+          # a syntax error in one would surface mid-flash.
+          PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile installer-bundle/*.py
           ls installer-bundle/
 
       - name: Download the kernel
