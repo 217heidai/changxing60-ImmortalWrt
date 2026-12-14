@@ -124,6 +124,7 @@ jobs:
         run: |
           mkdir -p work/busybox/ext/usr/bin
           curl -fsSL -o /tmp/busybox.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          echo 'b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  /tmp/busybox.tar.bz2' | sha256sum -c -
           tar -xjf /tmp/busybox.tar.bz2 -C /tmp
           cd /tmp/busybox-1.36.1
           make defconfig
@@ -508,7 +509,7 @@ jobs:
             --installer-bundle installer-bundle \
             --mu300-tree mu300 \
             --profile changxing60/files/device-profile.json \
-            --version "$(date -u +%Y%m%d)-immortalwrt-25.12.2-$(cut -c1-7 mu300-rev.txt)-r${{ github.run_id }}" \
+            --version "$(date -u +%Y%m%d)-immortalwrt-${MU300_WRT_VER}-$(cut -c1-7 mu300-rev.txt)-r${{ github.run_id }}" \
             --out out/releases
           ls -la out/releases/
 
