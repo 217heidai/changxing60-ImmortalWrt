@@ -190,3 +190,19 @@ CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN=m
 CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN_ENHANCE=y
 CONFIG_SPRD_SENSOR_HUB_NEW=m
 CONFIG_ION_CMA_HEAP=m
+# Charger stack (run #58: kernel+rootfs green, package gate missing
+# zte_power_supply.ko; same stale-.ko masking as #55 -- F50 stock disables the
+# whole SQC stack, values from device.config; module-order loads all six:
+# zte_power_supply/zte_misc/charger_policy_service/sqc_netlink/sqc_charger/
+# sqc_bq2560x. The =y lines are their gates/version, as in device.config.)
+CONFIG_ZTE_POWER_SUPPLY=m
+CONFIG_ZTE_POWER_SUPPLY_COMMON=y
+CONFIG_VENDOR_ZTE_MISC=m
+CONFIG_VENDOR_CHARGER_POLICY_SERVICE=m
+CONFIG_VENDOR_SQC_CHARGER=y
+CONFIG_VENDOR_SQC_CHARGER_V8=y
+CONFIG_VENDOR_SQC_CHARGER_VERSION="sqc_v8"
+CONFIG_VENDOR_SQC_COMM_MODULE=y
+CONFIG_VENDOR_SQC_MODULE=m
+CONFIG_VENDOR_SQC_NETLINK=m
+CONFIG_VENDOR_SQC_BQ2560X=m
