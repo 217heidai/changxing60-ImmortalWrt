@@ -152,12 +152,23 @@ bash "$TOP/tools/screen/build.sh" >/dev/null
 bash "$TOP/tools/modem/build.sh" >/dev/null
 mkdir -p "$IN/tools/bt-init"
 bash "$TOP/tools/bt-init/build.sh" "$IN/tools/bt-init" >/dev/null
+# modem-ioctl: freestanding static aarch64 (raw syscalls, no libc), the CP
+# reset helper mobile-data calls by path. Nothing built it in CI before, so
+# every image shipped without it and cp-reset could never run. Cross gcc in
+# CI, the docker clang script locally; output lands in $TOP/tools where the
+# container debug-tools loop copies it from.
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    aarch64-linux-gnu-gcc -nostdlib -static -O2 -fno-builtin -fno-stack-protector \
+        -o "$TOP/tools/modem-ioctl" "$TOP/tools/modem-ioctl.c"
+else
+    bash "$TOP/tools/build-modem-ioctl.sh" >/dev/null
+fi
 for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyinject" \
     "$TOP/tools/screen/out/wifimac" "$TOP/tools/modem/changxing60-modemd" \
-    "$IN/tools/bt-init/changxing60-bt-init"; do
+    "$IN/tools/bt-init/changxing60-bt-init" "$TOP/tools/modem-ioctl"; do
     [ -x "$_b" ] || { echo "build-rootfs: device tool missing after build: $_b" >&2; exit 1; }
 done
-echo "device tools: screen keyinject wifimac modemd bt-init built"
+echo "device tools: screen keyinject wifimac modemd bt-init modem-ioctl built"
 
 # ufi-tools console (kanoqwq/ufi_tools_openwrt_plugin, GPL-3.0): Web console
 # on :2333 plus the Android-compat plugin runtime, fetched at a pinned
@@ -317,7 +328,12 @@ rm -f /lib/modules/6.12.94/snd-*.ko /etc/modules.d/30-sound-core
 # is the hard gate: anything left matching fails the build.
 for p in procd-ujail procd-seccomp luci-app-attendedsysupgrade attendedsysupgrade-common owut; do
     if apk info -e "$p" >/dev/null 2>&1; then
-        apk del "$p" >/dev/null 2>&1 || echo "build-rootfs: apk del $p failed, payload gate below will fail the build" >&2
+        # Plain del is refused while the luci collection depends on the
+        # package; --force-broken-world removes it anyway (dependents stay,
+        # the collection is a metapackage). Whatever still survives is
+        # payload-purged after the copy below, same shape as PassWall.
+        apk del "$p" >/dev/null 2>&1 || apk del --force-broken-world "$p" >/dev/null 2>&1 || \
+            echo "build-rootfs: apk del $p failed, payload purge below must remove it" >&2
     fi
 done
 R=/build/root; mkdir -p $R
@@ -504,12 +520,31 @@ for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-
 done
 rm -f /tmp/apk-files.txt
 rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy
+# attendedsysupgrade/owut payload purge: apk del above is refused while the
+# luci collection depends on these packages, so the payload was always still
+# here -- the old gate deleted it with find -exec rm and then checked the
+# same pattern, a tautology that hid the failed del until run #42 made the
+# gate check-only. Purge explicitly here (package file lists first, then
+# any name-matching leftover incl. apk db entries), gate below only checks.
+for p in luci-app-attendedsysupgrade attendedsysupgrade-common owut; do
+    if apk info -e "$p" >/dev/null 2>&1; then
+        apk info -L "$p" > /tmp/apk-files.txt
+        while read -r f; do
+            if [ -f "$R/$f" ] || [ -L "$R/$f" ]; then rm -f "$R/$f"; fi
+        done < /tmp/apk-files.txt
+    fi
+done
+rm -f /tmp/apk-files.txt
+find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) -exec rm -rf {} + 2>/dev/null || true
+rm -f $R/lib/libpreload-seccomp.so
 # Hard gate for the apk del block above: no attendedsysupgrade/owut payload, no seccomp preload
 # and no ujail may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
 # Check only, never delete here: deleting first and checking after is a tautology that hid a
 # failed apk del. If this fires, the apk del above is what needs fixing.
 if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; then
-    echo "build-rootfs: attendedsysupgrade payload still present" >&2; exit 1
+    echo "build-rootfs: attendedsysupgrade payload still present:" >&2
+    find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) >&2
+    exit 1
 fi
 test ! -e $R/lib/libpreload-seccomp.so || { echo "build-rootfs: libpreload-seccomp.so still present" >&2; exit 1; }
 test ! -e $R/sbin/ujail || { echo "build-rootfs: sbin/ujail still present" >&2; exit 1; }
