@@ -7,7 +7,9 @@ A=/opt/changxing60/android
 # through to their `|| mount ...` side and /dev, /proc and /sys get re-mounted on every run.
 export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin"
 mkdir -p /dev/socket /dev/block/by-name
-[ -S /dev/socket/logdw ] || { /opt/changxing60/bin/logdw /dev/socket/logdw >> /var/log/android-logcat.txt 2>&1 & sleep 1; }
+# Truncate first, under a tight umask: the log is append-only otherwise and grows for the whole
+# boot, and logcat lines are nobody else's business.
+[ -S /dev/socket/logdw ] || { ( umask 077; : > /var/log/android-logcat.txt; chmod 600 /var/log/android-logcat.txt 2>/dev/null; exec /opt/changxing60/bin/logdw /dev/socket/logdw >> /var/log/android-logcat.txt 2>&1 ) & sleep 1; }
 # bind the read-only Android property area instead of copying it: it is ~85 MiB (RAM on tmpfs) and OpenWrt's /dev
 # is a 512 KiB tmpfs, where the copy silently ends up as empty files and modem_control never boots the modem
 if ! [ -s /dev/__properties__/property_info ]; then

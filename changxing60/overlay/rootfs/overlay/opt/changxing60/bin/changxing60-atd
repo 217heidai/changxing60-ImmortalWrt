@@ -160,6 +160,9 @@ open_tty || { echo "changxing60-atd: cannot open $DEV" >&2; exit 1; }
 # purpose: reopening a SIPC channel is the one operation that can lose it.
 URCDIR=$DIR/urc
 URCMAX=${CHANGXING60_AT_URC_MAX:-65536}
+case $URCMAX in ''|*[!0-9]*) URCMAX=65536 ;; esac
+# Cheap cap, shared by every writer of a URC log: start over rather than grow without end, /run is RAM.
+urc_cap() { [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -gt "$URCMAX" ] && : > "$1"; }
 mkdir -p "$URCDIR"
 # root's alone: with caller id on (AT+CLIP=1, changxing60-voice watch) every ring writes the caller's number here, and
 # +CUSD answers and +CMTI were always in it. Every reader is root (mobile-data, changxing60-ussd, changxing60-voice, the panel).
@@ -187,6 +190,7 @@ cmt_frame() {  # cmt_frame HEADER FD LOG: the line after a +CMT header, from FD,
         echo "changxing60-atd: a message delivered directly (+CMT) could not be spooled; it stays unacknowledged" >&2
         printf '%s\n' "+CMT (not spooled)" >> "$3" 2>/dev/null
     fi
+    urc_cap "$3"
 }
 # '-' and not ':-': a value that is set but empty means this daemon opens no URC channel at all. With ':-' a
 # second daemon (another command channel) fell back to nr0 as well, and several readers split that stream.
@@ -202,8 +206,7 @@ for n in ${CHANGXING60_AT_URC_CHANNELS-$((SIM_SLOT * 3))}; do
             urc=${urc%"$CR"}
             case $urc in '+CMT:'*) cmt_frame "$urc" 0 "$log"; continue ;; esac
             printf '%s\n' "$urc" >> "$log"
-            # cheap cap: start over rather than grow without end, /run is RAM
-            [ "$(wc -c < "$log" 2>/dev/null || echo 0)" -gt "$URCMAX" ] && : > "$log"
+            urc_cap "$log"
         done < "$other"
     ) &
     drainers="$drainers $!"
@@ -266,7 +269,10 @@ drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nob
         # The modem's echo of a command is no announcement, and a command can carry a secret (an APN password in
         # AT+CGPCO, a PIN in AT+CPIN): it is thrown away and never reaches the log, which outlives the command.
         case $junk in [Aa][Tt]*) junk= ;; esac
-        [ -n "$junk" ] && printf '%s\n' "$junk" >> "$URCDIR/$(basename "$DEV").log" 2>/dev/null
+        if [ -n "$junk" ]; then
+            printf '%s\n' "$junk" >> "$URCDIR/$(basename "$DEV").log" 2>/dev/null
+            urc_cap "$URCDIR/$(basename "$DEV").log"
+        fi
         # quiet again (a partial line was kept above): done, unless a final code is still owed
         if [ "$rc" != 0 ] && { [ "${2:-0}" != 1 ] || [ "$seen_final" = 1 ]; }; then break; fi
     done

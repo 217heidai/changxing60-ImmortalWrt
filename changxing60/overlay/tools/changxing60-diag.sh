@@ -18,6 +18,7 @@ IFACE=sipa_eth0
 PROBE=223.5.5.5
 RMRES=/sys/kernel/debug/sipa/rm_res
 DIR=/root/diag
+umask 077   # snapshots carry logread/dmesg-adjacent detail; root's alone
 
 # Re-run ourselves through tee so the snapshot both prints and persists. Two things this has to
 # get right: the marker stops the second copy from recursing, and the explicit exit stops the
@@ -25,7 +26,7 @@ DIR=/root/diag
 # there replaces only the subshell and the parent would print the whole snapshot a second time.
 if [ -z "$CHANGXING60_DIAG_TEE" ]; then
     up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-    if mkdir -p "$DIR" 2>/dev/null && [ -w "$DIR" ]; then
+    if mkdir -p "$DIR" 2>/dev/null && chmod 700 "$DIR" 2>/dev/null && [ -w "$DIR" ]; then
         CHANGXING60_DIAG_TEE=$DIR/${up}s.log
         export CHANGXING60_DIAG_TEE
         "$0" "$@" 2>&1 | tee "$CHANGXING60_DIAG_TEE"
@@ -132,3 +133,7 @@ echo "== logread tail"
 logread 2>/dev/null | tail -15
 
 [ -n "$CHANGXING60_DIAG_TEE" ] && echo "(snapshot also at $CHANGXING60_DIAG_TEE)"
+
+# Keep the newest 30 snapshots, the same bound bootdiag keeps on this directory: one file per run
+# on the ext4 is otherwise unbounded. The snapshot just written is the newest, so it survives.
+ls -t "$DIR"/*.log 2>/dev/null | tail -n +31 | while read -r f; do rm -f "$f"; done

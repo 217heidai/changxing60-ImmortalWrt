@@ -68,14 +68,20 @@ urc_tail() {
     # The daemon that writes this log truncates it at CHANGXING60_AT_URC_MAX; a mark past the new end is not a
     # reason to skip the file, it means start from the beginning of what is there.
     [ "$_total" -lt "$_mark" ] && _mark=0
+    [ "$_total" -gt "$_mark" ] || { printf '%s' "$_total" > "$2" 2>/dev/null; return 0; }
+    # The new lines are captured before the mark moves, and only as many as the count saw: a line landing
+    # between the count and the tail is next time's, not read now and again then; and a mark moved first
+    # would lose these lines if the tail, or this daemon, died before they were printed.
+    _new=$(tail -n +$((_mark + 1)) "$1" 2>/dev/null | head -n $((_total - _mark)))
     printf '%s' "$_total" > "$2" 2>/dev/null
-    [ "$_total" -gt "$_mark" ] || return 0
-    tail -n +$((_mark + 1)) "$1" 2>/dev/null
+    [ -n "$_new" ] && printf '%s\n' "$_new"
+    return 0
 }
 
 # The caller's number out of "+CLIP: "+8613800138000",145,,,,0 - empty when the network withheld it, which is
-# the ordinary case for a withheld number and not an error.
-clip_number() { awk -F'"' '/^\+CLIP:/ { print $2; exit }'; }
+# the ordinary case for a withheld number and not an error. The last +CLIP in the batch, not the first: a
+# batch can hold the tail of one call and the head of the next, and it is the next one that is ringing.
+clip_number() { awk -F'"' '/^\+CLIP:/ { n = $2 } END { print n }'; }
 
 # The modem's own account of the first call: "idx dir stat number", or nothing when there is no call.
 parse_clcc() {
@@ -169,7 +175,7 @@ poll() {
 
     # shellcheck disable=SC2086
     set -- $line
-    new_idx=$1; new_dir=$2; new_stat=$3; new_num=$4
+    new_idx=$1; new_dir=$2; new_stat=$3; new_num=${4:-}
     lstate=$(stat_name "$new_stat") || return 0      # a stat we do not know is not a state to invent a name for
     ldir=out
     [ "$new_dir" = 1 ] && ldir=in
@@ -196,6 +202,9 @@ poll() {
             : ;;
     esac
 
+    # The number can arrive after the call does (a withheld +CLIP, then the modem reporting it): the name
+    # follows the number, not only the call's first poll.
+    [ "$lnum" = "$curnum" ] || curname=$(contact_name "$lnum")
     cur=$lstate; curnum=$lnum; curidx=$new_idx
     state_write "$cur" "$curdir" "$curnum" "$curname" "$curidx" "$since" "$talk"
     say "state: $cur $(echo "$curnum" | mask)"
@@ -208,13 +217,20 @@ poll() {
 # It is retried from poll() until it takes, because the first attempt can land before there is anything to talk
 # to: this daemon starts in the same boot as the one that owns the channel, and a modem still coming up refuses
 # a command it will accept a minute later. Without the retry, a caller id that missed its one chance at boot
-# would be missing for the whole boot.
+# would be missing for the whole boot. Thirty tries is the end of it, though: a modem that has refused that
+# many polls is not coming up, it does not want caller id, and asking for ever is a command on the shared
+# channel every poll for nothing.
 clip_ok=0
+clip_tries=0
 try_clip() {
     [ "$clip_ok" = 1 ] && return 0
+    [ "$clip_tries" -ge 30 ] && return 0
+    clip_tries=$((clip_tries + 1))
     if "$AT" -t 8 'AT+CLIP=1' >/dev/null 2>&1; then
         clip_ok=1
         say "caller id on"
+    elif [ "$clip_tries" -ge 30 ]; then
+        say "caller id could not be turned on in 30 tries; not asking again"
     fi
     return 0
 }
@@ -241,8 +257,8 @@ rm -f "$VREJECT" 2>/dev/null   # a marker from before this boot describes nothin
 
 # Start reading the URC logs from their end, not their beginning. A respawn mid-boot would otherwise replay every
 # RING and +CLIP since the channel was opened and announce a call that ended long ago.
-for _f in stty_nr0 stty_nr1; do
-    wc -l < "$VURCDIR/$_f.log" 2>/dev/null > "$VDIR/mark.$_f" || echo 0 > "$VDIR/mark.$_f"
+for _f in nr0 nr1; do
+    wc -l < "$VURCDIR/stty_$_f.log" 2>/dev/null > "$VDIR/mark.$_f" || echo 0 > "$VDIR/mark.$_f"
 done
 
 last=0

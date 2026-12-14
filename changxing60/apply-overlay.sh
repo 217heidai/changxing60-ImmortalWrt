@@ -39,10 +39,42 @@ done
 
 # 3. Delete mu300-only files the 7552N build does not use (see delete-list.txt).
 # rm -rf handles both files and directories; missing entries are not an error.
+# Validate the whole list before deleting anything: an absolute or parent-escaping
+# entry would rm -rf outside the work tree, and finding it halfway through the list
+# would already have deleted the entries above it.
+while IFS= read -r f; do
+  case "$f" in ''|'#'*) continue ;; esac
+  case "$f" in
+    /*|..|../*|*/..|*/../*)
+      echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree)" >&2
+      exit 1 ;;
+  esac
+done < "$OVL/delete-list.txt"
 while IFS= read -r f; do
   case "$f" in ''|'#'*) continue ;; esac
   rm -rf "$WORK/$f"
+  # Assert, do not assume: a delete that silently did not happen (read-only mount,
+  # a path that came back as a symlink) ships the mu300 file it was meant to drop.
+  if [ -e "$WORK/$f" ] || [ -L "$WORK/$f" ]; then
+    echo "DELETE FAILED: $f still present after rm -rf" >&2
+    exit 1
+  fi
 done < "$OVL/delete-list.txt"
+
+# 3b. Residual mu300 names in the trees that ship. The delete list only drops what it
+# names, so an upstream addition under a mu300 name would sail through it; scan the
+# two overlay trees (the parts that reach the image -- other-device files elsewhere
+# in the mu300 tree are inert and kept, see delete-list.txt) and fail on any hit.
+# The one allowlisted name is etc/mu300/model, which ufi-tools reads for the device
+# model and build-rootfs.sh hard-gates on.
+leftover=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -iname '*mu300*' \
+  ! -path "$WORK/openwrt/overlay/etc/mu300" \
+  ! -path "$WORK/openwrt/overlay/etc/mu300/model" 2>/dev/null)
+if [ -n "$leftover" ]; then
+  echo "RESIDUAL mu300 FILES in the shipped overlays (delete-list.txt needs them):" >&2
+  echo "$leftover" >&2
+  exit 1
+fi
 
 # 4. Summary: how far the work tree now stands from pristine mu300.
 n=$(git -C "$WORK" status --porcelain | wc -l)

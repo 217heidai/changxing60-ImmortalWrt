@@ -12,13 +12,17 @@
 # lifted from kanoqwq's project), so it is also the .ko filename. A rename pass did rewrite it here once, which
 # made this line ask modprobe for a module that has never existed on either kernel -- and a missing .ko is
 # silent, so the only symptom would have been the "no message from modprobe" line below.
+# timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
+# if it is absent run the load directly -- a missing timeout must not skip the module.
+PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 case "$(uname -r)" in
 6.*) MODULES="mali_kbase mu300_thermal sprd_pmic_wdt" ;;
 *)   MODULES="sprd_soc_thm thermal-generic-adc sprd_cpu_cooling leds-sc27xx-bltc zte_sar zte_card_holder_det sc27xx-vibra sprd_cp_dvfs sprd_ddr_dvfs sprd_gpu_cooling mali_kbase" ;;
 esac
 
 for m in $MODULES; do
-    if modprobe "$m" 2>/tmp/changxing60-modprobe.err; then
+    if $TO modprobe "$m" 2>/tmp/changxing60-modprobe.err; then
         echo "loaded $m"
     else
         why=$(cat /tmp/changxing60-modprobe.err)

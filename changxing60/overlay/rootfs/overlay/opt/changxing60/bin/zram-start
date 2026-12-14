@@ -1,9 +1,13 @@
 #!/bin/sh
 # Compressed swap in RAM: about half of RAM as lz4-compressed zram, preferred over any other swap.
 set -e
+# timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
+# if it is absent run the load directly -- a missing timeout must not skip the module.
+PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 # OpenWrt's modprobe (ubox kmodloader) ignores module parameters, so ask for the module by name and
 # let it default to one device.
-[ -e /sys/block/zram0 ] || modprobe zram
+[ -e /sys/block/zram0 ] || $TO modprobe zram
 # busybox swapon has no --show, and re-running this script must not reset a zram that is already
 # swapping: /proc/swaps is the portable check.
 if ! grep -q "^/dev/zram0 " /proc/swaps; then

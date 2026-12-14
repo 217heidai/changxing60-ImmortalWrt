@@ -583,6 +583,16 @@ for b in usr/bin/sing-box usr/sbin/haproxy usr/bin/smartdns usr/bin/geoview \
          usr/bin/sslocal usr/bin/ssserver usr/bin/v2ray-plugin usr/bin/obfs-local; do
     test ! -e $R/$b || { echo "build-rootfs: $b not purged" >&2; exit 1; }
 done
+# Record the package set this image was built from, in the image and in the build log:
+# the feed moves under us, and "which version shipped" is otherwise unanswerable after
+# the fact. This is the apk db record, so it still lists the payload-purged packages
+# above (non-Xray cores, attendedsysupgrade/owut) whose files were deleted while their
+# db entries were kept for the solver -- presence here does not mean the payload ships.
+mkdir -p $R/etc/changxing60
+echo "# apk db record at build time; payload-purged packages are still listed (db entry kept, files deleted)" > $R/etc/changxing60/apk-packages.txt
+apk info -v | sort >> $R/etc/changxing60/apk-packages.txt
+test -s $R/etc/changxing60/apk-packages.txt
+cat $R/etc/changxing60/apk-packages.txt
 # Key binaries must land in the image: the copies above are all conditional
 # on their mount existing, so a missing mount shipped silently before.
 # Host-built device tools, modem_control from android-subset, the static

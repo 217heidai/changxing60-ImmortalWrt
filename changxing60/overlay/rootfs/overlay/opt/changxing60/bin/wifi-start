@@ -4,6 +4,10 @@
 # loaded because wcn_bsp links against their symbols (modinfo depends). All four are modules,
 # flat in /lib/modules/<release> -- no modules.dep on this rootfs, so insmod by path.
 set -e
+# timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
+# if it is absent run the load directly -- a missing timeout must not skip the module.
+PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 command -v depmod >/dev/null && depmod -a
 [ -e /sys/class/net/wlan0 ] && exit 0   # the WCN drivers cannot be reloaded; never load them twice
 K=${CHANGXING60_KMOD:-/lib/modules/$(uname -r)}
@@ -11,11 +15,11 @@ K=${CHANGXING60_KMOD:-/lib/modules/$(uname -r)}
 for m in pcie-sprd-misc pcie-sprd wcn_bsp sprd_wlan_combo; do
     n=$(echo "$m" | tr - _)
     grep -q "^$n " /proc/modules && continue
-    modprobe "$m" 2>/dev/null && continue
+    $TO modprobe "$m" 2>/dev/null && continue
     f=$K/$m.ko
     [ -f "$f" ] || f=$K/extra/$m.ko
     if [ -f "$f" ]; then
-        insmod "$f" || echo "wifi-start: insmod $m failed" >&2
+        $TO insmod "$f" || echo "wifi-start: insmod $m failed" >&2
     else
         echo "wifi-start: missing $m.ko" >&2
     fi

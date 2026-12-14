@@ -56,6 +56,7 @@ import os
 import re
 import select
 import signal
+import stat
 import struct
 import sys
 import threading
@@ -114,7 +115,8 @@ VOLUME_CURVE_ENTRIES = 7
 
 # --------------------------------------------------------------------------------------------
 # Paths. Every one is overridable so the host-side tests can run without a sound card.
-RUN = os.environ.get('CHANGXING60_VOICE_AUDIO_RUN', '/run/changxing60-voice-audio')
+RUN = os.environ.get('CHANGXING60_VOICE_AUDIO_RUN', '/run/changxing60-voice-audio').rstrip('/') \
+    or '/run/changxing60-voice-audio'
 CONF = os.environ.get('CHANGXING60_VOICE_AUDIO_CONF', '/etc/changxing60/voice-audio.conf')
 LOG = os.environ.get('CHANGXING60_VOICE_AUDIO_LOG', '/root/voice-audio.log')
 FIRMWARE = os.environ.get('CHANGXING60_VOICE_AUDIO_FIRMWARE', '/lib/firmware')
@@ -125,6 +127,10 @@ TURNING = os.environ.get('CHANGXING60_VOICE_AUDIO_TURNING', '/dev/vbc_turning%d'
 PIDFILE = os.path.join(RUN, 'pid')
 STATEFILE = os.path.join(RUN, 'state')
 CTLFIFO = os.path.join(RUN, 'ctl')
+# Beside RUN, not in it: a lock file must outlive the monitor (unlinking a held flock lets the
+# next starter lock a fresh inode alongside the old holder), and RUN itself is emptied on stop.
+LOCKFILE = RUN + '.lock'        # lifecycle: held by the monitor for its whole life
+CTLLOCKFILE = RUN + '.ctl.lock'  # serialises send_command callers against each other
 
 # A call is 8000 Hz S16 mono, and the FE is a 640-frame period in a 1280-frame buffer.
 VOICE_RATE = 8000
@@ -243,11 +249,43 @@ def log(message):
     """One line to the log, and to stderr when there is no log to write to."""
     line = '%s changxing60-voice-audio: %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), message)
     try:
-        with open(LOG, 'a') as handle:
+        with os.fdopen(os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as handle:
             handle.write(line)
     except OSError:
         sys.stderr.write(line)
         sys.stderr.flush()
+
+
+def run_dir_ok():
+    """RUN is a real directory owned by root -- not a symlink somebody planted, not theirs.
+
+    lstat, so a symlink fails S_ISDIR. Everything in RUN (pid, ctl fifo) is trusted on sight by
+    the CLI, so a RUN another user controls is a ctl fifo they can write and a pid they can pick.
+    """
+    try:
+        info = os.lstat(RUN)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+
+
+def unlink_own(paths):
+    """Unlink pid/state/ctl only while the pidfile still names this process.
+
+    A monitor that was superseded (or whose pidfile a newer start replaced) must not delete the
+    newer monitor's files on its way out.
+    """
+    try:
+        with open(PIDFILE) as handle:
+            if int(handle.read().strip()) != os.getpid():
+                return
+    except (OSError, ValueError):
+        return
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 # ============================================================================================
@@ -974,11 +1012,12 @@ class Monitor:
             self.pipe_fd = os.open(PIPE_VOICE, os.O_RDWR)
         except OSError as error:
             raise Failure('cannot open %s: %s' % (PIPE_VOICE, error.strerror))
-        os.makedirs(RUN, mode=0o700, exist_ok=True)
-        try:
-            os.unlink(CTLFIFO)
-        except FileNotFoundError:
-            pass
+        if not run_dir_ok():
+            raise Failure('%s is not a root-owned directory; refusing' % RUN)
+        if os.path.lexists(CTLFIFO):
+            unlink_own((CTLFIFO,))
+            if os.path.lexists(CTLFIFO):
+                raise Failure('%s belongs to another monitor; refusing' % CTLFIFO)
         os.mkfifo(CTLFIFO, 0o600)
         self.ctl_fd = os.open(CTLFIFO, os.O_RDWR | os.O_NONBLOCK)
         self.wake = os.pipe()
@@ -1128,11 +1167,7 @@ class Monitor:
                     os.close(fd)
                 except OSError:
                     pass
-        for path in (STATEFILE, PIDFILE, CTLFIFO):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        unlink_own((STATEFILE, PIDFILE, CTLFIFO))
         log('monitor stopped')
 
 
@@ -1161,6 +1196,8 @@ running. stop ends it and puts the mixer back the way it was found. Neither one 
 
 
 def daemon_pid():
+    if not run_dir_ok():
+        return None
     try:
         with open(PIDFILE) as handle:
             pid = int(handle.read().strip())
@@ -1168,6 +1205,11 @@ def daemon_pid():
         return None
     try:
         os.kill(pid, 0)
+        # The pid alone proves nothing after a reboot or a wrap: it may now be somebody else's
+        # process, and cmd_stop would signal it. It has to still be this program.
+        with open('/proc/%d/cmdline' % pid, 'rb') as handle:
+            if b'changxing60-voice-audio' not in handle.read():
+                return None
     except OSError:
         return None
     return pid
@@ -1187,6 +1229,26 @@ def read_state():
 
 
 def send_command(line, timeout=5.0):
+    """One caller at a time: the reply is 'the state seq moved', which two concurrent callers
+    would both claim for whichever command landed first. A separate lock from the lifecycle
+    one -- that is held by the monitor itself, so taking it here would wait for the call to end."""
+    if daemon_pid() is None:
+        print('changxing60-voice-audio: no call audio is running', file=sys.stderr)
+        return 1
+    try:
+        lock_fd = os.open(CTLLOCKFILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        print('changxing60-voice-audio: cannot reach the monitor: %s' % error.strerror,
+              file=sys.stderr)
+        return 1
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _send_command(line, timeout)
+    finally:
+        os.close(lock_fd)
+
+
+def _send_command(line, timeout=5.0):
     """Write one command to the monitor's fifo and wait for the state file to move on."""
     pid = daemon_pid()
     if pid is None:
@@ -1227,6 +1289,7 @@ def print_status(state=None):
 
 
 def cmd_start(argv):
+    os.umask(0o077)   # pid/state/ctl/log are root's alone; the monitor inherits this
     options = {'output': None, 'band': None, 'volume': None}
     while argv:
         word = argv.pop(0)
@@ -1238,7 +1301,33 @@ def cmd_start(argv):
         else:
             print('changxing60-voice-audio: unknown option %r' % word, file=sys.stderr)
             return 2
+    try:
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    if not run_dir_ok():
+        print('changxing60-voice-audio: %s is not a root-owned directory; refusing' % RUN,
+              file=sys.stderr)
+        return 1
+    # Exactly one monitor, decided by a lock and not by the pidfile: two starters racing both
+    # saw "no daemon" and both forked, and the second replaced the ctl fifo under the first.
+    # Non-blocking -- a holder means a monitor is already running (or starting), which is the
+    # answer this command gives anyway. lock_fd is never closed here: the forked monitor
+    # inherits it and holds the lock for its whole life, and the parent exiting only drops
+    # its duplicate descriptor, not the lock.
+    try:
+        lock_fd = os.open(LOCKFILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        print('changxing60-voice-audio: cannot open %s: %s' % (LOCKFILE, error.strerror),
+              file=sys.stderr)
+        return 1
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print_status()
+        return 0
     if daemon_pid() is not None:
+        # A monitor from before the lock existed: it holds no flock, but it is still running.
         print_status()
         return 0
     config = read_config()
@@ -1255,7 +1344,18 @@ def cmd_start(argv):
     if options['volume'] is not None:
         config['volume'] = options['volume']
 
-    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    # Cap the log before forking, while no monitor holds it open: keep the newest 64 KiB of a
+    # log past 256 KiB. /root is the ext4, and this file otherwise grows for the life of the box.
+    try:
+        if os.path.getsize(LOG) > 256 * 1024:
+            with open(LOG, 'rb') as handle:
+                handle.seek(-64 * 1024, os.SEEK_END)
+                tail = handle.read()
+            with open(LOG, 'wb') as handle:
+                handle.write(tail)
+        os.chmod(LOG, 0o600)
+    except OSError:
+        pass
     read_end, write_end = os.pipe()
     pid = os.fork()
     if pid:
@@ -1292,7 +1392,7 @@ def cmd_start(argv):
     null = os.open('/dev/null', os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
-    sink = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    sink = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.dup2(sink, 1)
     os.dup2(sink, 2)
     os.close(sink)
@@ -1327,10 +1427,7 @@ def cmd_start(argv):
             audio.stop()
         except Failure:
             pass
-        try:
-            os.unlink(PIDFILE)
-        except OSError:
-            pass
+        unlink_own((PIDFILE,))
         os._exit(1)
     monitor = Monitor(audio)
     try:
@@ -1341,10 +1438,7 @@ def cmd_start(argv):
             audio.stop()
         except Failure:
             pass
-        try:
-            os.unlink(PIDFILE)
-        except OSError:
-            pass
+        unlink_own((PIDFILE,))
         os._exit(1)
     report('ok')
     try:
@@ -1356,11 +1450,7 @@ def cmd_start(argv):
         except Failure:
             pass
     finally:
-        for path in (PIDFILE, STATEFILE, CTLFIFO):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        unlink_own((PIDFILE, STATEFILE, CTLFIFO))
     os._exit(0)
 
 

@@ -21,6 +21,10 @@
 # $LOG (default /root/audio-load.log) as well as to stderr, because the console only carries
 # ERR and above: without a file there is no record at all of what happened.
 set -u
+# timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
+# if it is absent run the load directly -- a missing timeout must not skip the module.
+PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 
 MODDIR=${CHANGXING60_MODDIR:-/lib/modules/$(uname -r)}
 LOG=${CHANGXING60_AUDIO_LOG:-/root/audio-load.log}
@@ -136,7 +140,7 @@ while [ "$todo" -gt 0 ] && [ "$passes" -lt 4 ]; do
             todo=$((todo - 1))
             continue
         fi
-        out=$(insmod "$MODDIR/$m.ko" 2>&1)
+        out=$($TO insmod "$MODDIR/$m.ko" 2>&1)
         if [ $? -eq 0 ] && loaded "$m"; then
             [ "$VERBOSE" = 1 ] && echo "load  $m"
             log "loaded: $m"

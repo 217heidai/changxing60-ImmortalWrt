@@ -78,10 +78,12 @@ TAB=$(printf '\t')
 # pool path.
 RUNDIR=${CHANGXING60_SMS_RUN:-/run}
 [ -d "$RUNDIR" ] || RUNDIR=${TMPDIR:-/tmp}
-# md5sum first: OpenWrt's busybox has no cksum
-LOCK=$RUNDIR/changxing60-sms-pool.$(printf '%s' "$POOL" | { md5sum 2>/dev/null || cksum; } | cut -d' ' -f1).lock
-
 die() { echo "changxing60-sms: $*" >&2; exit 1; }
+
+# Fingerprints and part ids are md5sums: with another hash they would not match the ones the pool already
+# holds, and every message on the SIM would be taken again. No md5sum, no pool work.
+command -v md5sum >/dev/null 2>&1 || die "md5sum is missing; the pool's fingerprints are md5sums"
+LOCK=$RUNDIR/changxing60-sms-pool.$(printf '%s' "$POOL" | md5sum | cut -d' ' -f1).lock
 
 FORWARD=${CHANGXING60_SMS_FORWARD:-/opt/changxing60/bin/changxing60-sms-forward}
 PARTIAL_WAIT=${CHANGXING60_SMS_PARTIAL_WAIT:-3600}
@@ -133,6 +135,7 @@ at_lock() {
         [ "$(date +%s)" -ge "$_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
         nap 0.1
     done
+    [ ! -L "$_lock" ] || { echo "changxing60-at: $_lock is a symbolic link; refusing to lock through it" >&2; exit 1; }
     exec 8>>"$_lock"
     _lock_left=$(( _end - $(date +%s) ))
     [ "$_lock_left" -gt 0 ] && flock -w "$_lock_left" 8 || { echo "changxing60-at: busy" >&2; exit 1; }
@@ -198,7 +201,14 @@ need_atd() {
 pool_init() {
     if [ ! -d "$MSGDIR" ]; then
         mkdir -p "$MSGDIR" 2>/dev/null || die "cannot create $MSGDIR"
-        chmod 700 "$POOL" 2>/dev/null   # message text: root only
+    fi
+    # message text: root only. Checked every time (a pool made some other way may be wider), chmodded
+    # only when the mode is wrong: the pool is on flash, and nothing writes there unless something changes.
+    if [ ! -L "$POOL" ]; then
+        case $(ls -ld "$POOL" 2>/dev/null) in
+            drwx------*) ;;
+            *) chmod 700 "$POOL" 2>/dev/null ;;
+        esac
     fi
     [ -f "$POOL/next_id" ] || echo 0 > "$POOL/next_id"
 }
@@ -223,6 +233,7 @@ pool_lock() {
         fi
         rm -rf "$LOCK"
     done
+    [ ! -L "$LOCK" ] || die "$LOCK is a symbolic link; refusing to lock through it"
     exec 7>>"$LOCK"
     flock -w $((120 - _n)) 7 || die "another changxing60-sms has held the pool for two minutes"
     echo $$ > "$LOCK"
@@ -235,15 +246,17 @@ pool_unlock() { flock -u 7 2>/dev/null; exec 7>&-; trap - EXIT; }
 hdr() {  # hdr FILE FIELD (headers only: the body may contain any "field: " line)
     sed -n "1,/^\$/s/^$2: //p" "$1" 2>/dev/null | head -n 1
 }
-set_hdr() {  # set_hdr FILE FIELD VALUE (VALUE: digits, commas, words)
-    sed "1,/^\$/s/^$2: .*/$2: $3/" "$1" > "$1.part" 2>/dev/null && mv "$1.part" "$1"
+set_hdr() {  # set_hdr FILE FIELD VALUE (VALUE: digits, commas, words). The tmp name carries the pid:
+    # two writers of one message (a sync's sim_index, a show's status) must not share it.
+    sed "1,/^\$/s/^$2: .*/$2: $3/" "$1" > "$1.part.$$" 2>/dev/null && mv "$1.part.$$" "$1" ||
+        { rm -f "$1.part.$$"; return 1; }
 }
 body_of() { sed -n '1,/^$/!p' "$1" 2>/dev/null; }
 
 # The identity of a message across the pool and the SIM listings: sender, timestamp and text. SIM indexes are no
 # identity, they shift whenever anything is deleted from the SIM.
 fingerprint() {
-    printf '%s|%s|%s' "$1" "$2" "$3" | { md5sum 2>/dev/null || cksum; } | cut -d' ' -f1
+    printf '%s|%s|%s' "$1" "$2" "$3" | md5sum | cut -d' ' -f1
 }
 
 # next_id is replaced whole (written aside and renamed): an id file a power cut left empty would start the ids over,
@@ -417,6 +430,10 @@ known_or_dead() {
     fi
     _known=$(sed -n "s|^$1 ||p" "$_fps" | head -n 1)
     [ -n "$_known" ] || return 1
+    # That pool copy accounts for this one message only: its line goes, so a second message with the
+    # same fingerprint in the same listing (sent in the same second, say) is taken, not dropped as known.
+    awk -v fp="$1" '!done && $1 == fp { done = 1; next } { print }' "$_fps" > "$_fps.part" &&
+        mv "$_fps.part" "$_fps"
     _slots=$(sim_slots "$2")
     [ "$(hdr "$_known" sim_index)" = "$_slots" ] || set_hdr "$_known" sim_index "$_slots"
     printf '%s\n' "$2" | tr ',' '\n' >> "$_move"
@@ -440,7 +457,7 @@ part_ids() {
     _o=
     for _i in $(printf '%s' "$1" | tr ',' ' '); do
         _h=$(I=$_i awk -F'\t' '{ split($1, a, ":"); if (a[1] == ENVIRON["I"]) { printf "%s", toupper($2); exit } }' "$_all" |
-            { md5sum 2>/dev/null || cksum; } | cut -d' ' -f1)
+            md5sum | cut -d' ' -f1)
         _o="$_o${_o:+ }$_h"
     done
     printf '%s' "$_o"
@@ -516,12 +533,15 @@ absorb() {
     # The AT conversation is over before the pool lock is taken: a path holding the pool lock makes no AT call, so
     # send (AT lock, then pool lock) and sync can never wait for each other.
     pool_lock
-    # the fingerprints the pool holds, so a sync is idempotent and the SIM index of a message that moved is updated
+    # the fingerprints of the received messages the pool holds, so a sync is idempotent and the SIM index
+    # of a message that moved is updated. A sent message is not one of them: its fingerprint matching an
+    # incoming one (same peer, second and text) must not swallow the incoming message.
     _fps=$_tmp.fp; _seen=$_tmp.sim; _move=$_tmp.move; _newids=$_tmp.new
     : > "$_fps"; : > "$_seen"; : > "$_move"; : > "$_newids"
     for _f in "$MSGDIR"/[0-9]*; do
-        case $_f in *.part) continue ;; esac   # a write in progress (or one a crash left behind)
+        case $_f in *.part|*.part.*) continue ;; esac   # a write in progress (or one a crash left behind)
         [ -f "$_f" ] || continue
+        [ "$(hdr "$_f" dir)" = mt ] || continue
         printf '%s %s\n' "$(hdr "$_f" fingerprint)" "$_f" >> "$_fps"
     done
     _new=0; _total=0; _direct=0
@@ -562,7 +582,7 @@ absorb() {
         _first=${_was% *}
         case $_first in ''|*[!0-9]*) _first=$_now ;; esac
         [ "${_was#* }" = 1 ] && _unread=1
-        _ph=$(printf '%s' "${_key%@*}" | { md5sum 2>/dev/null || cksum; } | cut -d' ' -f1)
+        _ph=$(printf '%s' "${_key%@*}" | md5sum | cut -d' ' -f1)
         if [ $((_now - _first)) -ge "$PARTIAL_WAIT" ] || rest_of_pooled "$_ph" "$_ts"; then
             take "$_idx" "$_unread" "$_from" "$_ts" "$_text" \
                 "$(printf 'incomplete: %s\npartial: %s\npart_ids: %s' "$_have" "$_ph" "$_pids")" &&
@@ -704,7 +724,7 @@ cmd_list() {
     _total=$(ids_newest_first | wc -l | tr -d ' ')
     _unread=0
     for _f in "$MSGDIR"/[0-9]*; do
-        case $_f in *.part) continue ;; esac   # a write in progress (or one a crash left behind)
+        case $_f in *.part|*.part.*) continue ;; esac   # a write in progress (or one a crash left behind)
         [ -f "$_f" ] || continue
         [ "$(hdr "$_f" status)" = unread ] && _unread=$((_unread + 1))
     done
@@ -743,15 +763,24 @@ cmd_show() {
     echo "---"
     body_of "$_f"
     # first view of a received message marks it read; an already read one must still exit 0 (the backend takes a
-    # non-zero exit for a failed read)
-    if [ "$_dir" = mt ] && [ "$_status" = unread ]; then set_hdr "$_f" status read; fi
+    # non-zero exit for a failed read). Under the pool lock, with the status re-read there: what was printed
+    # above may be stale by now, and a message deleted since must not be written back by set_hdr.
+    if [ "$_dir" = mt ] && [ "$_status" = unread ]; then
+        pool_lock
+        [ "$(hdr "$_f" status)" = unread ] && set_hdr "$_f" status read
+        pool_unlock
+    fi
     return 0
 }
 
 cmd_mark() {
+    pool_lock
     _f=$(msg_file "${1:-}" "mark needs a numeric id") || exit 1
     case ${2:-} in read|unread) ;; *) die "usage: changxing60-sms mark ID read|unread" ;; esac
     set_hdr "$_f" status "$2"
+    _rc=$?
+    pool_unlock
+    return $_rc
 }
 
 # One part only: 160 GSM 7-bit characters, or 70 UCS-2 ones (long messages are not sent in parts). The words of every

@@ -97,6 +97,9 @@ echo 1 > /proc/sys/kernel/sysrq
 
 loaded=0
 failed=0
+# insmod timeout only if the initramfs busybox has the applet; without it run
+# direct rather than fail every module load (review 41)
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 while read module; do
     # vendor_boot's /lib/modules were built for the stock kernel; only our rebuilt copies match
     file="/linux-modules/$module"
@@ -131,7 +134,7 @@ while read module; do
             fi
             ;;
     esac
-    if insmod "$file" 2>/run/insmod.err; then
+    if $TO insmod "$file" 2>/run/insmod.err; then
         loaded=$((loaded + 1))
     else
         failed=$((failed + 1))

@@ -176,7 +176,7 @@ contacts)
             # number is a contact book that answers the panel differently depending on which line it hits first.
             if [ -s "$VCONTACTS" ]; then
                 awk -F'|' -v d="$dq" '{ n=$1; gsub(/[^0-9]/,"",n); if (n != d) print }' "$VCONTACTS" > "$VCONTACTS.tmp" &&
-                    mv "$VCONTACTS.tmp" "$VCONTACTS"
+                    mv "$VCONTACTS.tmp" "$VCONTACTS" && chmod 600 "$VCONTACTS"
             fi
             printf '%s|%s\n' "$num" "$name" >> "$VCONTACTS"
             echo "added" >&2 ;;
@@ -187,7 +187,7 @@ contacts)
             dq=$(digits "$num")
             before=$(wc -l < "$VCONTACTS")
             awk -F'|' -v d="$dq" '{ n=$1; gsub(/[^0-9]/,"",n); if (n != d) print }' "$VCONTACTS" > "$VCONTACTS.tmp" &&
-                mv "$VCONTACTS.tmp" "$VCONTACTS"
+                mv "$VCONTACTS.tmp" "$VCONTACTS" && chmod 600 "$VCONTACTS"
             after=$(wc -l < "$VCONTACTS" 2>/dev/null || echo 0)
             [ "$after" -lt "$before" ] || { echo "changxing60-voice: no contact for that number" >&2; exit 1; }
             echo "deleted" >&2 ;;

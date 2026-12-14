@@ -1,8 +1,9 @@
 #!/bin/bash
 # Host-side checks for the screen binaries. Nothing here touches the device.
 #
-# changxing60-screen has two parts that can be pinned down without a panel: the brightness state machine
-# (test-backlight.c, self-checking) and the QR encoder on the status page (test-qr.c, diffed
+# changxing60-screen has parts that can be pinned down without a panel: the brightness state machine
+# (test-backlight.c, self-checking), the AP credentials behind the join QR (test-wifi.c),
+# and the QR encoder on the status page (test-qr.c, diffed
 # against python-qrcode one mask at a time). Both are silent failures on the device -- a level that
 # comes back wrong after a reboot, or a QR that scans as the wrong URL -- so they are checked here
 # instead of by squinting at the screen after a flash.
@@ -33,6 +34,13 @@ echo "== caller id page and the three keys (test-call) =="
 # to answer looks exactly like a key that answered and a call that did not connect.
 "$CC" -O1 -Wall -Wextra -o "$tmp/test-call" "$here/test-call.c" "$here/qr.c"
 "$tmp/test-call"
+
+echo
+echo "== AP credentials from ubus (test-wifi) =="
+# The join QR is built from the ssid/key read_wifi_config() decodes out of the ubus uci
+# answer; a mis-decoded escape is a code that scans and joins nothing.
+"$CC" -O1 -Wall -Wextra -o "$tmp/test-wifi" "$here/test-wifi.c" "$here/qr.c"
+"$tmp/test-wifi"
 
 echo
 echo "== QR encoder vs python-qrcode (test-qr) =="

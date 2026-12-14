@@ -11,6 +11,7 @@
 # /run is tmpfs and this device recovers by rebooting, so nothing that has to outlive a boot may live there.
 # The state is exactly the opposite: it describes a call that cannot survive a reboot either, and a stale
 # "ringing" left in /etc after one would have the panel showing a caller from last week.
+umask 077   # state, call log and contacts carry numbers; every reader is root
 
 VDIR=${CHANGXING60_VOICE_DIR:-/run/changxing60-voice}
 VSTATE=$VDIR/state
@@ -19,6 +20,7 @@ VREJECT=$VDIR/rejected        # touched by the CLI when it ends a call that was 
 VLOG=${CHANGXING60_VOICE_LOG:-/etc/changxing60/call-log}
 VCONTACTS=${CHANGXING60_VOICE_CONTACTS:-/etc/changxing60/contacts}
 VLOGMAX=${CHANGXING60_VOICE_LOG_MAX:-500}
+case $VLOGMAX in ''|*[!0-9]*) VLOGMAX=500 ;; esac
 ATDIR=${CHANGXING60_AT_DIR:-/run/changxing60-at}
 VURCDIR=${CHANGXING60_AT_URC_DIR:-$ATDIR/urc}
 
@@ -110,6 +112,7 @@ log_append() {
     if [ "$_n" -gt $((VLOGMAX + 50)) ]; then
         tail -n "$VLOGMAX" "$VLOG" > "$VLOG.tmp" 2>/dev/null && mv "$VLOG.tmp" "$VLOG" 2>/dev/null
     fi
+    chmod 600 "$VLOG" 2>/dev/null
 }
 
 # log_lines: the log, newest first, as "<epoch> <dir> <status> <number> <name> <duration>" - the order the
