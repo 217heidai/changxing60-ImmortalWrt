@@ -88,13 +88,18 @@ jobs:
       # input changed, so the build still starts from the old tree and
       # rebuilds incrementally (build-all.sh re-fetches a changed source
       # revision and re-applies changed patches on top of it).
+      # v2 generation: archives packed before the pack step used
+      # pipefail may hold a truncated tar inside a valid zstd frame (a
+      # tar failure was masked by the zstd success), and restore-keys
+      # would keep resurrecting them. The v2 prefix abandons that
+      # generation instead of restoring it.
       - name: Restore the kernel build volume
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
           restore-keys: |
-            kernel-volume-${{ runner.os }}-
+            kernel-volume-v2-${{ runner.os }}-
         continue-on-error: true
 
       - name: Unpack the kernel build volume
@@ -105,7 +110,11 @@ jobs:
             # left the same bad entry to be restored (restore-keys) and
             # fail every later run. Clear the half-unpacked volume and
             # cold-build instead; the pack step re-caches a good archive.
-            if docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol'; then
+            # zstd -t runs before anything is unpacked, so a corrupt
+            # archive is rejected whole instead of half-extracted, and
+            # pipefail (bash: alpine sh has none) keeps a zstd failure
+            # mid-stream from being masked by the tar success.
+            if docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && zstd -t /backup/kernel-volume.tar.zst && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
               docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
             else
               echo "::warning::cached kernel volume is corrupt; clearing it and cold-building"
@@ -179,8 +188,16 @@ jobs:
         if: success()
         continue-on-error: true
         run: |
+          # Any failure mid-pack deletes the partial archive: this step
+          # is continue-on-error, so without the trap a truncated pack
+          # would still be there for the save step to cache. pipefail
+          # (bash: alpine sh has none) keeps a tar failure from being
+          # masked by the zstd success -- that combination produced a
+          # valid zstd frame around a truncated tar, which zstd -t
+          # below cannot detect.
+          trap 'rm -f ci-work/kernel-volume.tar.zst' ERR
           docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
-          docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst'
+          docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst"'
           # Verify before the save step caches it: a truncated archive
           # cached under this key would be restored by every later run.
           # On failure drop the archive so nothing corrupt is saved (the
@@ -197,7 +214,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         continue-on-error: true
 
       - name: Remove the packed volume archive
