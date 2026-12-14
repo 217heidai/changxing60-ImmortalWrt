@@ -154,7 +154,13 @@ process_spool() {
                 return 0 ;;
             esac
         done
-        at_ok 'AT+CNMA=1' || { echo "changxing60-smsd: the modem did not take the acknowledgement" >&2; return 1; }
+        # Busy is not refusal: the AT lock held by a send must not count toward the
+        # three-round cutoff that sets good messages aside. rc 2 = retry, do not count.
+        ack_out=$(changxing60-at -t 5 'AT+CNMA=1' 2>&1)
+        case "$ack_out" in
+            *'changxing60-at: busy'*) echo "changxing60-smsd: AT channel busy, acknowledgement deferred" >&2; return 2 ;;
+        esac
+        printf '%s\n' "$ack_out" | grep -qx 'OK' || { echo "changxing60-smsd: the modem did not take the acknowledgement" >&2; return 1; }
     fi
     for f in $imported; do rm -f "$f"; echo "changxing60-smsd: pooled ${f##*/}" >&2; done
     return 0
@@ -172,8 +178,11 @@ echo "changxing60-smsd: pooling into $POOL (a look every ${POLL} s, a full sync 
 while :; do
     sleep "$POLL"
     # the spool, whatever the mode: a frame the modem sent anyway is pooled and acknowledged like any other
-    if process_spool; then
+    process_spool; spool_rc=$?
+    if [ "$spool_rc" = 0 ]; then
         failures=0
+    elif [ "$spool_rc" = 2 ]; then
+        : # busy channel: retry next round, never counts toward the cutoff
     else
         failures=$((failures + 1))
         if [ "$failures" -ge 3 ]; then
@@ -195,6 +204,11 @@ while :; do
     elapsed=$((elapsed + POLL))
     if [ "$elapsed" -ge "$SYNC_INTERVAL" ]; then
         elapsed=0
+        # Set-aside frames are retried, not abandoned: import dedupes, and with direct
+        # delivery off process_spool pools without an acknowledgement to refuse.
+        for f in "$SPOOL"/*.failed; do
+            [ -f "$f" ] && mv "$f" "${f%.failed}.ready" && echo "changxing60-smsd: retrying set-aside ${f##*/}" >&2
+        done
         "$SMS" sync >/dev/null || true
         # the modem drops direct routing by itself (mt=0: no indication at all) after an acknowledgement that never
         # came; the periodic sync above still finds such a message, and the routing is put back here. Only mt is
