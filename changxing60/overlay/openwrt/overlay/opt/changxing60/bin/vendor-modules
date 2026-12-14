@@ -127,12 +127,17 @@ bisect_verdict() {
 		# no marker yet (the log pre-dates this guard): judge the whole log, as before
 		log_before=$(cat "$BISECT_LOG")
 	fi
-	last_try=$(printf '%s\n' "$log_before" | grep '^TRYING ' | tail -1 | awk '{print $2}')
-	# Both endings count here: OK (everything went in) and SKIPPED (nothing went in, so nothing was
-	# proven).  Only a TRYING with neither behind it means the kernel died inside that window.
-	last_done=$(printf '%s\n' "$log_before" | grep -E '^(OK|SKIPPED) ' | tail -1 | awk '{print $2}')
+	try_line=$(printf '%s\n' "$log_before" | grep -n '^TRYING ' | tail -1 | cut -d: -f1)
+	[ -n "$try_line" ] || return 0
+	last_try=$(printf '%s\n' "$log_before" | sed -n "${try_line}p" | awk '{print $2}')
 	[ -n "$last_try" ] || return 0
-	[ "$last_try" = "$last_done" ] && return 0
+	# The ending must come *after* that TRYING, not merely exist somewhere in the log: good-set
+	# repeats its name every boot, so last boot's unpaired TRYING good-set was masked by the OK
+	# good-set of the boot before it and never judged at all. OK (everything went in), SKIPPED
+	# (nothing went in, so nothing was proven) and VERDICT (already judged and dropped -- without
+	# it the same dead TRYING would drop one more module every boot) all close the pair.
+	printf '%s\n' "$log_before" | sed -n "$((try_line + 1)),\$p" |
+		grep -qE "^(OK|SKIPPED|VERDICT) $last_try( |\$)" && return 0
 	if [ "$last_try" = good-set ]; then
 		# the set as a whole is not safe: drop its last module and record it as bad too, so the
 		# bisect cannot hand it straight back
@@ -213,6 +218,12 @@ status)
 		*) echo "unknown group $g" ;;
 		esac
 	done
+	# Judge the previous boot before loading the good set again: bisect_verdict used to run only
+	# from `bisect` (bootdiag/cron), so a good-set that killed the kernel was reloaded by this
+	# default path every boot until cron happened to run -- a panic loop. The verdict only reads
+	# log lines before this boot's marker, and load_good writes that marker, so a second default
+	# run in the same boot cannot judge (or drop) anything twice.
+	bisect_verdict
 	load_good
 	;;
 *)

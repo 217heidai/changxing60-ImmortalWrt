@@ -10,6 +10,13 @@
 # first boot every line below silently failed until net-split -- and the sections net-split needs
 # (lan's fields, wan.proto) were not there for it either. Where a real install already has the
 # sections, every guard is a no-op.
+# A failure below must exit non-zero: uci-defaults deletes a script that exits 0, so swallowing a
+# failure here (the old unconditional `exit 0`) made a broken first boot permanent -- net-split
+# never ran, the hotspot never got its firewall zone, and nothing ever retried. Exiting non-zero
+# keeps the script for the next boot; every write below is therefore guarded or idempotent, so a
+# retry does not reset values the owner may have set in the meantime (APN, hostname, LAN address,
+# hotspot.conf).
+fail=0
 touch /etc/config/network /etc/config/system
 uci -q show network.lan >/dev/null 2>&1 || {
 	uci -q set network.brlan=device
@@ -20,46 +27,73 @@ uci -q show network.lan >/dev/null 2>&1 || {
 	uci -q set network.lan.device='br-lan'
 }
 uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/null
-uci -q batch <<UCI
-set system.@system[0].hostname='changxing60'
+# Owner-visible values only when unset, so a retry after a partial first boot keeps theirs.
+[ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60'
+[ -n "$(uci -q get network.lan.ipaddr)" ] || uci -q set network.lan.ipaddr='192.168.9.1'
+[ -n "$(uci -q get network.lan.netmask)" ] || uci -q set network.lan.netmask='255.255.255.0'
+uci -q batch <<UCI || fail=1
 set system.@system[0].description='Changxing 60 (ZTE 7552N) - OpenWrt'
 set system.@system[0].zonename='Asia/Shanghai'
 set system.@system[0].timezone='CST-8'
-set network.lan.ipaddr='192.168.9.1'
-set network.lan.netmask='255.255.255.0'
-delete network.wan6
 set network.wan=interface
 set network.wan.proto='changxing60cell'
-set network.wan.apn=''
 UCI
+# apn='' only seeds a fresh wan; never clear one the owner (or install.conf below) already set.
+uci -q get network.wan.apn >/dev/null 2>&1 || uci -q set network.wan.apn=''
+uci -q delete network.wan6 2>/dev/null || true
 # the armsr default bridges eth0; the changxing60 LAN bridge carries the USB gadget (Wi-Fi joins via wireless config)
 dev=$(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -1)
 if [ -n "$dev" ]; then
 	uci -q delete network.$dev.ports
 	uci add_list network.$dev.ports='usb0'
 fi
-uci commit system
-uci commit network
+uci commit system || fail=1
+uci commit network || fail=1
 # openwrt-tools first-boot bridge: installer writes hotspot SSID/key, APN and
 # default-boot into etc/e5/install.conf + etc/e5linux/default-boot (e5
 # conventions); translate into hotspot.conf / APN / etc/changxing60/default-boot.
 if [ -f /etc/e5/install.conf ]; then
-    e5conf() { sed -n "s/^$1='\(.*\)'$/\1/p" /etc/e5/install.conf | head -1; }
+    # install.conf is installer-written shell quoting (KEY='value', a quote inside escaped as
+    # '\''), but it is parsed here, never sourced, and every value is whitelist-checked before
+    # use: the old greedy sed kept the '\'' escapes literally (mangling any SSID/PSK with a
+    # quote) and passed the rest through unchecked, so a value carrying a backslash escape was
+    # written by echo into hotspot.conf as extra lines -- an injected PSK= line ahead of the
+    # real one, which conf() readers take first. Parse strictly: one KEY='...' line, undo only
+    # the '\'' escape, reject anything else (unquoted, trailing junk, control characters).
+    e5conf() {
+        awk -v key="$1" '
+            index($0, key "='\''") == 1 {
+                v = substr($0, length(key) + 3)
+                if (substr(v, length(v)) != "'\''") exit
+                v = substr(v, 1, length(v) - 1)
+                gsub(/'\''\\'\'''\''/, "'\''", v)
+                if (v ~ /[[:cntrl:]]/) exit
+                print v; exit
+            }' /etc/e5/install.conf
+    }
     mkdir -p /etc/changxing60
-    channel=$(e5conf E5_WIFI_CHANNEL)
+    ssid=$(e5conf E5_WIFI_SSID); psk=$(e5conf E5_WIFI_KEY); channel=$(e5conf E5_WIFI_CHANNEL)
+    # Whitelists: SSID 1-32 bytes, PSK 8-63 printable ASCII (WPA), channel a plain number.
+    # Anything else is dropped to empty and the wifi-config defaults take over, rather than
+    # writing a value hotspot.conf readers would misparse.
+    [ "${#ssid}" -ge 1 ] && [ "${#ssid}" -le 32 ] || ssid=
+    case "$psk" in *[![:print:]]*) psk= ;; esac
+    [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ] || psk=
+    case "$channel" in ''|*[!0-9]*) channel= ;; esac
     # wifi-config defaults to 5g and rewrites a 2.4g channel to 36; carry
     # the band across so a 2.4g choice in the installer stays 2.4g.
-    case "$channel" in ''|*[!0-9]*) band=5 ;; *) [ "$channel" -le 14 ] && band=2.4 || band=5 ;; esac
-    {
-        echo "SSID=$(e5conf E5_WIFI_SSID)"
-        echo "PSK=$(e5conf E5_WIFI_KEY)"
-        echo "BAND=$band"
-        echo "CHANNEL=$channel"
-        echo "COUNTRY=CN"
-    } > /etc/changxing60/hotspot.conf
-    chmod 600 /etc/changxing60/hotspot.conf
+    case "$channel" in '') band=5 ;; *) [ "$channel" -le 14 ] && band=2.4 || band=5 ;; esac
+    if [ ! -e /etc/changxing60/hotspot.conf ]; then
+        # printf, not echo: echo may interpret backslash escapes in the values as new lines.
+        printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
+            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/hotspot.conf
+        chmod 600 /etc/changxing60/hotspot.conf
+    fi
     apn=$(e5conf E5_APN)
-    [ -n "$apn" ] && { uci -q set network.wan.apn="$apn"; uci commit network; }
+    case "$apn" in *[!A-Za-z0-9._-]*) apn= ;; esac
+    # only into an empty apn, so a retry does not overwrite one the owner set since
+    [ -n "$apn" ] && [ -z "$(uci -q get network.wan.apn)" ] &&
+        { uci -q set network.wan.apn="$apn" && uci commit network || fail=1; }
 fi
 if [ "$(cat /etc/e5linux/default-boot 2>/dev/null)" = linux ]; then
     mkdir -p /etc/changxing60
@@ -78,8 +112,10 @@ rm -f /etc/e5/part-trial
 # one client can get an address, because the packets land on fw4's `jump handle_reject` instead of
 # `jump input_lan`. That is exactly what the 2026-10-16 flash shipped: net-split was committed
 # 644, the bare path answered "Permission denied", and this script's `exit 0` swallowed it.
-sh /opt/changxing60/bin/net-split || \
-	logger -t changxing60-uci-defaults "net-split failed (rc=$?) -- the hotspot will have no firewall zone and no client will get an address"
+sh /opt/changxing60/bin/net-split || {
+	logger -t changxing60-uci-defaults "net-split failed (rc=$?) -- the hotspot will have no firewall zone and no client will get an address; retrying next boot"
+	fail=1
+}
 grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh' >> /etc/inittab
 # SSH only on the USB management link: network.lan is br-lan/192.168.9.1 (set
 # above; net-split keeps it there and puts the hotspot on network.wifi), so
@@ -89,6 +125,7 @@ grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh'
 # adds their own key. The base tarball ships /etc/config/dropbear with one
 # section; add it if a future base does not, same guard as network/system.
 uci -q show dropbear.@dropbear[0] >/dev/null 2>&1 || uci -q add dropbear dropbear >/dev/null
-uci -q set dropbear.@dropbear[0].Interface='lan'
-uci commit dropbear
-exit 0
+uci -q set dropbear.@dropbear[0].Interface='lan' || fail=1
+uci commit dropbear || fail=1
+# Non-zero keeps this script in uci-defaults for the next boot (see fail= at the top).
+exit $fail

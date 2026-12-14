@@ -120,10 +120,18 @@ at_ok "$STORED_CNMI" || true
 "$SMS" sync || echo "changxing60-smsd: the first sync failed, retrying later" >&2
 direct_on || direct_off "the modem did not take direct delivery (or CHANGXING60_SMS_DIRECT=0)"
 
-# process_spool: every spooled PDU into the pool, oldest first, each acknowledged only once the pool has it. False
-# as soon as one import or acknowledgement fails: the file stays, and the modem is holding the message until the
-# acknowledgement comes (it forwards no other meanwhile).
+# process_spool: every spooled PDU into the pool, oldest first, and only then one acknowledgement.
+# AT+CNMA carries no message identity -- it acknowledges whatever the modem is holding -- so it must
+# be bound to the state it answers: with CSMS=1 the modem holds exactly one unacknowledged message
+# and forwards no second, so the acknowledgement is safe only once *every* spooled file is pooled
+# (acking after the first of several files acknowledged a later message whose import had not run
+# yet, and a stale file from an earlier session acked whatever new message the modem held). It is
+# also only sent in direct mode, the only mode that asked the modem to hold a message for it; a
+# frame spooled while the SIM path runs is pooled without one. False as soon as one import or the
+# acknowledgement fails: the files stay (import-pdu dedupes a re-import), and the modem keeps
+# holding the message until the acknowledgement comes.
 process_spool() {
+    imported=
     for f in "$SPOOL"/*.ready; do
         [ -e "$f" ] || [ -L "$f" ] || continue
         # the spooler writes regular files; a link here is somebody else's, and is never followed
@@ -133,10 +141,22 @@ process_spool() {
             continue
         fi
         "$SMS" import-pdu "$f" || { echo "changxing60-smsd: could not pool $f" >&2; return 1; }
-        at_ok 'AT+CNMA=1' || { echo "changxing60-smsd: the modem did not take the acknowledgement of $f" >&2; return 1; }
-        rm -f "$f"
-        echo "changxing60-smsd: pooled and acknowledged ${f##*/}" >&2
+        imported="$imported $f"
     done
+    [ -n "$imported" ] || return 0
+    if [ "$direct" = 1 ]; then
+        # a frame that landed while importing is not pooled yet; acking now would acknowledge it
+        # sight unseen, so leave the acknowledgement to the next round, which imports it first
+        for f in "$SPOOL"/*.ready; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            case " $imported " in *" $f "*) ;; *)
+                echo "changxing60-smsd: $f arrived while pooling; acknowledgement deferred" >&2
+                return 0 ;;
+            esac
+        done
+        at_ok 'AT+CNMA=1' || { echo "changxing60-smsd: the modem did not take the acknowledgement" >&2; return 1; }
+    fi
+    for f in $imported; do rm -f "$f"; echo "changxing60-smsd: pooled ${f##*/}" >&2; done
     return 0
 }
 

@@ -11,9 +11,12 @@
 # accurate whatever rootfs tarball this overlay is applied to.
 . /etc/openwrt_release
 case "$DISTRIB_DESCRIPTION" in
-*Changxing*) exit 0 ;;
+*Changxing*) grep -q 'localhost changxing60' /etc/hosts && exit 0 ;;
 esac
 new="$DISTRIB_ID $DISTRIB_RELEASE $DISTRIB_REVISION (Changxing 60 / ZTE 7552N)"
-sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION=\"$new\"|" /etc/openwrt_release
-sed -i 's|^127\.0\.0\.1[[:space:]]*localhost$|127.0.0.1 localhost changxing60|' /etc/hosts
-exit 0
+# Non-zero on failure keeps the script for the next boot; exit 0 would delete
+# it with the branding half-applied and nothing retrying.
+fail=0
+sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION=\"$new\"|" /etc/openwrt_release || fail=1
+sed -i 's|^127\.0\.0\.1[[:space:]]*localhost$|127.0.0.1 localhost changxing60|' /etc/hosts || fail=1
+exit $fail

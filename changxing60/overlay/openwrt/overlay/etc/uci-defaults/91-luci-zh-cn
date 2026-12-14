@@ -20,16 +20,17 @@
 # Chinese regardless of the browser; load_catalog("zh-cn") then matches our
 # *.zh-cn.lmo files (the dispatcher maps zh_cn -> zh-cn by replacing _ with -).
 #
-# Idempotent. uci-defaults scripts are deleted once they exit 0, but the
-# settings persist in /etc/config/luci. There is no failure mode a retry would
-# fix, so exit 0 is fine.
+# Idempotent. uci-defaults scripts are deleted once they exit 0, so a failure
+# (e.g. /etc/config/luci not there yet on this boot) must exit non-zero to be
+# retried next boot instead of being silently dropped.
+fail=0
 uci -q delete luci.languages.main        # drop the malformed entry if present
-uci -q set luci.languages.zh_cn='简体中文' # register in the dropdown + auto-detect
-uci -q set luci.main.lang='zh_cn'        # force active language
+uci -q set luci.languages.zh_cn='简体中文' || fail=1 # register in the dropdown + auto-detect
+uci -q set luci.main.lang='zh_cn' || fail=1        # force active language
 # Argon is the default theme (luci-theme-argon baked into the rootfs, its own
 # uci-defaults registers luci.themes.Argon). Bootstrap stays installed, so the
 # theme can be switched back in LuCI; this script is deleted after first boot
 # and will not fight a later manual switch.
-uci -q set luci.main.mediaurlbase='/luci-static/argon'
-uci -q commit luci
-exit 0
+uci -q set luci.main.mediaurlbase='/luci-static/argon' || fail=1
+uci -q commit luci || fail=1
+exit $fail
