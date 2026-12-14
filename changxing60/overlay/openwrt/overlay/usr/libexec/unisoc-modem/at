@@ -20,4 +20,4 @@ if [ "${1:-}" = --available ]; then
     exit $?
 fi
 atd_alive || { echo "unisoc-modem/at: changxing60-atd is not running" >&2; exit 1; }
-exec /opt/changxing60/bin/changxing60-at "$@"
+CHANGXING60_AT_NO_DIRECT=1 exec /opt/changxing60/bin/changxing60-at "$@"

@@ -88,12 +88,13 @@ uci -q show network.wan >/dev/null 2>&1 || uci -q set network.wan=interface
 uci -q set network.brwifi=device
 uci -q set network.brwifi.name='br-wifi'
 uci -q set network.brwifi.type='bridge'
-uci -q set network.wifi=interface
+uci -q show network.wifi >/dev/null 2>&1 || uci -q set network.wifi=interface
 uci -q set network.wifi.device='br-wifi'
-uci -q set network.wifi.proto='static'
-uci -q set network.wifi.ipaddr="$WIFI_IP"
-uci -q set network.wifi.netmask='255.255.255.0'
-uci -q set network.wifi.ip6assign='60'     # parity: Wi-Fi clients kept their IPv6 addresses
+[ -n "$(uci -q get network.wifi.proto)" ] || uci -q set network.wifi.proto='static'
+# Owner-set hotspot addressing survives a re-run (upgrade/manual): only seed.
+[ -n "$(uci -q get network.wifi.ipaddr)" ] || uci -q set network.wifi.ipaddr="$WIFI_IP"
+[ -n "$(uci -q get network.wifi.netmask)" ] || uci -q set network.wifi.netmask='255.255.255.0'
+[ -n "$(uci -q get network.wifi.ip6assign)" ] || uci -q set network.wifi.ip6assign='60'
 # the AP leaves the management bridge. On a virgin first boot this script runs from uci-defaults at
 # S10, two levels *before* openwrt-wifi-config (S12, via changxing60-hw) creates /etc/config/wireless
 # and its ap0 section -- and `uci set` on a section that does not exist exits 1, which under `set -e`
@@ -111,19 +112,20 @@ uci -q set wireless.ap0.network='wifi'
 # --- the management link hands out an address and nothing else -------------------------
 # An option listed with no value is how dnsmasq is told to send it empty: the client gets no
 # router and no DNS from this side, and falls back to whatever it already had.
-uci -q delete dhcp.lan.dhcp_option || true
-uci -q add_list dhcp.lan.dhcp_option='3'
-uci -q add_list dhcp.lan.dhcp_option='6'
+# Seed the no-router/no-DNS options only when the owner has none of their own.
+if [ -z "$(uci -q get dhcp.lan.dhcp_option)" ]; then
+	uci -q add_list dhcp.lan.dhcp_option='3'
+	uci -q add_list dhcp.lan.dhcp_option='6'
+fi
 uci -q set dhcp.lan.dhcpv6='disabled'      # and no IPv6 router either -- the RA carried one
 uci -q set dhcp.lan.ra='disabled'
 
 # --- the hotspot keeps a normal scope --------------------------------------------------
-uci -q delete dhcp.wifi || true
-uci -q set dhcp.wifi=dhcp
+uci -q show dhcp.wifi >/dev/null 2>&1 || uci -q set dhcp.wifi=dhcp
 uci -q set dhcp.wifi.interface='wifi'
-uci -q set dhcp.wifi.start='100'
-uci -q set dhcp.wifi.limit='150'
-uci -q set dhcp.wifi.leasetime='12h'
+[ -n "$(uci -q get dhcp.wifi.start)" ] || uci -q set dhcp.wifi.start='100'
+[ -n "$(uci -q get dhcp.wifi.limit)" ] || uci -q set dhcp.wifi.limit='150'
+[ -n "$(uci -q get dhcp.wifi.leasetime)" ] || uci -q set dhcp.wifi.leasetime='12h'
 uci -q set dhcp.wifi.dhcpv4='server'
 uci -q set dhcp.wifi.dhcpv6='server'
 uci -q set dhcp.wifi.ra='server'
@@ -133,9 +135,9 @@ uci -q add_list dhcp.wifi.ra_flags='managed-config'
 uci -q add_list dhcp.wifi.ra_flags='other-config'
 
 # --- one zone, so hotspot clients can still reach the management address ---------------
-uci -q delete firewall.@zone[0].network || true
-uci -q add_list firewall.@zone[0].network='lan'
-uci -q add_list firewall.@zone[0].network='wifi'
+# Add our networks to the zone without dropping owner-added ones.
+case " $(uci -q get firewall.@zone[0].network) " in *' lan '*) ;; *) uci -q add_list firewall.@zone[0].network='lan' ;; esac
+case " $(uci -q get firewall.@zone[0].network) " in *' wifi '*) ;; *) uci -q add_list firewall.@zone[0].network='wifi' ;; esac
 
 # --- IPv6, split the same way --------------------------------------------------------
 # The carrier only ever gives this device one IPv6 address per bearer, and it hands the prefix out
@@ -151,12 +153,11 @@ uci -q add_list firewall.@zone[0].network='wifi'
 # PC on the far end of the cable has its own uplink, and a router advertisement there is a second
 # default route competing with it. So br-lan advertises nothing (below) and the relay is wired to
 # br-wifi only.
-uci -q set network.wan.ipv6='relay'
+[ -n "$(uci -q get network.wan.ipv6)" ] || uci -q set network.wan.ipv6='relay'
 # odhcpd relay: 'wan' is the master -- the interface that owns the bearer, so it is where the
 # carrier's RS/RA and DHCPv6 are picked up -- and the hotspot relays them to its clients both ways.
 # No separate wan6 interface is involved; there is nothing for one to do.
-uci -q delete dhcp.wan || true
-uci -q set dhcp.wan=dhcp
+uci -q show dhcp.wan >/dev/null 2>&1 || uci -q set dhcp.wan=dhcp
 uci -q set dhcp.wan.interface='wan'
 uci -q set dhcp.wan.master='1'
 uci -q set dhcp.wan.ra='relay'

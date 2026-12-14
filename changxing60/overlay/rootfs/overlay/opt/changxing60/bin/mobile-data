@@ -60,7 +60,11 @@ at() {
     fi
     if [ -n "$dir" ]; then
         # the daemon answers in ~20 ms; changxing60-at waits out the lock and the command's own timeout on top
-        out=$(CHANGXING60_AT_DIR="$dir" "$AT_BIN" -t "$t" "$cmd" 2>/dev/null) || true
+        # Failure is logged, not swallowed: rc!=0 means no final result code
+        # (silence/ERROR/refused), which callers grepping empty output would
+        # otherwise read as a plain negative. Still return 0 (see above).
+        out=$(CHANGXING60_AT_DIR="$dir" "$AT_BIN" -t "$t" "$cmd" 2>/dev/null) || \
+            echo "mobile-data: AT failed (rc=$?): $cmd" >&2
         [ -n "$out" ] && printf '%s\n' "$out"
         return 0
     fi
@@ -420,6 +424,11 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     local now age st=0 cp_tried=0
     [ "${1:-0}" -ne 0 ] || return 0     # the call looks usable: nothing to escalate
     [ "${2:-0}" -ne 0 ] || return 0     # no repair has run yet: repair before rebooting
+    # Busy is not wedged: a lock apply / dial holding the radio lock, or an
+    # owner-requested down, must never be escalated into a CP restart or
+    # reboot -- the holder is mid-state-machine and will finish or time out.
+    [ -e /run/changxing60-mobile-data-down ] && return 0
+    radio_busy && return 0
     read -r now _ < /proc/uptime 2>/dev/null || return 0
     now=${now%.*}
     age=$((now - $1))

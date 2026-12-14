@@ -64,8 +64,16 @@ function load_state() {
 let tmp_seq = 0;
 function write_atomic(path, data) {
 	let tmp = path + '.tmp.' + time() + '.' + (tmp_seq++) + '.' + length(data);
-	if (fs.writefile(tmp, data) == null)
+	let f = fs.open(tmp, 'w');
+	if (f == null || f.write(data) == null) {
+		if (f) f.close();
+		fs.unlink(tmp);
 		return false;
+	}
+	// Flush to flash before the rename, or a power cut can rename a name
+	// whose contents never landed (torn/empty ledger after reboot).
+	if (f.sync) f.sync(); else if (f.flush) f.flush();
+	f.close();
 	if (!fs.rename(tmp, path)) {
 		fs.unlink(tmp);
 		return false;
@@ -88,12 +96,19 @@ function save_state(st, force) {
 // would drop the loser's delta. mkdir is the atomic test-and-set; a lock
 // older than 10 s is a crashed holder and is stolen.
 const LOCKDIR = '/run/unisoc-traffic.lockdir';
+let lock_token = null;
 function lock_acquire() {
 	for (let i = 0; i < 50; i++) {
-		if (fs.mkdir(LOCKDIR, 0o755))
+		if (fs.mkdir(LOCKDIR, 0o755)) {
+			// Owner token: a holder whose lock was stolen as stale must
+			// not release the thief's lock on its way out.
+			lock_token = sprintf('%d.%d', time(), tmp_seq++);
+			fs.writefile(LOCKDIR + '/token', lock_token);
 			return true;
+		}
 		let st = fs.stat(LOCKDIR);
 		if (st && time() - st.mtime > 10) {
+			fs.unlink(LOCKDIR + '/token');
 			fs.rmdir(LOCKDIR);
 			continue;
 		}
@@ -103,7 +118,11 @@ function lock_acquire() {
 	return false;
 }
 function lock_release() {
+	if (lock_token == null || fs.readfile(LOCKDIR + '/token') != lock_token)
+		return;
+	fs.unlink(LOCKDIR + '/token');
 	fs.rmdir(LOCKDIR);
+	lock_token = null;
 }
 
 function sample() {

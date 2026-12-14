@@ -31,21 +31,24 @@ uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/
 [ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60'
 [ -n "$(uci -q get network.lan.ipaddr)" ] || uci -q set network.lan.ipaddr='192.168.9.1'
 [ -n "$(uci -q get network.lan.netmask)" ] || uci -q set network.lan.netmask='255.255.255.0'
-uci -q batch <<UCI || fail=1
-set system.@system[0].description='Changxing 60 (ZTE 7552N) - OpenWrt'
-set system.@system[0].zonename='Asia/Shanghai'
-set system.@system[0].timezone='CST-8'
-set network.wan=interface
-set network.wan.proto='changxing60cell'
-UCI
+# Seed-only, like hostname/APN above: an upgrade re-running uci-defaults
+# must not reset owner timezone/description or a changed WAN protocol.
+[ -n "$(uci -q get system.@system[0].description)" ] || uci -q set system.@system[0].description='Changxing 60 (ZTE 7552N) - OpenWrt' || fail=1
+[ -n "$(uci -q get system.@system[0].zonename)" ] || uci -q set system.@system[0].zonename='Asia/Shanghai' || fail=1
+[ -n "$(uci -q get system.@system[0].timezone)" ] || uci -q set system.@system[0].timezone='CST-8' || fail=1
+uci -q show network.wan >/dev/null 2>&1 || uci -q set network.wan=interface || fail=1
+[ -n "$(uci -q get network.wan.proto)" ] || uci -q set network.wan.proto='changxing60cell' || fail=1
 # apn='' only seeds a fresh wan; never clear one the owner (or install.conf below) already set.
 uci -q get network.wan.apn >/dev/null 2>&1 || uci -q set network.wan.apn=''
 uci -q delete network.wan6 2>/dev/null || true
 # the armsr default bridges eth0; the changxing60 LAN bridge carries the USB gadget (Wi-Fi joins via wireless config)
 dev=$(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -1)
 if [ -n "$dev" ]; then
-	uci -q delete network.$dev.ports
-	uci add_list network.$dev.ports='usb0'
+	# Ensure usb0 is a port without dropping owner-added bridge ports.
+	case " $(uci -q get network.$dev.ports) " in
+	*' usb0 '*) ;;
+	*) uci add_list network.$dev.ports='usb0' ;;
+	esac
 fi
 uci commit system || fail=1
 uci commit network || fail=1

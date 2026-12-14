@@ -222,6 +222,13 @@ grep -q '^LTE_TABLE_F50=1,3,5,7,8,34,39,40,41$' "$UFI_DIR/lock.real" || {
     echo "build-rootfs: 7552N LTE band table patch did not apply" >&2; exit 1; }
 grep -q '^NR_SUP_FALLBACK=1,28,41,78$' "$UFI_DIR/lock.real" || {
     echo "build-rootfs: 7552N NR band table patch did not apply" >&2; exit 1; }
+# The nrcap= line is what lock apply intersects requested NR bands with;
+# ungated, a missed sed ships n5/n6/n8 the 7552N does not have.
+grep -q 'nrcap=1,28,41,78' "$UFI_DIR/lock.real" || {
+    echo "build-rootfs: 7552N nrcap patch did not apply" >&2; exit 1; }
+if grep -E 'nrcap=[0-9,]*\b(5|6|8)\b' "$UFI_DIR/lock.real" >/dev/null; then
+    echo "build-rootfs: lock.real nrcap still lists unsupported NR bands" >&2; exit 1
+fi
 # lib.sh takes the radio lock through the platform dialer; ours is
 # changxing60 mobile-data (radio-locked/radio-busy), not /opt/mu300.
 sed -i 's|/opt/mu300/bin/mobile-data|/opt/changxing60/bin/mobile-data|' "$UFI_DIR/lib.sh"

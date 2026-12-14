@@ -232,6 +232,10 @@ fi
 
 # the U30 Air's dual-SIM boot never opens a channel a second time: without its owner there is no AT on it
 [ "$SIM_NATIVE" = 1 ] && { echo "changxing60-at: the dual-SIM owner of this channel is not running; not opening $DEV directly" >&2; exit 1; }
+# Callers that already verified a live daemon (the unisoc-modem/at shim)
+# set this: if the daemon died between their check and here, opening the
+# tty directly would race its restart as a second reader. Refuse instead.
+[ "${CHANGXING60_AT_NO_DIRECT:-0}" = 1 ] && { echo "changxing60-at: daemon gone and direct open forbidden by caller" >&2; exit 1; }
 echo "changxing60-at: daemon not running, using $DEV directly (this can wedge the channel)" >&2
 [ -c "$DEV" ] || { echo "changxing60-at: no $DEV" >&2; exit 1; }
 exec 3<>"$DEV"

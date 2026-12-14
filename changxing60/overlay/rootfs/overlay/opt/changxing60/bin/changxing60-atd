@@ -348,8 +348,11 @@ while :; do
     # gone away, and then there is nothing left to lose.
     if [ -z "$reply" ]; then
         silent=$((silent + 1))
-        if [ "${CHANGXING60_AT_DISABLE_REOPEN:-0}" != 1 ] && [ "$silent" -ge 5 ] && [ $(( $(now) - last_reopen )) -ge 300 ] && ! modem_alive; then
-            echo "changxing60-atd: no reply and no URCs either, the modem looks gone; reopening $DEV" >&2
+        # Evidence, not absence of evidence: reopen only when a URC drainer
+        # log exists and is stale. No log (no drainer/single channel) proves
+        # nothing about the modem, and reopening a live channel wedges it.
+        if [ "${CHANGXING60_AT_DISABLE_REOPEN:-0}" != 1 ] && [ "$silent" -ge 5 ] && [ $(( $(now) - last_reopen )) -ge 300 ] && [ -f "$URCLOG" ] && ! modem_alive; then
+            echo "changxing60-atd: $silent silent commands, URC log $URCLOG stale $(( $(now) - $(date -r "$URCLOG" +%s 2>/dev/null || echo 0) ))s; reopening $DEV" >&2
             last_reopen=$(now)
             if open_tty; then
                 silent=0

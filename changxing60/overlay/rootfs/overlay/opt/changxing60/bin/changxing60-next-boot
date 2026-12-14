@@ -14,7 +14,15 @@ BC_A=/run/changxing60/misc-bc-slot-a.bin
 BC_B=/run/changxing60/misc-bc-slot-b-trial.bin
 MISC=$(cat /run/changxing60/misc-dev 2>/dev/null || readlink -f /dev/block/by-name/misc)
 
+# Never write bootloader_control into whatever a stale misc-dev file or a
+# renamed partition points at: target must be a block device, payload the
+# exact 32-byte BC struct.
+check_misc() {
+    [ -b "$MISC" ] || { echo "misc target $MISC is not a block device; refusing" >&2; exit 1; }
+    [ -f "$1" ] && [ "$(wc -c < "$1")" -eq 32 ] || { echo "boot control payload $1 missing or not 32 bytes; refusing" >&2; exit 1; }
+}
 write_bc() {
+    check_misc "$1"
     dd if="$1" of="$MISC" bs=1 seek=2048 conv=notrunc 2>/dev/null
     sync
     [ "$(dd if="$MISC" bs=1 skip=2048 count=32 2>/dev/null | od -An -tx1 -v | tr -d ' \n')" = "$(od -An -tx1 -v "$1" | tr -d ' \n')" ] \
@@ -30,7 +38,16 @@ slot_state() {
 case "${1:-status}" in
     linux)   mkdir -p /etc/changxing60; echo linux > "$CONF"; write_bc "$BC_B"; echo "default boot: linux (slot b armed)" ;;
     android) mkdir -p /etc/changxing60; echo android > "$CONF"; write_bc "$BC_A"; echo "next boot: android (slot a)" ;;
-    --rearm) [ "$(cat "$CONF" 2>/dev/null)" = linux ] && write_bc "$BC_B" && echo "slot b re-armed" || echo "default boot is not linux, nothing to do" ;;
+    --rearm)
+        # Boot-ok health gate: re-arming slot b declares this boot good, so
+        # require the system to have actually stayed up and root to be
+        # writable (a boot that wedges in the first seconds must roll back).
+        up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+        if [ "$(cat "$CONF" 2>/dev/null)" != linux ]; then echo "default boot is not linux, nothing to do"
+        elif [ "${up:-0}" -lt 25 ]; then echo "uptime ${up}s < 25s; not re-arming slot b yet" >&2; exit 1
+        elif ! ( touch /etc/changxing60/.boot-ok-probe && rm -f /etc/changxing60/.boot-ok-probe ) 2>/dev/null; then
+            echo "root filesystem not writable; not re-arming slot b" >&2; exit 1
+        else write_bc "$BC_B"; echo "slot b re-armed"; fi ;;
     status)  echo "default boot: $(cat "$CONF" 2>/dev/null || echo android)"; slot_state ;;
     *) echo "usage: $0 linux|android|status" >&2; exit 2 ;;
 esac
