@@ -109,7 +109,7 @@ if [ -p "$DIR/cmd" ]; then
     # its late answer file is left behind; nobody else sets it.
     case ${CHANGXING60_AT_BUDGET:-} in
         ''|*[!0-9]*) ;;
-        *) [ "$CHANGXING60_AT_BUDGET" -lt "$budget" ] && budget=$CHANGXING60_AT_BUDGET ;;
+        *) [ "$CHANGXING60_AT_BUDGET" -ge 2 ] && [ "$CHANGXING60_AT_BUDGET" -lt "$budget" ] && budget=$CHANGXING60_AT_BUDGET ;;
     esac
     wait=${CHANGXING60_AT_LOCK_WAIT:-90}
     case $wait in ''|*[!0-9]*) wait=90 ;; esac
@@ -240,7 +240,9 @@ echo "changxing60-at: daemon not running, using $DEV directly (this can wedge th
 [ -c "$DEV" ] || { echo "changxing60-at: no $DEV" >&2; exit 1; }
 exec 3<>"$DEV"
 stty raw -echo <&3 2>/dev/null || true
-while :; do j=; IFS= read -r -t 1 j <&3 || break; done
+# bounded drain: a chattering channel must not hold this forever
+drain_end=$(( $(date +%s) + 5 ))
+while [ "$(date +%s)" -lt "$drain_end" ]; do j=; IFS= read -r -t 1 j <&3 || break; done
 printf '%s\r' "$cmd" >&3
 end=$(( $(date +%s) + T + 1 ))   # at least T whole seconds (see collect in changxing60-atd)
 # the same contract as through the daemon: success only with a final result code (kanoqwq/mu300-linux@25f8d0c;

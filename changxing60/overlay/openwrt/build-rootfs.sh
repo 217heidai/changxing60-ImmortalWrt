@@ -208,7 +208,8 @@ chmod 755 "$UFI_DIR/ufi-vroot"
 # (delete-list.txt), so take lock/lib.sh from the mu300 checkout HEAD.
 # That HEAD must be the pinned mu300 revision (mu300-rev.txt): lock.real
 # staged from any other tree would silently be a different adapter.
-MU300_REV=c488e1b55c0d3188953ff84f6a76555df0a95ff0
+MU300_REV=$(cat "$TOP/../../mu300-rev.txt" 2>/dev/null || cat mu300-rev.txt 2>/dev/null)
+[ -n "$MU300_REV" ] || { echo "build-rootfs: mu300-rev.txt not found" >&2; exit 1; }
 [ "$(git -C "$TOP" rev-parse HEAD)" = "$MU300_REV" ] || {
     echo "build-rootfs: mu300 checkout is not at $MU300_REV" >&2; exit 1; }
 git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock > "$UFI_DIR/lock.real"

@@ -148,11 +148,27 @@ diag modules-done
 # Locate misc now; whether slot a is restored is decided once the rootfs is known.
 # 7552n-port: universal partition scan (UFS names partitions sdaN without the mmcblk 'p');
 # PARTNAME in uevent does the filtering, so scanning every block device is safe.
+# boot_b first: misc must live on the same whole disk. Scanning every block
+# device and taking the last PARTNAME=misc lets a removable/USB disk with a
+# misc partition hijack the bootloader_control write.
+bootb=
+rootdisk=
+for n in $(seq 1 20); do
+    for u in /sys/class/block/*/uevent; do
+        grep -qx PARTNAME=boot_b "$u" 2>/dev/null && bootb=/dev/$(basename "$(dirname "$u")")
+    done
+    [ -n "$bootb" ] && break
+    sleep 1
+    mdev -s
+done
+[ -n "$bootb" ] && rootdisk=$(basename "$(dirname "$(readlink -f "/sys/class/block/${bootb#/dev/}")")")
 misc=
 for n in $(seq 1 20); do
     for u in /sys/class/block/*/uevent; do
         grep -qx PARTNAME=misc "$u" 2>/dev/null || continue
-        misc=/dev/$(basename "$(dirname "$u")")
+        cand=$(basename "$(dirname "$u")")
+        [ -n "$rootdisk" ] && [ "$(basename "$(dirname "$(readlink -f "/sys/class/block/$cand")")")" != "$rootdisk" ] && continue
+        misc=/dev/$cand
     done
     [ -n "$misc" ] && [ -b "$misc" ] && break
     misc=
@@ -169,12 +185,6 @@ write_misc_bc() {  # write_misc_bc FILE STAGE
 }
 restore_slot_a() { write_misc_bc /etc/misc-bc-slot-a.bin misc-restored; }
 
-for u in /sys/class/block/*/uevent; do
-    grep -qx PARTNAME=boot_b "$u" 2>/dev/null && bootb=/dev/$(basename "$(dirname "$u")")
-done
-# whole-disk device that backs boot_b (sda on 7552N UFS, mmcblk0 on F50 eMMC)
-rootdisk=
-[ -n "$bootb" ] && rootdisk=$(basename "$(dirname "$(readlink -f "/sys/class/block/${bootb#/dev/}")")")
 [ -n "$rootdisk" ] || rootdisk=sda
 log "stage=persist-target dev=${bootb:-none} rootdisk=$rootdisk"
 persist

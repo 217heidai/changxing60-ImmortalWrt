@@ -33,12 +33,16 @@ step() {
     [ -n "$next" ] && echo "$next" > "$p/scaling_max_freq"
 }
 
+crit_n=0; hot_n=0
 while :; do
     t=$(hottest)
-    if [ "$t" -ge "$CRIT" ]; then
-        logger -t thermal-guard "critical temperature ${t} mC, powering off"
+    # one spiky/garbage sample must not power off or cap: require repeats
+    if [ "$t" -ge "$CRIT" ]; then crit_n=$((crit_n+1)); else crit_n=0; fi
+    if [ "$t" -ge "$HOT" ]; then hot_n=$((hot_n+1)); else hot_n=0; fi
+    if [ "$crit_n" -ge 3 ]; then
+        logger -t thermal-guard "critical temperature ${t} mC x$crit_n, powering off"
         poweroff
-    elif [ "$t" -ge "$HOT" ]; then
+    elif [ "$hot_n" -ge 2 ]; then
         for p in /sys/devices/system/cpu/cpufreq/policy*; do step "$p" -1; done
         logger -t thermal-guard "hot (${t} mC): lowered cpufreq limits"
     elif [ "$t" -le "$COOL" ]; then

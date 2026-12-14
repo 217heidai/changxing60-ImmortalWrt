@@ -33,11 +33,11 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 
 case "${1:-status}" in
 on)
-	mkdir -p /etc/changxing60
-	echo on > $FLAG
+	fail=0
 	for m in $LOAD; do
 		if [ ! -f "$MODDIR/$m.ko" ]; then
 			echo "MISSING $m.ko in $MODDIR"
+			fail=1
 			continue
 		fi
 		if loaded "$m"; then
@@ -48,6 +48,7 @@ on)
 			echo "loaded $m"
 		else
 			echo "FAILED $m: $(cat /tmp/changxing60-touch-$m.err)"
+			fail=1
 		fi
 	done
 	sleep 1
@@ -56,9 +57,14 @@ on)
 		grep -i -A4 'axs_ts' /proc/bus/input/devices | grep -E 'Name|Handlers'
 	else
 		echo "no axs_ts input device: dmesg | grep -i tpd for why"
+		fail=1
 	fi
+	# flag only on success: a failed load must not persist as if touch were on
+	if [ "$fail" = 0 ]; then mkdir -p /etc/changxing60; echo on > $FLAG; fi
+	exit $fail
 	;;
 off)
+	fail=0
 	# reverse order: the framework releases the bus before the bus goes away (no tac: busybox
 	# builds differ in whether they ship it, this does not)
 	rev=
@@ -66,11 +72,14 @@ off)
 	for m in $rev; do
 		loaded "$m" || { echo "$m not loaded"; continue; }
 		rmmod "$m" 2>/tmp/changxing60-touch-$m.err && echo "unloaded $m" || \
-			echo "FAILED to unload $m: $(cat /tmp/changxing60-touch-$m.err)"
+			{ echo "FAILED to unload $m: $(cat /tmp/changxing60-touch-$m.err)"; fail=1; }
 	done
-	mkdir -p /etc/changxing60
-	echo off > $FLAG
-	echo "touch off (flag=off, stays off at boot)"
+	if [ "$fail" = 0 ]; then
+		mkdir -p /etc/changxing60
+		echo off > $FLAG
+		echo "touch off (flag=off, stays off at boot)"
+	fi
+	exit $fail
 	;;
 status)
 	for m in $LOAD; do

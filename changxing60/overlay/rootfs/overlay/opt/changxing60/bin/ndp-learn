@@ -49,7 +49,7 @@ LAN_IF=${CHANGXING60_NDP_LAN_IF:-br-wifi}
 # `ip -6 addr`. Global unicast only (2000::/3): never link-local, multicast or anything else a
 # misconfigured scope could let through.
 bearer_prefix() {
-    awk -v iface="$BEARER_IF" '$6==iface && $4=="00" && $1 ~ /^[23][0-9a-f]{31}$/ {
+    awk -v iface="$BEARER_IF" '$6==iface && $4=="00" && $3=="40" && $1 ~ /^[23][0-9a-f]{31}$/ {
         for (i=1; i<=4; i++) {
             h=substr($1,(i-1)*4+1,4); sub(/^0+/,"",h);
             if (h=="") h="0";
@@ -79,8 +79,9 @@ OLD_METRIC=1024
 # lan_route PREFIX: route PREFIX to the bridge. replace is idempotent, so every round can run it:
 # one route, never two.
 lan_route() {
-    ip -6 route replace "$1" dev "$LAN_IF" metric $LAN_METRIC 2>/dev/null
+    ip -6 route replace "$1" dev "$LAN_IF" metric $LAN_METRIC 2>/dev/null || return 1
     ip -6 route del "$1" dev "$LAN_IF" metric $OLD_METRIC 2>/dev/null
+    return 0
 }
 
 drop_old_prefix() {
@@ -97,13 +98,17 @@ learn_once() {
         last_prefix=
     fi
     [ -n "$prefix" ] || return 0
-    if [ "$prefix" != "$last_prefix" ]; then
-        drop_old_prefix "$last_prefix"
-        last_prefix=$prefix
-        logger -t ndp-learn "LAN prefix route: $prefix dev $LAN_IF metric $LAN_METRIC"
+    # every round, so a route someone or something removed comes back within one round;
+    # only remember/log the prefix once the route actually landed
+    if lan_route "$prefix"; then
+        if [ "$prefix" != "$last_prefix" ]; then
+            drop_old_prefix "$last_prefix"
+            last_prefix=$prefix
+            logger -t ndp-learn "LAN prefix route: $prefix dev $LAN_IF metric $LAN_METRIC"
+        fi
+    else
+        logger -t ndp-learn "failed to route $prefix dev $LAN_IF; will retry"
     fi
-    # every round, so a route someone or something removed comes back within one round
-    lan_route "$prefix"
     # odhcpd's NDP relay can learn a downstream client's /128 on the WAN side. The relay config leaves
     # NDP relay off, but a hand-made config can turn it back on, and that more-specific route overrides
     # the LAN /64 and blackholes NAT66 replies. Remove only host routes inside the shared prefix; the

@@ -8,6 +8,9 @@ set -e
 # if it is absent run the load directly -- a missing timeout must not skip the module.
 PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
+# singleton: two starts would rfkill-cycle and btattach the same tty
+exec 9>>/var/run/changxing60-bluetooth.lock
+flock -n 9 || { echo "bluetooth-start already running" >&2; exit 1; }
 CONF=/etc/changxing60/bluetooth.conf
 STATE=/var/lib/changxing60/bdaddr
 FW=/usr/lib/firmware
@@ -20,8 +23,15 @@ for n in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
 
 # BDADDR= in bluetooth.conf wins; otherwise a stable locally administered address derived from machine-id
 BDADDR=$(sed -n 's/^BDADDR=\([0-9A-Fa-f:]\{17\}\)$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+# reject multicast/broadcast/zero first octet from conf or state alike
+valid_bdaddr() {
+    case $1 in [0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;; *) return 1 ;; esac
+    first=$((0x$(echo "$1" | cut -c1-2)))
+    [ $((first & 1)) -eq 0 ] && [ "$1" != "00:00:00:00:00:00" ]
+}
+valid_bdaddr "$BDADDR" || BDADDR=
 if [ -z "$BDADDR" ]; then
-    if [ ! -s "$STATE" ]; then
+    if ! valid_bdaddr "$(cat "$STATE" 2>/dev/null)"; then
         mkdir -p "${STATE%/*}"
         h=$(printf 'changxing60-bt-%s' "$(cat /etc/machine-id)" | sha256sum | cut -c1-12)
         first=$(( (0x$(echo "$h" | cut -c1-2) | 0x02) & 0xfe ))
