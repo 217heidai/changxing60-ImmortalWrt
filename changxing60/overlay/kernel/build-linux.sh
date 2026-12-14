@@ -35,7 +35,7 @@ find $OUT -name '*.ko' -delete
 start=$(date +%s)
 # pipefail above makes a failed make fail the script; the grep is masked
 # locally because "no line matched" (exit 1) is not a build failure.
-$M Image modules 2>&1 | { grep -E "error|Error|warning: unused|LTO|^make" || true; } | tail -40
+$M Image modules 2>&1 | { grep -iE "error|undefined|warning: unused|LTO|^make" || true; } | tail -80
 echo "BUILD_SECONDS $(( $(date +%s) - start ))"
 ls -la $OUT/arch/arm64/boot/Image
 find $OUT -name "*.ko" | wc -l
