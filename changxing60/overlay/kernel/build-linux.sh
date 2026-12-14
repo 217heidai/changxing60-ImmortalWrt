@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the changxing60 Linux kernel: stock F50 config + changxing60-linux.fragment, ThinLTO
-set -e
+set -eo pipefail
 cd /src/zte-u30air
 OUT=/src/out-linux
 mkdir -p $OUT
@@ -27,7 +27,9 @@ open('/work/fragment-rejected.txt','w').write('\n'.join(bad)+'\n'); print('fragm
 P
 cp $OUT/.config /work/linux.config
 start=$(date +%s)
-$M Image modules 2>&1 | grep -E "error|Error|warning: unused|LTO|^make" | tail -40
+# pipefail above makes a failed make fail the script; the grep is masked
+# locally because "no line matched" (exit 1) is not a build failure.
+$M Image modules 2>&1 | { grep -E "error|Error|warning: unused|LTO|^make" || true; } | tail -40
 echo "BUILD_SECONDS $(( $(date +%s) - start ))"
 ls -la $OUT/arch/arm64/boot/Image
 find $OUT -name "*.ko" | wc -l

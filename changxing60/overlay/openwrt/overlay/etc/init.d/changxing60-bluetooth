@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# Bring up the SC2355 Bluetooth controller (btattach on /dev/ttyBT0) under
+# procd. bluetooth-start does the work -- WCN/sprdbt_tty modules, BDADDR,
+# rfkill power-cycle, changxing60-bt-init PSKey/RF upload -- and execs
+# btattach, which holds the hci_uart line discipline for as long as it runs.
+# Until now only the systemd unit (changxing60-bluetooth.service, for the
+# non-OpenWrt rootfs) started it, so on OpenWrt btattach never ran and
+# bluetoothd never saw an hci0.
+#
+# START=44: after changxing60-hw (S12, wifi-start loads the WCN platform
+# driver bluetooth-start shares) and just before bluetoothd (S45, enabled by
+# build-rootfs), mirroring the systemd unit's After=wifi / Before=bluetooth.
+# bluetoothd picks hci0 up whenever it appears, so this order is tidy rather
+# than load-bearing; what matters is respawn -- bluetooth-start exits
+# non-zero when /dev/ttyBT0 or the bt-init upload fails, and btattach dying
+# takes the controller with it, so procd restarts the whole sequence.
+START=44
+USE_PROCD=1
+export PATH="$PATH:/opt/changxing60/busybox-bin"
+
+start_service() {
+	[ -x /opt/changxing60/bin/bluetooth-start ] || { logger -t changxing60-bluetooth "no bluetooth-start"; return 0; }
+	procd_open_instance bluetooth
+	procd_set_param command /opt/changxing60/bin/bluetooth-start
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	# same as the systemd unit's ExecStopPost: leave the controller powered
+	# down when the service is stopped on purpose
+	rfkill block bluetooth 2>/dev/null || true
+}

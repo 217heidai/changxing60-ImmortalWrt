@@ -218,8 +218,11 @@ copy_closure() {
             seen="$seen $name"
             src="$ROOT/$name"
             [ -f "$src" ] || die "copy_closure: $name not in rootfs"
-            # Must be an ARM64 ELF (musl), or the on-device tools cannot run.
-            head -c 20 "$src" | od -An -tx1 | grep -q '7f 45 4c 46 02 01' || \
+            # Must be an ARM64 ELF (musl), or the on-device tools cannot run:
+            # ELF64 little-endian magic plus e_machine EM_AARCH64 (b7 00 at
+            # offset 18); magic alone would pass an x86_64 ELF64 binary.
+            head -c 20 "$src" | od -An -tx1 | tr -d '\n' | \
+                grep -q '7f 45 4c 46 02 01.*b7 00' || \
                 die "copy_closure: $name is not an ARM64 ELF"
             mkdir -p "$dest/$(dirname "$name")"
             cp "$src" "$dest/$name"; chmod 755 "$dest/$name"
@@ -314,11 +317,13 @@ PYEOF
 
 # --- RELEASE.json + BUILD.json + VERSION ---
 MU300_REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
+E5_REV=$(cat changxing60/e5-rev.txt 2>/dev/null || echo unknown)
 EPOCH=$(date -u +%s)
-python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
+python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 files, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+e5_rev = sys.argv[5]
 boot = json.loads((files / 'boot.json').read_text())
 release = {
     'profile': 'changxing60',
@@ -328,6 +333,7 @@ release = {
     'kernel': '5.4.254',
     'kernel_release': '5.4.254',
     'mu300_rev': rev,
+    'e5_rev': e5_rev,
     'build_epoch': epoch,
     'package_name': 'changxing60-' + version,
 }

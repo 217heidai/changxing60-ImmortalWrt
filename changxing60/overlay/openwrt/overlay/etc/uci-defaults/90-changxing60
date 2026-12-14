@@ -81,4 +81,14 @@ rm -f /etc/e5/part-trial
 sh /opt/changxing60/bin/net-split || \
 	logger -t changxing60-uci-defaults "net-split failed (rc=$?) -- the hotspot will have no firewall zone and no client will get an address"
 grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh' >> /etc/inittab
+# SSH only on the USB management link: network.lan is br-lan/192.168.9.1 (set
+# above; net-split keeps it there and puts the hotspot on network.wifi), so
+# binding dropbear to lan keeps it off the hotspot and the cellular WAN while
+# leaving the management address reachable. No authorized_keys ships in the
+# image any more; password auth on 192.168.9.1 is the way in until the owner
+# adds their own key. The base tarball ships /etc/config/dropbear with one
+# section; add it if a future base does not, same guard as network/system.
+uci -q show dropbear.@dropbear[0] >/dev/null 2>&1 || uci -q add dropbear dropbear >/dev/null
+uci -q set dropbear.@dropbear[0].Interface='lan'
+uci commit dropbear
 exit 0

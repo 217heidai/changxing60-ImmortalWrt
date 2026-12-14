@@ -23,16 +23,26 @@ case "${1:-} ${2:-}" in
     "apply cell")
         if [ "${3:-}" = auto ]; then
             snap=$(/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null) || snap=
-            fr=$(printf '%s' "$snap" | jfilter -e '@.serving.nr.arfcn' 2>/dev/null)
-            pc=$(printf '%s' "$snap" | jfilter -e '@.serving.nr.pci' 2>/dev/null)
-            if [ -n "$fr" ] && [ "$fr" != null ] && [ "$fr" -gt 0 ] 2>/dev/null; then
-                exec /usr/libexec/unisoc-modem/lock.real apply cell "nr:$fr,$pc"
-            fi
-            fr=$(printf '%s' "$snap" | jfilter -e '@.serving.lte.earfcn' 2>/dev/null)
-            pc=$(printf '%s' "$snap" | jfilter -e '@.serving.lte.pci' 2>/dev/null)
-            if [ -n "$fr" ] && [ "$fr" != null ] && [ "$fr" -gt 0 ] 2>/dev/null; then
-                exec /usr/libexec/unisoc-modem/lock.real apply cell "lte:$fr,$pc"
-            fi
+            # jsonfilter (libubox), not jfilter: that is a lib.sh shell
+            # function this wrapper never sources, so it never existed here.
+            # A null/absent serving cell extracts as empty; anything that is
+            # not a plain non-negative integer (empty, null, junk) is refused
+            # rather than handed to lock.real as a lock target.
+            for rat in nr lte; do
+                case $rat in
+                    nr)  fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.arfcn' 2>/dev/null)
+                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.pci' 2>/dev/null) ;;
+                    lte) fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.lte.earfcn' 2>/dev/null)
+                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.lte.pci' 2>/dev/null) ;;
+                esac
+                case $fr in ''|*[!0-9]*) continue ;; esac
+                [ "$fr" -gt 0 ] || continue
+                case $pc in ''|*[!0-9]*)
+                    printf '{"ok":0,"error":"Serving %s cell has no valid PCI"}\n' "$rat"
+                    exit 1 ;;
+                esac
+                exec /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc"
+            done
             printf '{"ok":0,"error":"No serving cell to lock to"}\n'
             exit 1
         fi ;;

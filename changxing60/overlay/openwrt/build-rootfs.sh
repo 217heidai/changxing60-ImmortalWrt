@@ -38,11 +38,22 @@ case $FLAVOUR:$VER in
     immortalwrt:25.12.*) USIGN_KEY=467a35c14d7fbc5c ;;
     *) echo "no pinned usign key for $FLAVOUR $VER (openwrt/keys/usign, openwrt/build-rootfs.sh)" >&2; exit 1 ;;
 esac
-KREL=5.4.254-gb50db5b6224c
 if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-rootfs.tar.gz}; else OUT=${1:-changxing60-openwrt-$VER-rootfs.tar.gz}; fi
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
+
+# Kernel release for /lib/modules/<release>, read out of the modules
+# themselves (same approach as the mainline-modules block in the container
+# below): a hardcoded release silently goes stale on the next kernel build,
+# and a mismatched directory means kmodloader finds nothing at boot. Every
+# staged module must agree on one vermagic release.
+KREL=$(grep -aoh 'vermagic=[0-9][0-9A-Za-z._+-]*' "$IN"/out/modules/*.ko 2>/dev/null | cut -d= -f2 | sort -u)
+if [ -z "$KREL" ] || [ "$(printf '%s\n' "$KREL" | wc -l)" -ne 1 ]; then
+    echo "build-rootfs: no single vermagic release in $IN/out/modules/*.ko (got: $KREL)" >&2
+    exit 1
+fi
+echo "kernel release from module vermagic: $KREL"
 
 # Required inputs, checked FIRST -- before the tarball download, the checksum fetch and the two
 # container runs below. The `opt` helper further down expands to NOTHING when a path is absent, so a
@@ -302,11 +313,11 @@ rm -f /lib/modules/6.12.94/snd-*.ko /etc/modules.d/30-sound-core
 # Delete one package at a time: a single apk del naming a package that is not installed (owut) or is
 # still depended on (procd-seccomp, the luci collection) aborts the whole transaction, and the old
 # "|| true" hid exactly that -- run #31 still shipped the attendedsysupgrade LuCI entry and
-# libpreload-seccomp.so. A failed del is reported here, and the payload purge after the copy below
+# libpreload-seccomp.so. A failed del is reported here, and the payload gate after the copy below
 # is the hard gate: anything left matching fails the build.
 for p in procd-ujail procd-seccomp luci-app-attendedsysupgrade attendedsysupgrade-common owut; do
     if apk info -e "$p" >/dev/null 2>&1; then
-        apk del "$p" >/dev/null 2>&1 || echo "build-rootfs: apk del $p failed, payload purge below must remove it" >&2
+        apk del "$p" >/dev/null 2>&1 || echo "build-rootfs: apk del $p failed, payload gate below will fail the build" >&2
     fi
 done
 R=/build/root; mkdir -p $R
@@ -391,7 +402,7 @@ done
 # blob and a silent bad load (the driver checks the magic and nothing else). Without it the loader
 # would report every profile unverified -- and it would be right to.
 for t in changxing60-vbc-dump; do
-    [ -e /in/tools/voice/$t ] || { echo "voice tool missing: tools/voice/$t" >&2; continue; }
+    [ -e /in/tools/voice/$t ] || { echo "build-rootfs: voice tool missing: tools/voice/$t" >&2; exit 1; }
     cp /in/tools/voice/$t $R/opt/changxing60/bin/$t && chmod 755 $R/opt/changxing60/bin/$t
 done
 echo "debug tools: $(ls $R/opt/changxing60/bin | wc -l) files in /opt/changxing60/bin"
@@ -410,7 +421,11 @@ fi
 # (sprd-drm, sprd-vpu-pd, pwm-sprd, unisoc-iommu, zte_lcdbl_vsp_vsn, trusty-ipc) that are NOT part
 # of the 109-module boot set, plus the status-page binary. They load at S95 from
 # /opt/changxing60/bin/display-modules, not at boot, so a broken panel cannot stop the device booting.
-[ -d /in/display ] && cp /in/display/*.ko $M/
+if [ -d /in/display ]; then
+    drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" /in/display/*.ko | cut -d= -f2 | sort -u)
+    [ "$drel" = "$KREL" ] || { echo "build-rootfs: display modules vermagic $drel != $KREL" >&2; exit 1; }
+    cp /in/display/*.ko $M/
+fi
 [ -e /in/display ] && echo "display modules: $(ls /in/display/*.ko | wc -l)"
 [ -d /in/screen-tools ] && for b in changxing60-screen keyinject wifimac; do
     [ -e /in/screen-tools/$b ] && { cp /in/screen-tools/$b $R/usr/bin/$b; chmod 755 $R/usr/bin/$b; }
@@ -473,23 +488,31 @@ done
 # passwall scripts only reach for these binaries when a node of that type is selected.
 for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-rust-ssserver \
          v2ray-plugin simple-obfs-client; do
-    apk info -L "$p" 2>/dev/null | while read -r f; do
+    # A core the feed stopped installing must fail here, not purge nothing
+    # and pass: apk info -e first, then the file list to a temp file (a
+    # pipeline into while would swallow an apk failure, no pipefail in ash).
+    apk info -e "$p" >/dev/null 2>&1 || { echo "build-rootfs: passwall core package $p not installed, purge list is stale" >&2; exit 1; }
+    apk info -L "$p" > /tmp/apk-files.txt
+    while read -r f; do
         case "$f" in lib/apk/*) continue ;; esac
         # if-form, not [ -f ] && rm: a trailing non-file line (header, blank,
         # directory) made the pipeline return 1 and set -e killed the build
-        # silently right after the debug-tools line (run #33).
-        if [ -f "$R/$f" ]; then rm -f "$R/$f"; fi
-    done
+        # silently right after the debug-tools line (run #33). The -L arm
+        # catches symlinks whose target was already purged.
+        if [ -f "$R/$f" ] || [ -L "$R/$f" ]; then rm -f "$R/$f"; fi
+    done < /tmp/apk-files.txt
 done
+rm -f /tmp/apk-files.txt
 rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy
-# Hard gate for the apk del block above: no attendedsysupgrade/owut payload and no seccomp preload
-# may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
-find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) -exec rm -rf {} + 2>/dev/null || true
-rm -f $R/lib/libpreload-seccomp.so
+# Hard gate for the apk del block above: no attendedsysupgrade/owut payload, no seccomp preload
+# and no ujail may ship, and btattach (the one bluez tool kept) must survive the slimming pass.
+# Check only, never delete here: deleting first and checking after is a tautology that hid a
+# failed apk del. If this fires, the apk del above is what needs fixing.
 if find $R \( -iname "*attendedsysupgrade*" -o -iname "*owut*" \) | grep -q .; then
     echo "build-rootfs: attendedsysupgrade payload still present" >&2; exit 1
 fi
-test ! -e $R/lib/libpreload-seccomp.so
+test ! -e $R/lib/libpreload-seccomp.so || { echo "build-rootfs: libpreload-seccomp.so still present" >&2; exit 1; }
+test ! -e $R/sbin/ujail || { echo "build-rootfs: sbin/ujail still present" >&2; exit 1; }
 test -x $R/usr/bin/btattach
 # BlueZ stack + PulseAudio hard gate (see the apk add above): daemon, bus and PA must ship.
 # dbus and bluetoothd are enabled at boot (bluetoothd picks up hci0 whenever btattach
@@ -501,14 +524,38 @@ test -x $R/usr/bin/pulseaudio || { echo "build-rootfs: pulseaudio missing" >&2; 
 if [ -e $R/etc/init.d/dbus ]; then ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus; fi
 if [ -e $R/etc/init.d/bluetoothd ]; then ln -sf ../init.d/bluetoothd $R/etc/rc.d/S45bluetoothd; fi
 rm -f $R/etc/rc.d/*pulseaudio
+# changxing60-bluetooth (bt-init + btattach) is enabled by the changxing60-*
+# glob above from its START=; assert both the init script and its rc.d link
+# landed, so a renamed or START-less script cannot ship silently disabled.
+test -e $R/etc/init.d/changxing60-bluetooth || { echo "build-rootfs: changxing60-bluetooth init missing" >&2; exit 1; }
+ls $R/etc/rc.d/S*changxing60-bluetooth >/dev/null 2>&1 || { echo "build-rootfs: changxing60-bluetooth not enabled in rc.d" >&2; exit 1; }
 # PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
 # and the purged non-Xray cores must not.
 test -x $R/usr/bin/xray || { echo "build-rootfs: xray missing" >&2; exit 1; }
 test -e $R/etc/init.d/passwall || { echo "build-rootfs: passwall init missing" >&2; exit 1; }
 test -d $R/www/luci-static/argon || { echo "build-rootfs: argon theme missing" >&2; exit 1; }
-test ! -e $R/usr/bin/sing-box || { echo "build-rootfs: sing-box not purged" >&2; exit 1; }
-test ! -e $R/usr/sbin/haproxy || { echo "build-rootfs: haproxy not purged" >&2; exit 1; }
-test ! -e $R/usr/bin/smartdns || { echo "build-rootfs: smartdns not purged" >&2; exit 1; }
+# Representative binary of every purged non-Xray core (8 packages above):
+# sing-box, haproxy, smartdns, geoview, sslocal, ssserver, v2ray-plugin,
+# obfs-local (simple-obfs-client).
+for b in usr/bin/sing-box usr/sbin/haproxy usr/bin/smartdns usr/bin/geoview \
+         usr/bin/sslocal usr/bin/ssserver usr/bin/v2ray-plugin usr/bin/obfs-local; do
+    test ! -e $R/$b || { echo "build-rootfs: $b not purged" >&2; exit 1; }
+done
+# Key binaries must land in the image: the copies above are all conditional
+# on their mount existing, so a missing mount shipped silently before.
+# Host-built device tools, modem_control from android-subset, the static
+# busybox, logdw and the debug/voice tools.
+for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-bt-init \
+         usr/bin/changxing60-screen usr/bin/keyinject usr/bin/wifimac \
+         opt/changxing60/android/vendor/bin/modem_control \
+         opt/changxing60/bin/busybox opt/changxing60/bin/logdw \
+         opt/changxing60/bin/changxing60-vbc-dump \
+         opt/changxing60/bin/changxing60-diag.sh opt/changxing60/bin/changxing60-cp-reset.sh \
+         opt/changxing60/bin/changxing60-wedge-watch.sh opt/changxing60/bin/changxing60-wan-keepalive.sh \
+         opt/changxing60/bin/net-down-test.sh opt/changxing60/bin/net-scope-test.sh \
+         opt/changxing60/bin/net-v6-client-test.sh opt/changxing60/bin/modem-ioctl; do
+    test -x $R/$b || { echo "build-rootfs: key binary missing from image: $b" >&2; exit 1; }
+done
 # ufi-tools hard gate: runtime, console, init and the backend shims must ship.
 test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
 test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }
