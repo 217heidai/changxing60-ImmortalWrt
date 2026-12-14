@@ -24,6 +24,8 @@ for l in open('/src/out-linux/.config'):
     if m: got[m.group(1)]=m.group(2) if m.lastindex==2 else 'n'
 bad=[f'{k}: want {v} got {got.get(k,"absent")}' for k,v in want.items() if got.get(k,'n' if v=='n' else 'absent')!=v]
 open('/work/fragment-rejected.txt','w').write('\n'.join(bad)+'\n'); print('fragment rejected:',len(bad))
+for b in bad: print('  '+b)
+raise SystemExit(1 if bad else 0)
 P
 cp $OUT/.config /work/linux.config
 start=$(date +%s)

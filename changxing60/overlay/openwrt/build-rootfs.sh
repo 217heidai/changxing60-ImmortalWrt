@@ -190,10 +190,13 @@ fi
 [ "$(git -C "$UFI_DIR/plugin" rev-parse HEAD)" = "$UFI_REV" ] || {
     echo "build-rootfs: ufi-tools plugin checkout is not at $UFI_REV" >&2; exit 1; }
 # A cached checkout with local edits would pass the HEAD check and ship the
-# edited tree; tracked modifications are a build error (cargo target/ is
-# untracked and does not count).
-[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain --untracked-files=no)" ] || {
-    echo "build-rootfs: ufi-tools plugin checkout has local modifications" >&2; exit 1; }
+# edited tree; any modification is a build error, untracked included: an
+# untracked file under plugin/files/ is copied into the image verbatim, so
+# --untracked-files=no missed exactly the files that ship. Only the cargo
+# build output (vroot/target/) is exempt.
+[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain | grep -v '^?? vroot/target/')" ] || {
+    echo "build-rootfs: ufi-tools plugin checkout has local modifications" >&2
+    git -C "$UFI_DIR/plugin" status --porcelain >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || {
     echo "build-rootfs: cargo not found; ufi-vroot cannot be built" >&2; exit 1; }
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
@@ -483,10 +486,16 @@ for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
     n=$(sed -n "s/^START=//p" "$f")
     if [ -z "$n" ]; then
-        echo "build-rootfs: $s has no START=, leaving it disabled" >&2
-        continue
+        echo "build-rootfs: $s has no START=, it would ship disabled" >&2
+        exit 1
     fi
     ln -sf ../init.d/$s $R/etc/rc.d/S$n$s
+done
+# Enable gate: every changxing60 init script must have its rc.d link, not
+# just the ones a later gate happens to name.
+for f in $R/etc/init.d/changxing60-*; do
+    s=${f##*/}
+    ls $R/etc/rc.d/S*$s >/dev/null 2>&1 || { echo "build-rootfs: $s not enabled in rc.d" >&2; exit 1; }
 done
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device
 rm -rf $R/lib/modules/6.* $R/boot
@@ -563,8 +572,10 @@ test -x $R/usr/bin/btattach
 test -x $R/usr/bin/bluetoothd || { echo "build-rootfs: bluetoothd missing" >&2; exit 1; }
 test -x $R/usr/bin/dbus-daemon || { echo "build-rootfs: dbus-daemon missing" >&2; exit 1; }
 test -x $R/usr/bin/pulseaudio || { echo "build-rootfs: pulseaudio missing" >&2; exit 1; }
-if [ -e $R/etc/init.d/dbus ]; then ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus; fi
-if [ -e $R/etc/init.d/bluetoothd ]; then ln -sf ../init.d/bluetoothd $R/etc/rc.d/S45bluetoothd; fi
+test -e $R/etc/init.d/dbus || { echo "build-rootfs: dbus init missing" >&2; exit 1; }
+test -e $R/etc/init.d/bluetoothd || { echo "build-rootfs: bluetoothd init missing" >&2; exit 1; }
+ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus
+ln -sf ../init.d/bluetoothd $R/etc/rc.d/S45bluetoothd
 rm -f $R/etc/rc.d/*pulseaudio
 # changxing60-bluetooth (bt-init + btattach) is enabled by the changxing60-*
 # glob above from its START=; assert both the init script and its rc.d link
@@ -607,7 +618,20 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/net-down-test.sh opt/changxing60/bin/net-scope-test.sh \
          opt/changxing60/bin/net-v6-client-test.sh opt/changxing60/bin/modem-ioctl; do
     test -x $R/$b || { echo "build-rootfs: key binary missing from image: $b" >&2; exit 1; }
+    test ! -L $R/$b || { echo "build-rootfs: key binary is a symlink, not staged content: $b" >&2; exit 1; }
 done
+# Audio module list gate: every module changxing60-audio-load loads by name
+# must be in the image module dir. The list is read out of the loader itself
+# (single source), so a renamed or dropped .ko fails here instead of as a
+# silent no-sound boot. Runs after the slimming pass above, so a slimming
+# entry that ever names an audio module also fails here.
+audio_mods=$(sed -n "/^MODULES=/,/^\"$/p" $R/opt/changxing60/bin/changxing60-audio-load | grep -E "^[a-z0-9_-]+$")
+[ -n "$audio_mods" ] || { echo "build-rootfs: could not read MODULES list from changxing60-audio-load" >&2; exit 1; }
+for m in $audio_mods; do
+    test -f $M/$m.ko || { echo "build-rootfs: audio module missing from image: $m.ko" >&2; exit 1; }
+    test ! -L $M/$m.ko || { echo "build-rootfs: audio module is a symlink: $m.ko" >&2; exit 1; }
+done
+echo "audio modules: $(echo $audio_mods | wc -w) in image"
 # ufi-tools hard gate: runtime, console, init and the backend shims must ship.
 test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
 test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }

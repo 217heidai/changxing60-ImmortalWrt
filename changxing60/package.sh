@@ -58,6 +58,12 @@ need_exec() { [ -x "$1" ] || die "not executable: $1"; }
 
 KERNEL= MODULES= ROOTFS= BUSYBOX= DUMPS= PROFILE= INSTALLER_BUNDLE=
 MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
+# Version metadata single source: every stamp below (default --version,
+# RELEASE.json, BUILD.json) derives from these two. MU300_WRT_VER is the
+# workflow env of the same name build-rootfs.sh consumes, so the rootfs
+# actually built and the version stamped on the package cannot drift.
+WRT_VER=${MU300_WRT_VER:-25.12.2}
+KERNEL_VER=${CHANGXING60_KERNEL_VER:-5.4.254}
 while [ $# -gt 0 ]; do
     case "$1" in
         --kernel) KERNEL=$2; shift 2;;
@@ -117,7 +123,7 @@ n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
     REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
-    VERSION="$(date -u +%Y%m%d)-immortalwrt-25.12.2-${REV%"${REV#???????}"}"
+    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${REV%"${REV#???????}"}"
 fi
 case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
 
@@ -226,10 +232,17 @@ copy_closure() {
                 die "copy_closure: $name is not an ARM64 ELF"
             mkdir -p "$dest/$(dirname "$name")"
             cp "$src" "$dest/$name"; chmod 755 "$dest/$name"
-            for lib in $(readelf -d "$src" 2>/dev/null | sed -n 's/.*\(NEEDED\).*\[\(.*\)\]/\2/p' || true); do
+            # Every NEEDED must resolve inside the rootfs: an unresolved
+            # library used to be skipped silently and the addon tar shipped
+            # a tool that cannot start on the device. readelf failing is
+            # likewise fatal, not an empty dependency list.
+            dyn=$(readelf -d "$src") || die "copy_closure: readelf failed on $name"
+            for lib in $(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+                found=
                 for d in lib usr/lib; do
-                    if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; break; fi
+                    if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; found=1; break; fi
                 done
+                [ -n "$found" ] || die "copy_closure: $name needs $lib, not in rootfs lib/ or usr/lib/"
             done
         done
     done
@@ -319,19 +332,19 @@ PYEOF
 MU300_REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
 E5_REV=$(cat changxing60/e5-rev.txt 2>/dev/null || echo unknown)
 EPOCH=$(date -u +%s)
-python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" <<'PYEOF'
+python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 files, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
-e5_rev = sys.argv[5]
+e5_rev, wrt_ver, kernel_ver = sys.argv[5], sys.argv[6], sys.argv[7]
 boot = json.loads((files / 'boot.json').read_text())
 release = {
     'profile': 'changxing60',
     'image_version': version,
     'flavour': 'immortalwrt',
-    'openwrt': '25.12.2',
-    'kernel': '5.4.254',
-    'kernel_release': '5.4.254',
+    'openwrt': wrt_ver,
+    'kernel': kernel_ver,
+    'kernel_release': kernel_ver,
     'mu300_rev': rev,
     'e5_rev': e5_rev,
     'build_epoch': epoch,
@@ -340,9 +353,16 @@ release = {
 (files / 'RELEASE.json').write_text(json.dumps(release, indent=2) + '\n')
 (files / 'VERSION').write_text('changxing60-' + version + '\n')
 info = dict(release, boot_sha256=boot.get('sha256'),
-            build_type='changxing60-ImmortalWrt overlay package; 5.4 vendor kernel + ImmortalWrt 25.12.2 rootfs')
+            build_type='changxing60-ImmortalWrt overlay package; %s vendor kernel + ImmortalWrt %s rootfs' % (kernel_ver, wrt_ver))
 (files / 'BUILD.json').write_text(json.dumps(info, indent=2) + '\n')
 PYEOF
+
+# --- staging content gate: no symlinks in the package stage ---
+# Everything staged above is copied content; a symlink here means a copy
+# silently became a link (dangling on the device, or pointing at a host
+# path), and zip would store the link instead of the payload.
+links=$(find "$STAGE" -type l)
+[ -z "$links" ] || die "symlinks in package staging: $links"
 
 # --- SHA256SUMS: package-root-relative paths, every file except itself ---
 # openwrt-tools' inspect_package and flash.py's check_package both resolve
@@ -366,19 +386,6 @@ ARCHIVE="$(cd "$OUTDIR" && pwd)/$PKGNAME.zip"
 [ -f "$ARCHIVE" ] || die "zip failed: $ARCHIVE"
 (cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
 cp "$STAGE/files/BUILD.json" "$OUTDIR/$PKGNAME.json"
-python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
-import hashlib, json, sys
-from pathlib import Path
-out, name, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
-z = out / (name + '.zip')
-(out / 'BUILD-RUN.json').write_text(json.dumps({
-    'state': 'verified', 'profile': 'changxing60', 'version': version,
-    'mu300_rev': rev, 'build_epoch': epoch,
-    'assets': [{'profile': 'changxing60', 'file': z.name,
-                'bytes': z.stat().st_size,
-                'sha256': hashlib.sha256(z.read_bytes()).hexdigest()}],
-}, indent=2) + '\n')
-PYEOF
 
 # --- validate the zip the way openwrt-tools' inspect_package does ---
 # (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
@@ -413,6 +420,21 @@ with zipfile.ZipFile(archive) as z:
     rel = json.loads(z.read('files/RELEASE.json'))
     assert rel['image_version'], 'RELEASE.json has no image_version'
 print('package validated:', archive)
+PYEOF
+# BUILD-RUN.json claims state=verified, so it is written only now, after
+# the validation above passed -- never before it.
+python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+out, name, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+z = out / (name + '.zip')
+(out / 'BUILD-RUN.json').write_text(json.dumps({
+    'state': 'verified', 'profile': 'changxing60', 'version': version,
+    'mu300_rev': rev, 'build_epoch': epoch,
+    'assets': [{'profile': 'changxing60', 'file': z.name,
+                'bytes': z.stat().st_size,
+                'sha256': hashlib.sha256(z.read_bytes()).hexdigest()}],
+}, indent=2) + '\n')
 PYEOF
 unzip -l "$ARCHIVE"
 echo "$PROG: wrote $ARCHIVE"
