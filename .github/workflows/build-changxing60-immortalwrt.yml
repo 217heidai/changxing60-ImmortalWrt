@@ -400,8 +400,8 @@ jobs:
           git -C e5 checkout -q FETCH_HEAD
           [ "$(git -C e5 rev-parse HEAD)" = "$E5_REV" ] || {
             echo "::error::e5-linux HEAD is not the pinned $E5_REV"; exit 1; }
-        git -C e5 submodule update --init --depth 1
-        python3 -m py_compile e5/openwrt/bundle/flash.py
+          git -C e5 submodule update --init --depth 1
+          python3 -m py_compile e5/openwrt/bundle/flash.py
           mkdir -p installer-bundle
           cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
             e5/openwrt/bundle/part-two-stage.py \
