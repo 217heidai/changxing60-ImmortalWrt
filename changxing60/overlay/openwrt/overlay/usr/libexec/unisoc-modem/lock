@@ -9,10 +9,32 @@
 #   apply vonr|volte   -> refused          (no verified AT write for either
 #                                           on this modem; the plugin reads
 #                                           both states back over AT itself)
+#   apply cell auto    -> apply cell RAT:ARFCN,PCI
+#                                           (lock.real reads the serving
+#                                           cell from a cell.json cache no
+#                                           collector writes here; resolve
+#                                           it from changxing60-net-status,
+#                                           the SPENGMD serving-cell read)
 case "${1:-} ${2:-}" in
     "apply reset") exec /usr/libexec/unisoc-modem/lock.real reset ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
         exit 1 ;;
+    "apply cell")
+        if [ "${3:-}" = auto ]; then
+            snap=$(/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null) || snap=
+            fr=$(printf '%s' "$snap" | jfilter -e '@.serving.nr.arfcn' 2>/dev/null)
+            pc=$(printf '%s' "$snap" | jfilter -e '@.serving.nr.pci' 2>/dev/null)
+            if [ -n "$fr" ] && [ "$fr" != null ] && [ "$fr" -gt 0 ] 2>/dev/null; then
+                exec /usr/libexec/unisoc-modem/lock.real apply cell "nr:$fr,$pc"
+            fi
+            fr=$(printf '%s' "$snap" | jfilter -e '@.serving.lte.earfcn' 2>/dev/null)
+            pc=$(printf '%s' "$snap" | jfilter -e '@.serving.lte.pci' 2>/dev/null)
+            if [ -n "$fr" ] && [ "$fr" != null ] && [ "$fr" -gt 0 ] 2>/dev/null; then
+                exec /usr/libexec/unisoc-modem/lock.real apply cell "lte:$fr,$pc"
+            fi
+            printf '{"ok":0,"error":"No serving cell to lock to"}\n'
+            exit 1
+        fi ;;
 esac
 exec /usr/libexec/unisoc-modem/lock.real "$@"

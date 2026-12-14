@@ -6,8 +6,18 @@
 # is its client and takes the same -t signature, so this is a plain exec --
 # never open a raw /dev/stty_nr* here, a second reader splits every reply.
 # MU300_SIM_SLOT is set by the plugin per call; single-SIM here, ignore it.
+# Only run while changxing60-atd actually owns the channel: changxing60-at
+# falls back to opening the tty directly when the daemon is down, and that
+# second reader splits replies with the daemon when it comes back. Refuse
+# instead, so the plugin takes its own fallback path.
+atd_alive() {
+    owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)
+    [ -n "$owner" ] && [ -d "/proc/$owner" ] &&
+        { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd
+}
 if [ "${1:-}" = --available ]; then
-    [ -x /opt/changxing60/bin/changxing60-at ]
+    [ -x /opt/changxing60/bin/changxing60-at ] && atd_alive
     exit $?
 fi
+atd_alive || { echo "unisoc-modem/at: changxing60-atd is not running" >&2; exit 1; }
 exec /opt/changxing60/bin/changxing60-at "$@"

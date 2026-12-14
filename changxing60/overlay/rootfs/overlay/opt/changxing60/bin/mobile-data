@@ -3,6 +3,7 @@
 # data over sipa_eth<cid-1>. The daemon owns /dev/stty_nr1 and this script is one of its clients; only when the
 # service is not running does this script fall back to opening the channel itself (see at()).
 # usage: mobile-data up [APN] | down | status | sim-reset | cp-reset | watch
+#        mobile-data radio-locked CMD... | radio-busy   (the unisoc-modem lib.sh contract)
 # CHANGXING60_NETIFD=1 mobile-data up [APN]: only attach and print IFACE/IP/PREFIX/DNS1/DNS2 (OpenWrt netifd protocol)
 # OpenWrt: od/timeout come from the static busybox in /opt/changxing60/busybox-bin
 export PATH="$PATH:/opt/changxing60/busybox-bin"
@@ -520,6 +521,13 @@ watch() {
             fi
             echo "mobile data lost (modem reset or detached), reconnecting" >&2
         fi
+        # A lock apply (ufi-tools band/mode/cell lock) holds the radio lock
+        # through its SFUN restart: repairing over it would interleave two
+        # radio state machines. Skip this tick; the next one re-judges.
+        if radio_busy; then
+            echo "radio lock held (lock apply in progress), skipping repair" >&2
+            continue
+        fi
         # At most one repair per 10 minutes. The outage this replaces was built from retrying an
         # attach on a port that was already attached; a tight loop here would rebuild exactly that.
         read -r now _ < /proc/uptime 2>/dev/null || now=0
@@ -568,6 +576,28 @@ status() {
     ip -br addr show "$IFACE"
 }
 
+# The radio lock: one radio state machine at a time. The ufi-tools lock
+# adapter runs its SFUN restart through here (unisoc-modem lib.sh
+# radio_locked, waiting MU300_RADIO_LOCK_WAIT seconds, status 75 when the
+# lock stayed busy and the command did not run); the watchdog below skips
+# its repair while the lock is held, so an SFUN dance and a re-dial never
+# interleave. flock on a /run file: the holder dying releases it.
+RADIO_LOCK=${CHANGXING60_RADIO_LOCK:-/run/changxing60-radio.lock}
+radio_busy() {  # true when a live process holds the radio lock
+    command -v flock >/dev/null 2>&1 || return 1
+    ! ( exec 9>>"$RADIO_LOCK" && flock -n 9 ) 2>/dev/null
+}
+radio_locked() {  # radio_locked CMD...
+    [ $# -ge 1 ] || { echo "usage: $0 radio-locked CMD..." >&2; exit 2; }
+    if ! command -v flock >/dev/null 2>&1; then exec "$@"; fi
+    exec 9>>"$RADIO_LOCK"
+    if ! flock -w "${MU300_RADIO_LOCK_WAIT:-0}" 9; then
+        echo "mobile-data: radio lock busy, command not run" >&2
+        exit 75
+    fi
+    "$@"
+}
+
 case "${1:-status}" in
     up) up_locked "${2:-}" ;;
     down) down ;;
@@ -575,5 +605,7 @@ case "${1:-status}" in
     sim-reset) sim_reset ;;
     cp-reset) cp_reset ;;          # subsystem-level recovery: restart the CP (see cp_reset above)
     watch) watch ;;
-    *) echo "usage: $0 up [APN] | down | status | sim-reset | cp-reset | watch" >&2; exit 2 ;;
+    radio-locked) shift; radio_locked "$@" ;;
+    radio-busy) radio_busy ;;
+    *) echo "usage: $0 up [APN] | down | status | sim-reset | cp-reset | watch | radio-locked CMD... | radio-busy" >&2; exit 2 ;;
 esac

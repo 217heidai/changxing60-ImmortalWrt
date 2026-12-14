@@ -8,5 +8,21 @@ START=96
 
 start() {
     [ -x /usr/libexec/unisoc-modem/lock ] || return 0
-    ( sleep 20; /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 ) &
+    # Bounded wait for changxing60-atd to own the AT channel instead of a
+    # fixed sleep: replay writes through it, and the adapter marks replay
+    # done even when its writes never landed. If atd never comes up, skip
+    # replay entirely -- no done marker, so the next boot retries.
+    (
+        i=0
+        while [ "$i" -lt 120 ]; do
+            owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)
+            if [ -n "$owner" ] && [ -d "/proc/$owner" ] &&
+               { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd; then
+                /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1
+                exit 0
+            fi
+            i=$((i + 2))
+            sleep 2
+        done
+    ) &
 }

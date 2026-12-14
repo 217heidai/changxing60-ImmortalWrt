@@ -167,6 +167,11 @@ if [ ! -d "$UFI_DIR/plugin" ]; then
 fi
 [ "$(git -C "$UFI_DIR/plugin" rev-parse HEAD)" = "$UFI_REV" ] || {
     echo "build-rootfs: ufi-tools plugin checkout is not at $UFI_REV" >&2; exit 1; }
+# A cached checkout with local edits would pass the HEAD check and ship the
+# edited tree; tracked modifications are a build error (cargo target/ is
+# untracked and does not count).
+[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain --untracked-files=no)" ] || {
+    echo "build-rootfs: ufi-tools plugin checkout has local modifications" >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || {
     echo "build-rootfs: cargo not found; ufi-vroot cannot be built" >&2; exit 1; }
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
@@ -176,8 +181,30 @@ cp "$UFI_DIR/plugin/vroot/target/aarch64-unknown-linux-musl/release/ufi-vroot" "
 chmod 755 "$UFI_DIR/ufi-vroot"
 # apply-overlay deletes openwrt/luci-app-mu300 from the work tree
 # (delete-list.txt), so take lock/lib.sh from the mu300 checkout HEAD.
+# That HEAD must be the pinned mu300 revision (mu300-rev.txt): lock.real
+# staged from any other tree would silently be a different adapter.
+MU300_REV=c488e1b55c0d3188953ff84f6a76555df0a95ff0
+[ "$(git -C "$TOP" rev-parse HEAD)" = "$MU300_REV" ] || {
+    echo "build-rootfs: mu300 checkout is not at $MU300_REV" >&2; exit 1; }
 git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock > "$UFI_DIR/lock.real"
 git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/share/unisoc-modem/lib.sh > "$UFI_DIR/lib.sh"
+# 7552N band tables: the adapter defaults to the F50 LTE table and a wide NR
+# fallback. Spec-site reference for the Changxing 60 (7552N): LTE
+# B1/B3/B5/B7/B8/B34/B39/B40/B41, NR n1/n28/n41/n78 -- a reference only,
+# the modem AT read-back on hardware is the authority. Without this, B7
+# locks are silently filtered out and B38 is offered though unsupported.
+sed -i 's/^LTE_TABLE_F50=.*/LTE_TABLE_F50=1,3,5,7,8,34,39,40,41/' "$UFI_DIR/lock.real"
+sed -i 's/^NR_SUP_FALLBACK=.*/NR_SUP_FALLBACK=1,28,41,78/' "$UFI_DIR/lock.real"
+sed -i 's/nrcap=1,5,6,8,28,41,78/nrcap=1,28,41,78/' "$UFI_DIR/lock.real"
+grep -q '^LTE_TABLE_F50=1,3,5,7,8,34,39,40,41$' "$UFI_DIR/lock.real" || {
+    echo "build-rootfs: 7552N LTE band table patch did not apply" >&2; exit 1; }
+grep -q '^NR_SUP_FALLBACK=1,28,41,78$' "$UFI_DIR/lock.real" || {
+    echo "build-rootfs: 7552N NR band table patch did not apply" >&2; exit 1; }
+# lib.sh takes the radio lock through the platform dialer; ours is
+# changxing60 mobile-data (radio-locked/radio-busy), not /opt/mu300.
+sed -i 's|/opt/mu300/bin/mobile-data|/opt/changxing60/bin/mobile-data|' "$UFI_DIR/lib.sh"
+grep -q '/opt/changxing60/bin/mobile-data' "$UFI_DIR/lib.sh" || {
+    echo "build-rootfs: lib.sh mobile-data path patch did not apply" >&2; exit 1; }
 chmod 755 "$UFI_DIR/lock.real"
 echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/dev/null || stat -f%z "$UFI_DIR/ufi-vroot") bytes"
 
@@ -289,22 +316,35 @@ for e in /*; do
     cp -a "$e" $R/
 done
 mkdir -p $R/proc $R/sys $R/dev $R/tmp $R/run $R/opt
-cp -a /in/opt-changxing60 $R/opt/changxing60
-cp -a /in/overlay/. $R/
 # ufi-tools console payload (GPL-3.0, fetched and built host-side above):
 # files/ verbatim, ufi-vroot to /usr/bin, and the mu300 lock adapter as
 # lock.real behind the overlay wrapper. Modes per the plugin Makefile.
+# Plugin first, overlay after: a future plugin bump shipping its own
+# unisoc-modem/at or unisoc config must not silently overwrite our shims.
 cp -a /in/ufi-tools/plugin/files/. $R/
+cp -a /in/opt-changxing60 $R/opt/changxing60
+cp -a /in/overlay/. $R/
 cp /in/ufi-tools/ufi-vroot $R/usr/bin/ufi-vroot; chmod 755 $R/usr/bin/ufi-vroot
 mkdir -p $R/usr/libexec/unisoc-modem $R/usr/share/unisoc-modem $R/etc/ufi-tools/uploads
 cp /in/ufi-tools/lock.real $R/usr/libexec/unisoc-modem/lock.real
 cp /in/ufi-tools/lib.sh $R/usr/share/unisoc-modem/lib.sh
+# License texts ship with the firmware: the plugin is GPL-3.0 and its
+# Makefile installs no license; take it from the plugin tree root.
+mkdir -p $R/usr/share/doc/ufi-tools
+for f in LICENSE LICENSE.md COPYING COPYING.md; do
+    if [ -f /in/ufi-tools/plugin/$f ]; then cp /in/ufi-tools/plugin/$f $R/usr/share/doc/ufi-tools/LICENSE; break; fi
+done
+test -e $R/usr/share/doc/ufi-tools/LICENSE || { echo "build-rootfs: ufi-tools LICENSE not found in plugin tree" >&2; exit 1; }
 chmod 755 $R/etc/init.d/ufi-tools $R/etc/uci-defaults/95-ufi-tools \
     $R/usr/libexec/ufi-tools/daemon.uc $R/usr/libexec/ufi-tools/vroot-mgr \
-    $R/usr/libexec/ufi-tools/shims/* $R/usr/libexec/ufi-tools/bin/* \
-    $R/usr/libexec/ufi-tools/bionic/bin/* $R/usr/share/ufi-tools/www/cgi-bin/ufi-api \
+    $R/usr/share/ufi-tools/www/cgi-bin/ufi-api \
     $R/usr/libexec/unisoc-modem/at $R/usr/libexec/unisoc-modem/lock \
     $R/usr/libexec/unisoc-modem/lock.real
+# guarded globs: a plugin bump removing one of these directories must not
+# abort the build on a literal unmatched pattern under set -e
+for d in $R/usr/libexec/ufi-tools/shims $R/usr/libexec/ufi-tools/bin $R/usr/libexec/ufi-tools/bionic/bin; do
+    if [ -d "$d" ]; then chmod 755 "$d"/* 2>/dev/null || true; fi
+done
 chmod 600 $R/etc/config/ufi_tools
 # The mode bit is the entire interface for anything invoked by path, and it is the one property of a
 # script that nobody reads. On 2026-10-16 six of these were committed 644 while every caller reached
@@ -479,15 +519,33 @@ test -x $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: unisoc-mo
 test -e $R/etc/config/unisoc_modem || { echo "build-rootfs: unisoc_modem config missing" >&2; exit 1; }
 test -e $R/etc/config/unisoc_apn || { echo "build-rootfs: unisoc_apn config missing" >&2; exit 1; }
 test -e $R/etc/mu300/model || { echo "build-rootfs: etc/mu300/model missing" >&2; exit 1; }
+# content, not just existence: the shims in the image must be ours (at via
+# changxing60-atd, never a raw tty) and the 7552N band table must be in
+grep -q changxing60-at $R/usr/libexec/unisoc-modem/at || { echo "build-rootfs: unisoc-modem/at is not the changxing60 shim" >&2; exit 1; }
+grep -q "LTE_TABLE_F50=1,3,5,7,8,34,39,40,41" $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: lock.real band table not patched" >&2; exit 1; }
+grep -q /opt/changxing60/bin/mobile-data $R/usr/share/unisoc-modem/lib.sh || { echo "build-rootfs: lib.sh radio lock path not patched" >&2; exit 1; }
+test -e $R/usr/share/doc/ufi-tools/LICENSE || { echo "build-rootfs: ufi-tools LICENSE missing" >&2; exit 1; }
 ln -sf ../init.d/ufi-tools $R/etc/rc.d/S92ufi-tools
 # The ufi-tools console replaces the changxing60 LuCI panels (user decision
-# 2026-12-13): remove panel UI only -- menu, ACL and views for boot/net/sms/
-# usb/voice/fwd plus their i18n. Backends stay: rpcd ucode objects, AT/SMS/
-# voice/USB tools, and changxing60-next-boot (the CLI default-boot switch
-# the boot panel wrapped; the ufi console has no equivalent).
+# 2026-12-13): remove panel UI -- menu, ACL and views for boot/net/sms/
+# usb/voice/fwd plus their i18n -- and the rpcd ucode objects behind them:
+# with the panels gone their only callers were host-side diagnostic tools
+# (tools/deploy-pending.sh, tools/net/rpcd-ubus-check.sh), nothing on the
+# device. AT/SMS/voice/USB tools stay, and changxing60-next-boot (the CLI
+# default-boot switch the boot panel wrapped; ufi has no equivalent).
 rm -f $R/usr/share/luci/menu.d/luci-app-changxing60*.json \
     $R/usr/share/rpcd/acl.d/luci-app-changxing60*.json \
-    $R/usr/lib/lua/luci/i18n/changxing60.zh-cn.lmo
+    $R/usr/lib/lua/luci/i18n/changxing60.zh-cn.lmo \
+    $R/usr/share/rpcd/ucode/changxing60boot.uc \
+    $R/usr/share/rpcd/ucode/changxing60fwd.uc \
+    $R/usr/share/rpcd/ucode/changxing60net.uc \
+    $R/usr/share/rpcd/ucode/changxing60sms.uc \
+    $R/usr/share/rpcd/ucode/changxing60usb.uc \
+    $R/usr/share/rpcd/ucode/changxing60voice.uc
+if ls $R/usr/share/rpcd/ucode/changxing60*.uc >/dev/null 2>&1; then
+    echo "build-rootfs: changxing60 rpcd object still present" >&2; exit 1
+fi
+test -e $R/usr/share/rpcd/ucode/unisoc-traffic.uc || { echo "build-rootfs: unisoc-traffic rpcd object missing" >&2; exit 1; }
 rm -rf $R/www/luci-static/resources/view/changxing60boot \
     $R/www/luci-static/resources/view/changxing60net \
     $R/www/luci-static/resources/view/changxing60sms \

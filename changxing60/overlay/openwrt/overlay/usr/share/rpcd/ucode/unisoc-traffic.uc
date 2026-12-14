@@ -55,17 +55,60 @@ function load_state() {
 	return st;
 }
 
+// Atomic replace: a crash or power cut mid-write must not leave a torn
+// JSON behind -- read_json would return null and the ledger (with the
+// data-limit enforcement reading it) would restart from zero.
+function write_atomic(path, data) {
+	let tmp = path + '.tmp';
+	if (fs.writefile(tmp, data) == null)
+		return false;
+	return fs.rename(tmp, path);
+}
+
 function save_state(st, force) {
-	fs.writefile(RUN_STATE, sprintf('%J', st));
+	write_atomic(RUN_STATE, sprintf('%J', st));
 	let etc = fs.stat(ETC_STATE);
 	if (force || !etc || time() - etc.mtime >= 600) {
 		fs.mkdir('/etc/unisoc-modem', 0o755);
 		fs.mkdir('/etc/unisoc-modem/traffic', 0o755);
-		fs.writefile(ETC_STATE, sprintf('%J', st));
+		write_atomic(ETC_STATE, sprintf('%J', st));
 	}
 }
 
+// One sampler at a time: the console daemon polls every minute and a user
+// opening the console polls too; two concurrent load->sample->save rounds
+// would drop the loser's delta. mkdir is the atomic test-and-set; a lock
+// older than 10 s is a crashed holder and is stolen.
+const LOCKDIR = '/run/unisoc-traffic.lockdir';
+function lock_acquire() {
+	for (let i = 0; i < 50; i++) {
+		if (fs.mkdir(LOCKDIR, 0o755))
+			return true;
+		let st = fs.stat(LOCKDIR);
+		if (st && time() - st.mtime > 10) {
+			fs.rmdir(LOCKDIR);
+			continue;
+		}
+		// brief spin: a sample round is a few file reads, milliseconds
+		for (let j = 0; j < 20000; j++) {}
+	}
+	return false;
+}
+function lock_release() {
+	fs.rmdir(LOCKDIR);
+}
+
 function sample() {
+	// If the lock cannot be had the round still runs: the atomic write
+	// keeps the file whole, and a dropped delta beats no answer.
+	let locked = lock_acquire();
+	let reply = sample_locked();
+	if (locked)
+		lock_release();
+	return reply;
+}
+
+function sample_locked() {
 	let st = load_state();
 	let dev = wan_device();
 	let cur = counters(dev);
