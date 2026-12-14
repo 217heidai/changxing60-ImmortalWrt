@@ -83,7 +83,7 @@ jobs:
       # (and the ccache apt package with it). Instead, restore the volume
       # from cache (e5's openwrt-src pattern): GitHub runners are fresh
       # VMs, so the volume never survives a run on its own. Key covers the
-      # mu300 revision, the kernel overlay files and this workflow;
+      # mu300 revision, the kernel overlay files, the kernel patches, apply-overlay.sh and this workflow;
       # restore-keys falls back to the newest volume for this OS when an
       # input changed, so the build still starts from the old tree and
       # rebuilds incrementally (build-all.sh re-fetches a changed source
@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
           restore-keys: |
             kernel-volume-${{ runner.os }}-
         continue-on-error: true
@@ -179,7 +179,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         continue-on-error: true
 
       - name: Remove the packed volume archive
