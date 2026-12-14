@@ -148,6 +148,7 @@ jobs:
         run: |
           test -x work/busybox/ext/usr/bin/busybox
           file work/busybox/ext/usr/bin/busybox
+          file work/busybox/ext/usr/bin/busybox | grep -q 'ARM aarch64'
 
       - name: Build the vendor 5.4 kernel
         run: |
@@ -308,6 +309,11 @@ jobs:
           [ "$n" -gt 0 ] || { echo "no kernel modules staged" >&2; exit 1; }
           echo "staged $n modules"
           cp work/busybox/ext/usr/bin/busybox work/inputs/busybox
+          # logdw: build-rootfs.sh mounts $IN/tools/logdw/logdw into the
+          # image (android-vendor-start runs it) and now hard-gates its
+          # presence; install.sh builds it the same static way.
+          mkdir -p work/inputs/tools/logdw
+          aarch64-linux-gnu-gcc -static -Os -s -o work/inputs/tools/logdw/logdw mu300/tools/logdw/logdw.c
           ls work/inputs/out/modules/ | head -5
       
       - name: Extract the Android vendor subset
@@ -381,12 +387,21 @@ jobs:
       # The installer bundle files are e5's flash.py and its runtime
       # helpers; openwrt-tools loads OpenWrt-Installer.py (flash.py) and
       # calls its functions, so the packager copies them verbatim.
-      # Clone e5-linux (shallow, with its installer submodule) and stage
-      # the bundle files flat; package.sh validates the full list.
+      # Fetch e5-linux at the pinned revision (changxing60/e5-rev.txt,
+      # shallow, with its installer submodule) and stage the bundle files
+      # flat; package.sh validates the full list and records e5_rev in
+      # BUILD.json. A floating HEAD would silently change the installer.
       - name: Fetch the e5 installer bundle
         run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/217heidai/e5-linux.git e5
+          E5_REV=$(cat changxing60/e5-rev.txt)
+          git init -q e5
+          git -C e5 remote add origin https://github.com/217heidai/e5-linux.git
+          git -C e5 fetch -q --depth 1 origin "$E5_REV"
+          git -C e5 checkout -q FETCH_HEAD
+          [ "$(git -C e5 rev-parse HEAD)" = "$E5_REV" ] || {
+            echo "::error::e5-linux HEAD is not the pinned $E5_REV"; exit 1; }
+        git -C e5 submodule update --init --depth 1
+        python3 -m py_compile e5/openwrt/bundle/flash.py
           mkdir -p installer-bundle
           cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
             e5/openwrt/bundle/part-two-stage.py \
