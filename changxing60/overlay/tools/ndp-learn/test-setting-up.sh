@@ -49,6 +49,17 @@ reset; mkdir -p "$ATTACH_LOCK"; echo "$$" > "$ATTACH_LOCK/pid"   # this shell: a
 UBUS_JSON='{"up":true,"pending":false}'
 want "live lock owner -> hold off" "$(holding)" "yes"
 
+echo "== mobile-data holds the attach flock"
+reset; UBUS_JSON='{"up":true,"pending":false}'
+( exec 8>>"$ATTACH_LOCK"; flock 8; sleep 3 ) &
+holder=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    ( exec 8>>"$ATTACH_LOCK" && flock -n 8 ) 2>/dev/null || break; sleep 0.2
+done
+want "flock held -> hold off" "$(holding)" "yes"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+want "flock released -> flip allowed" "$(holding)" "no"
+
 echo "== signals that must NOT starve the re-solicit"
 reset; mkdir -p "$ATTACH_LOCK"; echo 999999 > "$ATTACH_LOCK/pid" # dead owner
 want "lock from a kill -9 -> flip allowed" "$(holding)" "no"

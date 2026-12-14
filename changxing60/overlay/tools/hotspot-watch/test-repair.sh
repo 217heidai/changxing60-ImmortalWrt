@@ -33,6 +33,8 @@ ATCMD=$T/atcmd
 WHY=                          # what radio_down() reports; empty = the radio is fine
 
 radio_down() { echo "$WHY"; }
+UCI_WIRELESS=
+uci() { printf '%s\n' "$UCI_WIRELESS"; }
 wifi()       { :; }
 sleep()      { :; }
 logger()     { echo "$*" >> "$LOGGERLOG"; }
@@ -48,7 +50,8 @@ ok()   { pass=$((pass+1)); printf '  PASS  %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; }
 want() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi; }
 
-reset() { rm -f "$REBOOTLOG" "$LOGGERLOG" "$REPAIRS" "$REBOOT_MARK" "$SELFHEAL" "${WIFILOG:-}"; rm -rf "$WIFI_LOCK"; WHY=; }
+reset() { rm -f "$REBOOTLOG" "$LOGGERLOG" "$REPAIRS" "$REBOOT_MARK" "$SELFHEAL" "${WIFILOG:-}"; rm -rf "$WIFI_LOCK"; WHY=; UCI_WIRELESS=; DISABLED_NOTED=0; }
+lock_held() { ! ( exec 9>>"$WIFI_LOCK" && flock -n 9 ) 2>/dev/null; }
 rebooted() { [ -s "$REBOOTLOG" ]; }
 noted()    { grep -c -- "$1" "$SELFHEAL" 2>/dev/null || true; }
 
@@ -70,6 +73,7 @@ repair "atcmd probe failed"
 want "radio back -> no reboot" "$(rebooted && echo yes || echo no)" "no"
 want "radio back -> no durable note" "$([ -e "$SELFHEAL" ] && echo yes || echo no)" "no"
 want "the recovery was logged" "$(grep -c 'radio back' "$LOGGERLOG")" "1"
+want "a successful repair resets the ladder" "$(cat "$REPAIRS")" "0"
 
 # 3. The last repair fails: reboot, once, with the reason on the ext4.
 reset
@@ -127,7 +131,7 @@ WHY="atcmd probe failed"
 repair "$WHY"
 want "repair ran" "$(cat "$REPAIRS" 2>/dev/null || echo -)" "1"
 want "down/up happened" "$(grep -c '^wifi down' "$WIFILOG")" "1"
-want "no lock left held" "$([ -e "$WIFI_LOCK" ] && echo yes || echo no)" "no"
+want "no lock left held" "$(lock_held && echo yes || echo no)" "no"
 
 # 8. Lock held by a live process (wifi-fix mid-repair at boot): this cycle is skipped entirely --
 #    no second wifi down/up stacked on the first, and the skip must not burn a repair from the
@@ -150,7 +154,31 @@ mkdir -p "$WIFI_LOCK"; echo 999999 > "$WIFI_LOCK/pid"
 repair "$WHY"
 want "stale lock -> the repair proceeds" "$(cat "$REPAIRS" 2>/dev/null || echo -)" "1"
 want "stale lock -> down/up happened" "$(grep -c '^wifi down' "$WIFILOG")" "1"
-want "stale lock -> released again" "$([ -e "$WIFI_LOCK" ] && echo yes || echo no)" "no"
+want "stale lock -> released again" "$(lock_held && echo yes || echo no)" "no"
+
+# 10. Wifi the user disabled in uci is not a failure: no repair, no counter, one log line.
+reset; rm -f "$WIFILOG"
+WHY="hostapd has no status"
+UCI_WIRELESS="wireless.radio0.disabled='1'"
+repair "$WHY"; repair "$WHY"
+want "user-disabled -> no wifi call" "$([ -e "$WIFILOG" ] && echo yes || echo no)" "no"
+want "user-disabled -> counter untouched" "$([ -e "$REPAIRS" ] && echo yes || echo no)" "no"
+want "user-disabled -> noted once" "$(grep -c 'disabled in uci; leaving it off' "$LOGGERLOG")" "1"
+UCI_WIRELESS="wireless.ap0.disabled='1'"
+repair "$WHY"
+want "iface-disabled -> still no wifi call" "$([ -e "$WIFILOG" ] && echo yes || echo no)" "no"
+
+# 11. The flock held by a live process (wifi-fix mid-repair): skip, do not count.
+reset; rm -f "$WIFILOG"
+WHY="atcmd probe failed"
+( exec 9>>"$WIFI_LOCK"; flock 9; /bin/sleep 3 ) &
+holder=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do lock_held && break; /bin/sleep 0.2; done
+repair "$WHY"
+want "flock held -> no wifi call" "$([ -e "$WIFILOG" ] && echo yes || echo no)" "no"
+want "flock held -> counter untouched" "$([ -e "$REPAIRS" ] && echo yes || echo no)" "no"
+want "flock held -> the skip is in the ring" "$(grep -c 'skipping this cycle' "$LOGGERLOG")" "1"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
 echo
 echo "== $pass passed, $fail failed"

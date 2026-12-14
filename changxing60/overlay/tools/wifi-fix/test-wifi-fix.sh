@@ -24,6 +24,10 @@ cat > "$BIN/wifi" <<EOS
 #!/bin/sh
 echo "wifi \$*" >> "$T/wifi.log"
 EOS
+cat > "$BIN/uci" <<EOS
+#!/bin/sh
+printf '%s\n' "\${UCI_WIRELESS-}"
+EOS
 cat > "$BIN/logger" <<EOS
 #!/bin/sh
 echo "\$*" >> "$T/logger.log"
@@ -43,19 +47,20 @@ bad()  { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; }
 want() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi; }
 calls() { [ -e "$T/wifi.log" ] && tr '\n' ';' < "$T/wifi.log" || echo "none"; }
 logs()  { [ -e "$T/logger.log" ] && cat "$T/logger.log" || echo "none"; }
-reset() { rm -f "$T/wifi.log" "$T/logger.log"; rm -rf "$T/wifi.lock"; }
+reset() { rm -f "$T/wifi.log" "$T/logger.log"; rm -rf "$T/wifi.lock"; UCI_WIRELESS=; export UCI_WIRELESS; }
+lock_held() { ! ( exec 9>>"$T/wifi.lock" && flock -n 9 ) 2>/dev/null; }
 
 echo "== a healthy AP is left alone"
 reset; UBUS_BSSID=5c:4d:bf:xx:xx:xx sh "$T/wifi-fix"
 want "no wifi calls"        "$(calls)" "none"
-want "no lock left behind"  "$([ -e "$T/wifi.lock" ] && echo yes || echo no)" "no"
+want "no lock left held"    "$(lock_held && echo yes || echo no)" "no"
 want "no repair logged"     "$(logs)" "none"
 
 echo "== a dead AP is repaired once, lock released"
 reset; UBUS_BSSID= sh "$T/wifi-fix"
 want "down/up happened"     "$(calls)" "wifi down;wifi up;"
 want "the repair was logged" "$(grep -c 'AP not beaconing (bssid=missing), restarting' "$T/logger.log")" "1"
-want "no lock left held"    "$([ -e "$T/wifi.lock" ] && echo yes || echo no)" "no"
+want "no lock left held"    "$(lock_held && echo yes || echo no)" "no"
 reset; UBUS_BSSID=00:00:00:00:00:00 sh "$T/wifi-fix"
 want "an all-zero bssid is the same repair" "$(calls)" "wifi down;wifi up;"
 
@@ -70,7 +75,24 @@ echo "== a lock whose owner died is taken over"
 reset; mkdir -p "$T/wifi.lock"; echo 999999 > "$T/wifi.lock/pid"
 UBUS_BSSID= sh "$T/wifi-fix"
 want "the repair proceeds"     "$(calls)" "wifi down;wifi up;"
-want "the lock is gone after"  "$([ -e "$T/wifi.lock" ] && echo yes || echo no)" "no"
+want "the lock is free after"  "$(lock_held && echo yes || echo no)" "no"
+
+echo "== the flock held by hotspot-watch wins; wifi-fix does nothing"
+reset
+( exec 9>>"$T/wifi.lock"; flock 9; sleep 3 ) &
+holder=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do lock_held && break; sleep 0.2; done
+UBUS_BSSID= sh "$T/wifi-fix"
+want "no wifi call while flock held" "$(calls)" "none"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+
+echo "== wifi the user disabled in uci is left off"
+reset; UCI_WIRELESS="wireless.radio0.disabled='1'"; export UCI_WIRELESS
+UBUS_BSSID= sh "$T/wifi-fix"
+want "user-disabled -> no wifi call" "$(calls)" "none"
+reset; UCI_WIRELESS="wireless.ap0.disabled='1'"; export UCI_WIRELESS
+UBUS_BSSID= sh "$T/wifi-fix"
+want "iface-disabled -> no wifi call" "$(calls)" "none"
 
 echo "== a zero bssid counts as dead even though hostapd says ENABLED"
 reset; UBUS_BSSID=00:00:00:00:00:00 sh "$T/wifi-fix"

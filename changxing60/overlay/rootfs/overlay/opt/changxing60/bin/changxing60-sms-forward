@@ -113,7 +113,10 @@ targets() {
 }
 
 # ------------------------------------------------------------------ state
-# mkdir locks, as everywhere here; a dead holder's lock is taken over
+# flock locks, one descriptor per name (the worker holds its own while taking the queue's, so
+# they cannot share one): a holder that dies releases its lock with its descriptor, where the
+# old mkdir locks needed their pids second-guessed. A directory at a lock's name is that old
+# lock: a live owner is waited out like any holder, a dead one cleared for the flock file.
 alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
     [ -d /proc/self ] || return 0
@@ -121,14 +124,30 @@ alive() {
 }
 lock() {  # lock NAME [WAIT]: 0 when taken
     _n=0
-    while ! mkdir "$RUN/$1.lock" 2>/dev/null; do
-        if ! alive "$(cat "$RUN/$1.lock/pid" 2>/dev/null)"; then rm -rf "$RUN/$1.lock"; continue; fi
+    while [ -d "$RUN/$1.lock" ]; do
+        if ! alive "$(cat "$RUN/$1.lock/pid" 2>/dev/null)"; then rm -rf "$RUN/$1.lock"; break; fi
         _n=$((_n + 1)); [ "$_n" -gt "${2:-0}" ] && return 1
         sleep 1
     done
-    echo $$ > "$RUN/$1.lock/pid"
+    case $1 in
+        queue)  exec 6>>"$RUN/queue.lock";  _fd=6 ;;
+        worker) exec 7>>"$RUN/worker.lock"; _fd=7 ;;
+        test)   exec 8>>"$RUN/test.lock";   _fd=8 ;;
+        gate)   exec 9>>"$RUN/gate.lock";   _fd=9 ;;
+        *) return 1 ;;
+    esac
+    _wait=$(( ${2:-0} - _n )); [ "$_wait" -ge 0 ] || _wait=0
+    flock -w "$_wait" "$_fd" || return 1
+    echo $$ > "$RUN/$1.lock"
 }
-unlock() { rm -rf "$RUN/$1.lock"; }
+unlock() {
+    case $1 in
+        queue)  flock -u 6 2>/dev/null; exec 6>&- ;;
+        worker) flock -u 7 2>/dev/null; exec 7>&- ;;
+        test)   flock -u 8 2>/dev/null; exec 8>&- ;;
+        gate)   flock -u 9 2>/dev/null; exec 9>&- ;;
+    esac
+}
 
 state_init() {
     mkdir -p "$RUN" "$STATE" 2>/dev/null
@@ -618,7 +637,7 @@ cmd_kick() {
     # CHANGXING60_FWD_NO_WORKER=1: queue only (the tests run the worker themselves)
     [ "${CHANGXING60_FWD_NO_WORKER:-0}" = 1 ] && return 0
     state_init
-    alive "$(cat "$RUN/worker.lock/pid" 2>/dev/null)" && { : > "$RUN/wake"; return 0; }
+    alive "$(cat "$RUN/worker.lock" 2>/dev/null || cat "$RUN/worker.lock/pid" 2>/dev/null)" && { : > "$RUN/wake"; return 0; }
     if command -v setsid >/dev/null 2>&1; then
         setsid "$0" run </dev/null >/dev/null 2>&1 &
     else
@@ -738,7 +757,7 @@ cmd_log_clear() {
 
 cmd_status() {
     _q=0; [ -s "$QUEUE" ] && _q=$(wc -l < "$QUEUE" | tr -d ' ')
-    _w=0; alive "$(cat "$RUN/worker.lock/pid" 2>/dev/null)" && _w=1
+    _w=0; alive "$(cat "$RUN/worker.lock" 2>/dev/null || cat "$RUN/worker.lock/pid" 2>/dev/null)" && _w=1
     _m=0; command -v msmtp >/dev/null 2>&1 && _m=1
     printf 'queued %s\nrunning %s\nemail %s\n' "$_q" "$_w" "$_m"
 }

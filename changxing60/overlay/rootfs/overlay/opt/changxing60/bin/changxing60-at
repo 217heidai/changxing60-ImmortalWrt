@@ -81,9 +81,11 @@ nap() {  # nap SECONDS: a fraction where some sleep can do it, else a whole seco
 if [ -p "$DIR/cmd" ]; then
     # one client at a time: the daemon serves a single command per round. The wait has to cover the slowest
     # command somebody else may be running (AT+SFUN=4 takes ~20 s), not just this one.
-    # This is the mutex between clients only. The daemon's own "I hold the channel" directory is $DIR/owner:
+    # This is the mutex between clients only. The daemon's own "I hold the channel" lock is $DIR/owner.lock:
     # the two were the same path once, and since the daemon never lets go, every client then waited out the
-    # full 90 s and gave up on an idle modem (see changxing60-atd).
+    # full 90 s and gave up on an idle modem (see changxing60-atd). An flock on $lock (fd 8; fd 9 is the
+    # command fifo below), the holder's pid written into it and its deadline in $lock.until: a holder that
+    # dies releases the flock with its descriptor, where the old mkdir lock needed its pid second-guessed.
     lock=$DIR/lock
     # The lock, the command and the answer all live in $DIR, which is root's: as a user nothing below can work,
     # and it used to loop for ever on a stale lock it could not remove ("mobile-data status" without sudo hung).
@@ -91,7 +93,7 @@ if [ -p "$DIR/cmd" ]; then
         echo "changxing60-at: needs root (cannot write $DIR); try: sudo ${0##*/} ..." >&2
         exit 1
     fi
-    # Budget, worked out before the lock is taken so that the holder can say when it will be done (lock/until).
+    # Budget, worked out before the lock is taken so that the holder can say when it will be done (lock.until).
     # A live changxing60-atd (owner/pid) drains first (1-3 s, 25 s after a silent command), then collects for T
     # to T + 1 s plus up to 2 s of overrun; a chattering channel can stretch the drain by one 1 s wait, and this
     # loop's own whole-second clock gives up to 1 s early: 26 + T + 3 + 1, and 1 s of slack make T + 31. Giving up earlier drops the lock
@@ -114,47 +116,55 @@ if [ -p "$DIR/cmd" ]; then
     # A caller that holds this lock for a whole transaction says so with CHANGXING60_AT_LOCK_HELD=<its pid>: changxing60-sms
     # takes it around a send (the SMSC refresh, PDU mode and the submission, which no other client may get in
     # between - docs/FINDINGS.md 46) and runs each command through here. The lock is borrowed only when it really
-    # is that process's (lock/pid names it, and it is alive): then no lock is taken, and none is removed on the way
+    # is that process's ($lock names it, and it is alive): then no lock is taken, and none is removed on the way
     # out. Anything else and the variable is ignored, and the lock is taken as usual.
     held=0
     case ${CHANGXING60_AT_LOCK_HELD:-} in
         ''|*[!0-9]*) ;;
-        *) [ "$(cat "$lock/pid" 2>/dev/null)" = "$CHANGXING60_AT_LOCK_HELD" ] && kill -0 "$CHANGXING60_AT_LOCK_HELD" 2>/dev/null &&
+        *) [ "$(cat "$lock" 2>/dev/null)" = "$CHANGXING60_AT_LOCK_HELD" ] && kill -0 "$CHANGXING60_AT_LOCK_HELD" 2>/dev/null &&
                held=1 ;;
     esac
     # The wait is in seconds of the clock, not in rounds: a round is meant to be 0.1 s, but where no sleep takes a
     # fraction each one is a whole second, and the 90 s wait became 900 s (kanoqwq/mu300-linux@25f8d0c)
     lock_end=$(( $(date +%s) + wait ))
-    while [ "$held" = 0 ] && ! mkdir "$lock" 2>/dev/null; do
-        # a client killed with SIGKILL cannot clean up after itself; take the lock over when its owner is gone.
-        # Only "continue" (which skips the wait below) once the lock is really gone.
+    # A directory at $lock is the pre-flock lock of an older version (or, from before the owner/lock split,
+    # a daemon's ownership directory, which it will never release): wait out a live client holder, clear
+    # anything else, so the flock file can take its place.
+    while [ "$held" = 0 ] && [ -d "$lock" ]; do
         owner=$(cat "$lock/pid" 2>/dev/null || true)
-        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-            rm -rf "$lock" 2>/dev/null && continue
-        # a daemon from before the split left its ownership directory here, and it will never release it
-        elif [ -n "$owner" ] && { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd; then
-            rm -rf "$lock" 2>/dev/null && continue
+        if [ -z "$owner" ] || ! kill -0 "$owner" 2>/dev/null ||
+           { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd; then
+            rm -rf "$lock" 2>/dev/null && break
         fi
-        # A live holder past the time it gave itself ($lock/until: its whole budget and 10 s more) is stuck - a
-        # client stopped (SIGSTOP), or blocked where no timer of its own reaches it. Every client ends by its
-        # budget, so nothing legitimate is still running then: end it and take the lock, rather than have every
-        # later command say "busy" until a reboot. Only a changxing60-at is ended this way, never anything else.
-        due=$(cat "$lock/until" 2>/dev/null || true)
-        case $due in ''|*[!0-9]*) ;; *)
-            if [ -n "$owner" ] && [ "$(date +%s)" -gt "$due" ] &&
-               { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-at; then
-                echo "changxing60-at: pid $owner held the AT lock past its own deadline; ending it" >&2
-                kill -9 "$owner" 2>/dev/null
-                rm -rf "$lock" 2>/dev/null && continue
-            fi ;;
-        esac
         [ "$(date +%s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
         nap 0.1
     done
     if [ "$held" = 0 ]; then
-        echo $$ > "$lock/pid" 2>/dev/null || true
-        echo $(( $(date +%s) + budget + 10 )) > "$lock/until" 2>/dev/null || true
-        trap 'rm -rf "$lock" 2>/dev/null' EXIT
+        exec 8>>"$lock"
+        while ! flock -n 8; do
+            # A live holder past the time it gave itself ($lock.until: its whole budget and 10 s more) is stuck - a
+            # client stopped (SIGSTOP), or blocked where no timer of its own reaches it. Every client ends by its
+            # budget, so nothing legitimate is still running then: end it and take the lock, rather than have every
+            # later command say "busy" until a reboot. Only a changxing60-at is ended this way, never anything else.
+            # (Its death releases the flock; the next round of this loop takes it.)
+            owner=$(cat "$lock" 2>/dev/null || true)
+            due=$(cat "$lock.until" 2>/dev/null || true)
+            case $due in ''|*[!0-9]*) ;; *)
+                if [ -n "$owner" ] && [ "$(date +%s)" -gt "$due" ] &&
+                   { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-at; then
+                    echo "changxing60-at: pid $owner held the AT lock past its own deadline; ending it" >&2
+                    kill -9 "$owner" 2>/dev/null
+                fi ;;
+            esac
+            [ "$(date +%s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
+            nap 0.1
+        done
+        echo $$ > "$lock" 2>/dev/null || true
+        echo $(( $(date +%s) + budget + 10 )) > "$lock.until" 2>/dev/null || true
+        # the deadline note goes while the flock is still held (the EXIT trap runs before the descriptor
+        # closes), so it can never delete the next holder's; the lock file itself stays -- unlinking an
+        # flock file would let two holders lock two different inodes under one name
+        trap 'rm -f "$lock.until" 2>/dev/null' EXIT
     fi
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -163,7 +173,7 @@ if [ -p "$DIR/cmd" ]; then
     answer=$DIR/answer.$$
     rm -f "$answer" "$answer.part"
     if [ "$held" = 0 ]; then
-        trap 'rm -rf "$lock" "$answer" "$answer.part" 2>/dev/null' EXIT
+        trap 'rm -f "$lock.until" "$answer" "$answer.part" 2>/dev/null' EXIT
     else
         trap 'rm -f "$answer" "$answer.part" 2>/dev/null' EXIT   # the lock is the caller's
     fi

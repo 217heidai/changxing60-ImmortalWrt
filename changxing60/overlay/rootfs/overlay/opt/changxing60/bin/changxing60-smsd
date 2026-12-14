@@ -50,24 +50,31 @@ DIRECT_FLAG=${CHANGXING60_SMS_DIRECT_FLAG:-/run/changxing60-smsd.direct}
 DIRECT_CNMI='AT+CNMI=3,2,2,0,1'
 STORED_CNMI='AT+CNMI=2,1,0,0,0'
 
-# One daemon: a second one (a service started twice) leaves the pool to a live first one, and takes the lock over
-# from one that died without letting go of it.
+# One daemon: a second one (a service started twice) leaves the pool to a live first one. An flock
+# on $LOCK (fd 9): a daemon that dies releases it with its descriptor, where the old mkdir lock
+# needed its pid second-guessed. A directory there is that old lock: a live owner still wins, a
+# dead one is cleared so the flock file can take its place.
 LOCK=${CHANGXING60_SMS_LOCK:-/run/changxing60-smsd.lock}
 alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
     [ -d /proc/self ] || return 0
     { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null | grep -q changxing60-smsd
 }
-while ! mkdir "$LOCK" 2>/dev/null; do
+if [ -d "$LOCK" ]; then
     owner=$(cat "$LOCK/pid" 2>/dev/null || true)
     if alive "$owner"; then
         echo "changxing60-smsd: pid $owner is already pooling into $POOL" >&2
         exit 0
     fi
     rm -rf "$LOCK"
-done
-echo $$ > "$LOCK/pid"
-release() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK" "$DIRECT_FLAG"; }
+fi
+exec 9>>"$LOCK"
+if ! flock -n 9; then
+    echo "changxing60-smsd: pid $(cat "$LOCK" 2>/dev/null) is already pooling into $POOL" >&2
+    exit 0
+fi
+echo $$ > "$LOCK"
+release() { [ "$(cat "$LOCK" 2>/dev/null)" = $$ ] && rm -f "$DIRECT_FLAG"; }
 trap release EXIT
 trap 'exit 0' INT TERM
 rm -f "$DIRECT_FLAG"

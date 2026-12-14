@@ -99,21 +99,28 @@ modem_stack() { [ -e /dev/modem ] || [ -e /dev/pmsys ] || [ -c "$DEV" ]; }
 # built -- five stacked attaches, an AT channel that answered nothing, and a modem that only came
 # back on a reboot. The second caller now fails fast instead: netifd will retry, and by then the
 # first attach has either finished or released the lock.
+# An flock on this file (fd 8; the radio lock below is fd 9): a holder that dies releases it,
+# where the old mkdir lock needed its pid second-guessed. ndp-learn probes it the same way.
 ATTACH_LOCK=/var/run/changxing60-attach.lock
 
 up_locked() {
-    if ! mkdir "$ATTACH_LOCK" 2>/dev/null; then
+    # A directory here is the pre-flock lock left by an older version: a live owner still wins,
+    # a dead one is cleared so the flock file can take its place.
+    if [ -d "$ATTACH_LOCK" ]; then
         local p
         p=$(cat "$ATTACH_LOCK/pid" 2>/dev/null) || p=   # set -e: a missing pid file is not fatal
         if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
             echo "another attach (pid $p) already owns $DEV" >&2
             exit 4
         fi
-        rm -rf "$ATTACH_LOCK"                       # owner died without cleaning up
-        mkdir "$ATTACH_LOCK" 2>/dev/null || { echo "attach lock busy" >&2; exit 4; }
+        rm -rf "$ATTACH_LOCK"
     fi
-    echo $$ > "$ATTACH_LOCK/pid"
-    trap 'rm -rf "$ATTACH_LOCK"' EXIT INT TERM
+    exec 8>>"$ATTACH_LOCK"
+    if ! flock -n 8; then
+        echo "another attach already owns $DEV" >&2
+        exit 4
+    fi
+    echo $$ > "$ATTACH_LOCK"
     # The dial itself is a radio state machine: hold the radio lock for the
     # whole attach, not just skip when a lock apply holds it (the check in
     # watch() races the apply starting). A lock apply's SFUN restart ifups
@@ -461,7 +468,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
 # gone -- where "gone" now means either the address is gone (link_up) or the call has stopped carrying
 # traffic while keeping the address (probe_ok).
 watch() {
-    local fails=0 ticks=0 unreach=0 last_try=0 now backoff=0 rx_now tx_now rx_last=0 tx_last=0 bad_since=0
+    local fails=0 ticks=0 unreach=0 last_try=0 now backoff=0 rx_now rx_last=0 bad_since=0
     modem_stack || { echo "no modem stack in this kernel ($(uname -r)), not watching" >&2; exit 0; }
     WAN_PROBES=$(wan_probes)
     while :; do
@@ -483,18 +490,20 @@ watch() {
         fi
         if link_up; then
             fails=0
-            # Traffic since the last tick is proof the call works, and it is free -- no probe, no
-            # radio wakeup. This is also what keeps a busy link safe from a false "dead" verdict.
-            rx_now=0; tx_now=0
+            # Received traffic since the last tick is proof the call works, and it is free -- no
+            # probe, no radio wakeup. This is also what keeps a busy link safe from a false "dead"
+            # verdict. Received only: transmitted packets prove nothing about the downlink -- a
+            # wedged call still retransmits and probes, so tx growth would mask a dead receiver
+            # for ever and the probe below would never run.
+            rx_now=0
             read -r rx_now _ < "/sys/class/net/$IFACE/statistics/rx_packets" 2>/dev/null || true
-            read -r tx_now _ < "/sys/class/net/$IFACE/statistics/tx_packets" 2>/dev/null || true
-            if [ "${rx_now:-0}" -gt "${rx_last:-0}" ] || [ "${tx_now:-0}" -gt "${tx_last:-0}" ]; then
-                rx_last=$rx_now; tx_last=$tx_now
+            if [ "${rx_now:-0}" -gt "${rx_last:-0}" ]; then
+                rx_last=$rx_now
                 unreach=0; backoff=0; bad_since=0
                 set_health ok
                 continue
             fi
-            rx_last=$rx_now; tx_last=$tx_now
+            rx_last=$rx_now
             # Idle, so ask the far side. Every third tick (~90 s): often enough to catch a wedged
             # call quickly, rare enough not to keep waking the radio for no reason.
             ticks=$((ticks + 1))

@@ -35,8 +35,10 @@ RESETDUMP=/sys/devices/virtual/misc/wcn/devices/reset_dump
 REPAIRS=/tmp/hotspot-watch.repairs
 REBOOT_MARK=/tmp/hotspot-watch.rebooted
 # Shared with changxing60-post's one-shot wifi-fix: whoever holds it owns the `wifi down; wifi up`
-# sequence (see repair() for why two at once are not allowed).
+# sequence (see repair() for why two at once are not allowed). An flock on this file (fd 9 in
+# repair()): a holder that dies releases it, where the old mkdir lock needed its pid second-guessed.
 WIFI_LOCK=/var/run/changxing60-wifi.lock
+DISABLED_NOTED=0
 
 # Same durable note as mobile-data's: /tmp does not survive the reboot, so the only record of who
 # asked for it is the logger ring, which does not either. One line on the ext4 first.
@@ -66,8 +68,23 @@ radio_down() {
 	esac
 }
 
+# The user turned wifi off on purpose (LuCI writes disabled='1' on the radio or the AP iface):
+# that is not a failure, and `wifi up` here would silently undo their choice. One radio, one AP
+# on this device, so any disabled='1' in the wireless config means off.
+wifi_disabled() {
+	uci -q show wireless 2>/dev/null | grep -Eq "\.disabled='?1'?$"
+}
+
 repair() {
+	if wifi_disabled; then
+		[ "$DISABLED_NOTED" = 1 ] ||
+			logger -t hotspot-watch "$1, but wifi is disabled in uci; leaving it off"
+		DISABLED_NOTED=1
+		return
+	fi
+	DISABLED_NOTED=0
 	n=$(cat "$REPAIRS" 2>/dev/null || echo 0)
+	case $n in ''|*[!0-9]*) n=0 ;; esac
 	if [ "$n" -ge "$MAX_REPAIR" ]; then
 		logger -t hotspot-watch "$1, but already repaired $n times; not retrying"
 		return
@@ -77,25 +94,36 @@ repair() {
 	# only kept them apart if wifi-fix finished inside it -- a slow driver reload breaks that. Take a
 	# lock instead; if a live process already holds it, the AP is being repaired right now, so skip
 	# this cycle without counting it as a repair (the next one re-checks the radio).
-	if ! mkdir "$WIFI_LOCK" 2>/dev/null; then
+	# A directory here is the pre-flock lock left by an older version: a live owner still wins,
+	# a dead one is cleared so the flock file can take its place.
+	if [ -d "$WIFI_LOCK" ]; then
 		lp=$(cat "$WIFI_LOCK/pid" 2>/dev/null) || lp=
 		if [ -n "$lp" ] && kill -0 "$lp" 2>/dev/null; then
 			logger -t hotspot-watch "$1, but repair already running (pid $lp); skipping this cycle"
 			return
 		fi
-		rm -rf "$WIFI_LOCK"                      # owner died mid-repair without releasing
-		mkdir "$WIFI_LOCK" 2>/dev/null || { logger -t hotspot-watch "wifi lock busy; skipping"; return; }
+		rm -rf "$WIFI_LOCK"
 	fi
-	echo $$ > "$WIFI_LOCK/pid"
+	( exec 9>>"$WIFI_LOCK" ) 2>/dev/null || { logger -t hotspot-watch "cannot open $WIFI_LOCK; skipping"; return; }
+	exec 9>>"$WIFI_LOCK"
+	if ! flock -n 9; then
+		exec 9>&-
+		logger -t hotspot-watch "$1, but repair already running; skipping this cycle"
+		return
+	fi
+	echo $$ > "$WIFI_LOCK"
 	logger -t hotspot-watch "$1 -- restarting wifi (repair $((n + 1))/$MAX_REPAIR)"
 	echo $((n + 1)) > "$REPAIRS"
 	wifi down
 	sleep 2
 	wifi up
 	sleep 15
-	rm -rf "$WIFI_LOCK"                          # released before the reboot decision below
+	flock -u 9; exec 9>&-                        # released before the reboot decision below
 	why=$(radio_down)
 	if [ -z "$why" ]; then
+		# The ladder counts consecutive failures: a repair that worked starts it over, or six
+		# scattered successes across a boot would end in a reboot nobody asked for.
+		echo 0 > "$REPAIRS"
 		logger -t hotspot-watch "radio back"
 	elif [ "$n" -ge $((MAX_REPAIR - 1)) ]; then
 		# Last resort. Measured 2026-10-13: repeated chip power-offs can leave the SDIO bus in
@@ -133,5 +161,12 @@ sleep "${CHANGXING60_HOTSPOT_GRACE:-50}"
 while :; do
 	sleep "$INTERVAL"
 	why=$(radio_down)
-	[ -n "$why" ] && repair "$why"
+	if [ -n "$why" ]; then
+		repair "$why"
+	else
+		# healthy: the repair ladder starts over (see repair()), and a later user-disable
+		# is worth its one log line again
+		DISABLED_NOTED=0
+		[ "$(cat "$REPAIRS" 2>/dev/null || echo 0)" = 0 ] || echo 0 > "$REPAIRS"
+	fi
 done

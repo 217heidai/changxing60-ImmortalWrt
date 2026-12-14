@@ -114,7 +114,7 @@ nap() { "$BB" sleep "$1" 2>/dev/null || sleep 1; }
 # that must reach the modem with nothing else in between: as separate changxing60-at calls, each one let another client
 # in (the panel's collectors, a sync), and on one network the submission then failed (FINDINGS 46). The changxing60-at
 # calls made under it are told so (CHANGXING60_AT_LOCK_HELD) and take no lock of their own. The rules are changxing60-at's: a
-# holder that is gone is taken over, and the wait is CHANGXING60_AT_LOCK_WAIT seconds of the clock (the panel sets it
+# a dead holder releases it, and the wait is CHANGXING60_AT_LOCK_WAIT seconds of the clock (the panel sets it
 # short, so a busy channel is "busy" within seconds, before anything is sent). Giving up says it in changxing60-at's own
 # words, which the panel reads (mu300dash at_client_busy).
 at_lock() {
@@ -122,26 +122,34 @@ at_lock() {
     _wait=${CHANGXING60_AT_LOCK_WAIT:-90}
     case $_wait in ''|*[!0-9]*) _wait=90 ;; esac
     _end=$(( $(date +%s) + _wait ))
-    while ! mkdir "$_lock" 2>/dev/null; do
-        # a holder killed with SIGKILL cannot clean up after itself; take the lock over when it is gone
+    # An flock on $_lock (fd 8, as in changxing60-at): a holder killed with SIGKILL releases it with
+    # its descriptor. A directory there is the pre-flock lock of an older version: wait out a live
+    # holder, clear a dead one, so the flock file can take its place.
+    while [ -d "$_lock" ]; do
         _o=$(cat "$_lock/pid" 2>/dev/null)
-        if [ -n "$_o" ] && ! kill -0 "$_o" 2>/dev/null; then
-            rm -rf "$_lock" 2>/dev/null && continue
+        if [ -z "$_o" ] || ! kill -0 "$_o" 2>/dev/null; then
+            rm -rf "$_lock" 2>/dev/null && break
         fi
         [ "$(date +%s)" -ge "$_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
         nap 0.1
     done
-    echo $$ > "$_lock/pid"
-    # when this is done at the latest, as every holder says (lock/until): the four commands of a send, each with
+    exec 8>>"$_lock"
+    _lock_left=$(( _end - $(date +%s) ))
+    [ "$_lock_left" -gt 0 ] && flock -w "$_lock_left" 8 || { echo "changxing60-at: busy" >&2; exit 1; }
+    echo $$ > "$_lock"
+    # when this is done at the latest, as every holder says (lock.until): the four commands of a send, each with
     # changxing60-at's own budget of T + 31 s (8 + 8 + 6 + 40 s of answers), and 10 s more
-    echo $(( $(date +%s) + 196 )) > "$_lock/until"
+    echo $(( $(date +%s) + 196 )) > "$_lock.until"
     CHANGXING60_AT_LOCK_HELD=$$; export CHANGXING60_AT_LOCK_HELD
     trap at_unlock EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
 at_unlock() {
-    [ "$(cat "$ATDIR/lock/pid" 2>/dev/null)" = "$$" ] && rm -rf "$ATDIR/lock" 2>/dev/null
+    # the deadline note goes while the flock is still held, so it cannot delete the next holder's;
+    # the lock file itself stays (unlinking an flock file splits the lock across two inodes)
+    rm -f "$ATDIR/lock.until" 2>/dev/null
+    flock -u 8 2>/dev/null; exec 8>&-
     unset CHANGXING60_AT_LOCK_HELD
     trap - EXIT
 }
@@ -202,10 +210,12 @@ alive() {
     { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null | grep -q "$2"
 }
 
-# mkdir lock; a holder killed with SIGKILL leaves the directory behind, so a dead holder's lock is taken over
+# An flock on $LOCK (fd 7; the AT lock above is fd 8): a holder killed with SIGKILL releases it
+# with its descriptor. A directory there is the pre-flock lock of an older version: wait out a
+# live holder (two minutes, as before), clear a dead one, so the flock file can take its place.
 pool_lock() {
     _n=0
-    while ! mkdir "$LOCK" 2>/dev/null; do
+    while [ -d "$LOCK" ]; do
         if alive "$(cat "$LOCK/pid" 2>/dev/null)" changxing60-sms; then
             _n=$((_n + 1)); [ "$_n" -gt 120 ] && die "another changxing60-sms has held the pool for two minutes"
             sleep 1
@@ -213,12 +223,14 @@ pool_lock() {
         fi
         rm -rf "$LOCK"
     done
-    echo $$ > "$LOCK/pid"
+    exec 7>>"$LOCK"
+    flock -w $((120 - _n)) 7 || die "another changxing60-sms has held the pool for two minutes"
+    echo $$ > "$LOCK"
     trap pool_unlock EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
-pool_unlock() { rm -rf "$LOCK" 2>/dev/null; trap - EXIT; }
+pool_unlock() { flock -u 7 2>/dev/null; exec 7>&-; trap - EXIT; }
 
 hdr() {  # hdr FILE FIELD (headers only: the body may contain any "field: " line)
     sed -n "1,/^\$/s/^$2: //p" "$1" 2>/dev/null | head -n 1

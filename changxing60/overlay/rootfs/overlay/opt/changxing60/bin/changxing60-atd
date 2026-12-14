@@ -91,34 +91,47 @@ fi
 # running - which is how "the modem stopped answering after a few minutes" kept happening. A second instance
 # (procd respawning, a service started twice) waits here instead of exiting, so that whoever holds the channel
 # keeps it and the spare takes over the moment that process is gone.
-# $DIR/owner, and deliberately not $DIR/lock: that one is the per-command mutex clients take and release around
-# every single command, and it used to be this one as well. The two have opposite lifetimes, so sharing a name
-# meant whichever ran second won - a client deleted the daemon's directory on its way out, and after a daemon
-# restart every client instead waited out its 90 s and printed "changxing60-at: busy" over a completely idle channel.
-LOCK=$DIR/owner
+# $DIR/owner.lock, and deliberately not $DIR/lock: that one is the per-command mutex clients take and release
+# around every single command, and it used to be this one as well. The two have opposite lifetimes, so sharing
+# a name meant whichever ran second won - a client deleted the daemon's directory on its way out, and after a
+# daemon restart every client instead waited out its 90 s and printed "changxing60-at: busy" over a completely
+# idle channel. An flock on owner.lock (fd 9): a daemon that dies releases it with its descriptor, where the
+# old mkdir lock needed its pid second-guessed. $DIR/owner/pid stays as the published owner for the readers
+# that check it (changxing60-at, mobile-data, changxing60-ufi) -- it is a notice, not the lock.
+LOCK=$DIR/owner.lock
 alive() {  # alive PID -> is that pid still a running changxing60-atd?
     [ -n "$1" ] && [ -d "/proc/$1" ] && { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null | grep -q changxing60-atd
 }
+exec 9>>"$LOCK"
 while :; do
-    if mkdir "$LOCK" 2>/dev/null; then break; fi
-    owner=$(cat "$LOCK/pid" 2>/dev/null || true)
-    if alive "$owner"; then
-        [ "${waited:-0}" = 0 ] && echo "changxing60-atd: pid $owner already owns $DEV, waiting" >&2
-        waited=1
-        sleep 10
-        continue
+    if flock -n 9; then
+        # The flock was free, so a live atd named in owner/pid is an older version holding the channel
+        # by the mkdir lock alone: wait for it rather than become the second reader.
+        owner=$(cat "$DIR/owner/pid" 2>/dev/null || true)
+        if alive "$owner" && [ "$owner" != $$ ]; then
+            flock -u 9
+            [ "${waited:-0}" = 0 ] && echo "changxing60-atd: pid $owner already owns $DEV, waiting" >&2
+            waited=1
+            sleep 10
+            continue
+        fi
+        break
     fi
-    rm -rf "$LOCK"   # the owner is gone (killed, or the device rebooted with /run on disk)
+    owner=$(cat "$DIR/owner/pid" 2>/dev/null || true)
+    [ "${waited:-0}" = 0 ] && echo "changxing60-atd: pid $owner already owns $DEV, waiting" >&2
+    waited=1
+    sleep 10
 done
-echo $$ > "$LOCK/pid"
+mkdir -p "$DIR/owner"
+echo $$ > "$DIR/owner/pid"
 # Only on a signal, never on EXIT: ash and dash run an EXIT trap when a *subshell* exits too, and this script
-# runs one per command (reply=$(collect ...)), so an EXIT trap here deletes the lock a second after taking it -
-# which is how the second daemon got in in the first place. A daemon that dies without being signalled leaves
-# the directory behind; the next one sees the owner is gone and takes over.
+# runs one per command (reply=$(collect ...)), so an EXIT trap here would fire a second after starting.
+# A daemon that dies without being signalled releases the flock anyway; the next one takes over.
 # $drainers is filled in below, once the other channels are open; killing them here keeps them from holding
-# those channels after the daemon that started them is gone.
+# those channels after the daemon that started them is gone. (They close fd 9 themselves, so an orphaned
+# drainer cannot keep the owner lock -- and the channel -- from the next daemon.)
 drainers=
-trap 'kill $drainers 2>/dev/null; rm -f "$CMD"; [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"; exit 0' INT TERM
+trap 'kill $drainers 2>/dev/null; rm -f "$CMD"; [ "$(cat "$DIR/owner/pid" 2>/dev/null)" = $$ ] && rm -rf "$DIR/owner"; exit 0' INT TERM
 
 rm -f "$CMD"
 mkfifo -m 600 "$CMD"
@@ -182,7 +195,7 @@ for n in ${CHANGXING60_AT_URC_CHANNELS-$((SIM_SLOT * 3))}; do
     [ "$other" = "$DEV" ] && continue
     [ -c "$other" ] || continue
     (
-        exec 3<&-   # the command channel belongs to the parent, not to a drainer
+        exec 3<&- 9<&-   # the command channel and the owner lock belong to the parent, not to a drainer
         log=$URCDIR/$(basename "$other").log
         : > "$log"
         while IFS= read -r urc; do
@@ -200,6 +213,7 @@ echo "changxing60-atd: $DEV is ours, draining $(echo $drainers | wc -w) other ch
 trap "" PIPE   # a client that gave up waiting must not kill the daemon
 silent=0       # consecutive commands the modem did not answer
 clean=0        # the last reply ended in a final result code (the first command drains the slow way)
+started=0      # a command has been sent: only then can a final result code still be owed
 last_reopen=0  # when the device was last reopened (see the reopen rule in the loop)
 
 now() { date +%s; }
@@ -221,19 +235,23 @@ if [ -n "$(read -t 0.1 _probe </dev/null 2>&1)" ]; then
     echo "changxing60-atd: this shell's read -t takes whole seconds; every command waits 1 s for stray lines first" >&2
 fi
 
-drain() {  # drain WAIT: throw away what the modem sent while nobody was asking (URCs), so replies are not mixed up
+drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nobody was asking (URCs), so replies are not mixed up
     # Before every command, never skipped: a line that arrives while the channel is idle - a URC, an unsolicited
     # NO CARRIER, an OK that came after its command's reply was taken - would otherwise be read as the next
     # command's reply, and the daemon would stay one answer behind for ever, every shifted reply still ending
     # in a final result code.
     #
-    # It stops once the channel has been quiet for WAIT seconds, and after DRAIN_MAX seconds at most. After a
-    # clean reply (one that ended in a final result code) WAIT is short: nothing is known to be on its way, so
-    # only what is already there is taken, and the round trip does not pay a second for nothing. Otherwise it
-    # is a second, and after a command that timed out the budget is larger: the late answer is still coming.
-    # This modem makes that easy to hit - AT+CGACT and AT+CGDATA answer "^ORIG: <cid>,<n>" first and OK or
-    # CONNECT ten to twenty seconds later (docs/FINDINGS.md 13f).
+    # After a clean reply (one that ended in a final result code) WAIT is short and quiet ends the drain:
+    # nothing is known to be on its way, so only what is already there is taken, and the round trip does not
+    # pay a second for nothing. After a reply with no final result code (EXPECT_FINAL=1) quiet proves
+    # nothing -- the rest of that reply is still coming, and this modem makes that easy to hit: AT+CGACT and
+    # AT+CGDATA answer "^ORIG: <cid>,<n>" first and OK or CONNECT ten to twenty seconds later
+    # (docs/FINDINGS.md 13f), with gaps no WAIT survives. That drain ends on the final result code itself
+    # (then one quiet WAIT mops up what trailed it), or when the DRAIN_MAX budget runs out -- larger after
+    # a command that timed out, because the late answer is still coming. Ending it on the first quiet
+    # second instead left the late OK to be read as the next command's whole reply.
     end=$(( $(now) + ${DRAIN_MAX:-3} ))
+    seen_final=0
     while [ "$(now)" -lt "$end" ]; do
         junk=
         IFS= read -r -t "$1" junk <&3
@@ -243,11 +261,14 @@ drain() {  # drain WAIT: throw away what the modem sent while nobody was asking 
         # seconds after the modem has already said OK - and +CMTI, announcing a new SMS, is another.
         junk=${junk%"$CR"}
         case $junk in '+CMT:'*) cmt_frame "$junk" 3 "$URCDIR/$(basename "$DEV").log"; continue ;; esac
+        # the same final result codes collect() ends a reply on
+        case $junk in OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) seen_final=1 ;; esac
         # The modem's echo of a command is no announcement, and a command can carry a secret (an APN password in
         # AT+CGPCO, a PIN in AT+CPIN): it is thrown away and never reaches the log, which outlives the command.
         case $junk in [Aa][Tt]*) junk= ;; esac
         [ -n "$junk" ] && printf '%s\n' "$junk" >> "$URCDIR/$(basename "$DEV").log" 2>/dev/null
-        [ "$rc" = 0 ] || break   # nothing for WAIT seconds (a partial line was kept above): quiet again
+        # quiet again (a partial line was kept above): done, unless a final code is still owed
+        if [ "$rc" != 0 ] && { [ "${2:-0}" != 1 ] || [ "$seen_final" = 1 ]; }; then break; fi
     done
 }
 
@@ -297,17 +318,20 @@ while :; do
         ( umask 077; printf '%s\n' "changxing60-atd: refused" > "$answer.part" ) 2>/dev/null && mv "$answer.part" "$answer" 2>/dev/null
         continue
     }
-    # after a timeout, give the late reply time to show up and throw it away before asking anything new
-    DRAIN_MAX=$([ "$silent" -gt 0 ] && echo 25 || echo 3)
+    # after a reply with no final result code -- timed out empty, or cut off mid-reply -- give the late
+    # final code time to show up and throw it away before asking anything new
+    if [ "$started" = 1 ] && [ "$clean" = 0 ]; then DRAIN_MAX=25; else DRAIN_MAX=3; fi
     export DRAIN_MAX
-    drain "$([ "$clean" = 1 ] && echo "$QUICK" || echo 1)"
+    if [ "$clean" = 1 ]; then drain "$QUICK"
+    elif [ "$started" = 1 ]; then drain 1 1
+    else drain 1; fi
     # A PDU send ("AT+CMGS=N<CR>PDU<Ctrl-Z>") goes out as one write too: the modem's "> " prompt between the
     # header and the PDU has no newline, so the line reads here never see it, and it is collected with the reply.
     # Waiting for it before the PDU would need a byte-wise read whose timeout behaviour differs between bash and
     # busybox ash, in the one process that owns the channel; measured sends work as is (docs/FINDINGS.md 46).
     printf '%s\r' "$cmd" >&3
     # clean: the reply ended in a final result code, by collect's own exact test of its last line
-    clean=0
+    clean=0; started=1
     reply=$(collect "$t") && clean=1
     # When the modem restarts (AT+SFUN=4 during a bring-up, or a CP crash) this descriptor is left attached to a
     # channel that no longer exists: it reads nothing for ever, and because it still holds the channel, nobody

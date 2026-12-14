@@ -40,7 +40,7 @@ nap() { "$BB" sleep "$1" 2>/dev/null || sleep 1; }
 # that must reach the modem with nothing else in between: as separate changxing60-at calls, each one let another client
 # in (a panel's collectors, a sync), and on one network the submission then failed (FINDINGS 46). The changxing60-at
 # calls made under it are told so (CHANGXING60_AT_LOCK_HELD) and take no lock of their own. The rules are changxing60-at's: a
-# holder that is gone is taken over, and the wait is CHANGXING60_AT_LOCK_WAIT seconds of the clock; giving up says it in
+# a dead holder releases it, and the wait is CHANGXING60_AT_LOCK_WAIT seconds of the clock; giving up says it in
 # changxing60-at's own words. The same functions as changxing60-sms's (openwrt-luci). Without the daemon changxing60-at opens the tty
 # itself and takes no lock either, so there is nothing to hold; and where $ATDIR is not ours (not root) changxing60-at
 # says so itself on the first command.
@@ -50,26 +50,34 @@ at_lock() {
     _wait=${CHANGXING60_AT_LOCK_WAIT:-90}
     case $_wait in ''|*[!0-9]*) _wait=90 ;; esac
     _end=$(( $(date +%s) + _wait ))
-    while ! mkdir "$_lock" 2>/dev/null; do
-        # a holder killed with SIGKILL cannot clean up after itself; take the lock over when it is gone
+    # An flock on $_lock (fd 8, as in changxing60-at): a holder killed with SIGKILL releases it with
+    # its descriptor. A directory there is the pre-flock lock of an older version: wait out a live
+    # holder, clear a dead one, so the flock file can take its place.
+    while [ -d "$_lock" ]; do
         _o=$(cat "$_lock/pid" 2>/dev/null)
-        if [ -n "$_o" ] && ! kill -0 "$_o" 2>/dev/null; then
-            rm -rf "$_lock" 2>/dev/null && continue
+        if [ -z "$_o" ] || ! kill -0 "$_o" 2>/dev/null; then
+            rm -rf "$_lock" 2>/dev/null && break
         fi
         [ "$(date +%s)" -ge "$_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
         nap 0.1
     done
-    echo $$ > "$_lock/pid"
-    # when this is done at the latest, as every holder says (lock/until): the four commands of a send, each with
+    exec 8>>"$_lock"
+    _lock_left=$(( _end - $(date +%s) ))
+    [ "$_lock_left" -gt 0 ] && flock -w "$_lock_left" 8 || { echo "changxing60-at: busy" >&2; exit 1; }
+    echo $$ > "$_lock"
+    # when this is done at the latest, as every holder says (lock.until): the four commands of a send, each with
     # changxing60-at's own budget of T + 31 s (8 + 8 + 5 + 40 s of answers), and 10 s more
-    echo $(( $(date +%s) + 195 )) > "$_lock/until"
+    echo $(( $(date +%s) + 195 )) > "$_lock.until"
     CHANGXING60_AT_LOCK_HELD=$$; export CHANGXING60_AT_LOCK_HELD
     trap at_unlock EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
 at_unlock() {
-    [ "$(cat "$ATDIR/lock/pid" 2>/dev/null)" = "$$" ] && rm -rf "$ATDIR/lock" 2>/dev/null
+    # the deadline note goes while the flock is still held, so it cannot delete the next holder's;
+    # the lock file itself stays (unlinking an flock file splits the lock across two inodes)
+    rm -f "$ATDIR/lock.until" 2>/dev/null
+    flock -u 8 2>/dev/null; exec 8>&-
     unset CHANGXING60_AT_LOCK_HELD
     trap - EXIT
 }

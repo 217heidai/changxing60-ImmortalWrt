@@ -118,14 +118,18 @@ learn_once() {
 # bearer_setting_up: something is attaching the bearer right now. The mobile-data attach lock covers
 # the AT side (netifd's changxing60cell.sh runs `mobile-data up`, which holds that lock across the
 # registration wait that can run two minutes -- see mobile-data's up_locked); netifd's own pending
-# flag covers setups the lock would miss (mobile-data's own watch calling ifup, a manual ifup). A
-# lock left behind by a kill -9 is not believed: its owner pid is checked, so the re-solicit below
-# cannot be starved forever.
+# flag covers setups the lock would miss (mobile-data's own watch calling ifup, a manual ifup).
+# The lock is an flock: a holder killed with -9 releases it with its descriptor, so the probe
+# below cannot be starved by a leftover. A directory is the pre-flock lock of an older version,
+# still believed while its owner pid lives.
 ATTACH_LOCK=/var/run/changxing60-attach.lock
 bearer_setting_up() {
     if [ -d "$ATTACH_LOCK" ]; then
         p=$(cat "$ATTACH_LOCK/pid" 2>/dev/null)
         [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    elif command -v flock >/dev/null 2>&1 &&
+         ! ( exec 8>>"$ATTACH_LOCK" && flock -n 8 ) 2>/dev/null; then
+        return 0
     fi
     ubus -S call network.interface."${CHANGXING60_WAN:-wan}" status 2>/dev/null | grep -q '"pending": *true'
 }
