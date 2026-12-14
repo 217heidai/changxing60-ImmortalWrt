@@ -18,6 +18,7 @@ want={}
 for l in open('/work/changxing60-linux.fragment'):
     m=re.match(r'(CONFIG_[A-Z0-9_]+)=(.*)',l) or re.match(r'# (CONFIG_[A-Z0-9_]+) is not set',l)
     if m: want[m.group(1)]=m.group(2) if m.lastindex==2 else 'n'
+want['CONFIG_THINLTO']='y'  # enabled via scripts/config above, not the fragment; gate it too
 got={}
 for l in open('/src/out-linux/.config'):
     m=re.match(r'(CONFIG_[A-Z0-9_]+)=(.*)',l) or re.match(r'# (CONFIG_[A-Z0-9_]+) is not set',l)

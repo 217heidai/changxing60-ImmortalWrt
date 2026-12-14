@@ -208,8 +208,20 @@ chmod 755 "$UFI_DIR/ufi-vroot"
 # (delete-list.txt), so take lock/lib.sh from the mu300 checkout HEAD.
 # That HEAD must be the pinned mu300 revision (mu300-rev.txt): lock.real
 # staged from any other tree would silently be a different adapter.
-MU300_REV=$(cat "$TOP/../mu300-rev.txt" 2>/dev/null || cat "$TOP/../../mu300-rev.txt" 2>/dev/null || cat mu300-rev.txt 2>/dev/null || true)
-[ -n "$MU300_REV" ] || { echo "build-rootfs: mu300-rev.txt not found" >&2; exit 1; }
+# Located from this script, never from the cwd. Two layouts: CI/install.sh
+# run the copy inside the mu300 tree ($TOP is that tree, the rev file is at
+# the repo root one level up); the overlay source copy sits at
+# changxing60/overlay/openwrt/ ($TOP is changxing60/overlay, repo root is
+# two levels up). Guessing from the cwd stamped/compared the wrong thing
+# whenever the build ran from anywhere else.
+if [ -f "$TOP/../mu300-rev.txt" ]; then
+    MU300_REV=$(cat "$TOP/../mu300-rev.txt")
+elif [ -f "$TOP/../../mu300-rev.txt" ]; then
+    MU300_REV=$(cat "$TOP/../../mu300-rev.txt")
+else
+    echo "build-rootfs: mu300-rev.txt not found next to $TOP" >&2; exit 1
+fi
+[ -n "$MU300_REV" ] || { echo "build-rootfs: mu300-rev.txt is empty" >&2; exit 1; }
 [ "$(git -C "$TOP" rev-parse HEAD)" = "$MU300_REV" ] || {
     echo "build-rootfs: mu300 checkout is not at $MU300_REV" >&2; exit 1; }
 git -C "$TOP" show HEAD:openwrt/luci-app-mu300/root/usr/libexec/unisoc-modem/lock > "$UFI_DIR/lock.real"
@@ -486,17 +498,24 @@ ln -sfn /tmp/resolv.conf $R/etc/resolv.conf
 for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
     n=$(sed -n "s/^START=//p" "$f")
-    if [ -z "$n" ]; then
-        echo "build-rootfs: $s has no START=, it would ship disabled" >&2
-        exit 1
-    fi
+    case "$n" in
+        ""|*[!0-9]*)
+            echo "build-rootfs: $s has no single numeric START= (got: $n), it would ship disabled" >&2
+            exit 1 ;;
+    esac
     ln -sf ../init.d/$s $R/etc/rc.d/S$n$s
 done
-# Enable gate: every changxing60 init script must have its rc.d link, not
-# just the ones a later gate happens to name.
+# Enable gate: every changxing60 init script must have exactly one rc.d
+# link and it must point at that init script. A bare ls S*$s passed with
+# duplicate links (service started twice, or at a stale priority), a
+# regular file, or a link to some other script.
 for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
-    ls $R/etc/rc.d/S*$s >/dev/null 2>&1 || { echo "build-rootfs: $s not enabled in rc.d" >&2; exit 1; }
+    set -- $R/etc/rc.d/S*$s
+    if [ $# -ne 1 ] || [ ! -L "$1" ] || [ "$(readlink "$1")" != "../init.d/$s" ]; then
+        echo "build-rootfs: $s must have exactly one rc.d link to ../init.d/$s (found: $*)" >&2
+        exit 1
+    fi
 done
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device
 rm -rf $R/lib/modules/6.* $R/boot
@@ -602,8 +621,13 @@ done
 # db entries were kept for the solver -- presence here does not mean the payload ships.
 mkdir -p $R/etc/changxing60
 echo "# apk db record at build time; payload-purged packages are still listed (db entry kept, files deleted)" > $R/etc/changxing60/apk-packages.txt
-apk info -v | sort >> $R/etc/changxing60/apk-packages.txt
-test -s $R/etc/changxing60/apk-packages.txt
+# Temp file first, rc checked: apk info -v | sort reports the sort rc
+# (ash has no pipefail), and test -s on the target always passed on the
+# header line alone -- a failed apk shipped an empty record as success.
+apk info -v > /tmp/apk-info.txt || { echo "build-rootfs: apk info -v failed" >&2; exit 1; }
+test -s /tmp/apk-info.txt || { echo "build-rootfs: apk info -v produced no package list" >&2; exit 1; }
+sort /tmp/apk-info.txt >> $R/etc/changxing60/apk-packages.txt
+rm -f /tmp/apk-info.txt
 cat $R/etc/changxing60/apk-packages.txt
 # Key binaries must land in the image: the copies above are all conditional
 # on their mount existing, so a missing mount shipped silently before.
@@ -617,10 +641,33 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/changxing60-diag.sh opt/changxing60/bin/changxing60-cp-reset.sh \
          opt/changxing60/bin/changxing60-wedge-watch.sh opt/changxing60/bin/changxing60-wan-keepalive.sh \
          opt/changxing60/bin/net-down-test.sh opt/changxing60/bin/net-scope-test.sh \
-         opt/changxing60/bin/net-v6-client-test.sh opt/changxing60/bin/modem-ioctl; do
+         opt/changxing60/bin/net-v6-client-test.sh opt/changxing60/bin/modem-ioctl \
+         opt/changxing60/bin/bluetooth-start opt/changxing60/bin/touch-ctl \
+         opt/changxing60/bin/thermal-guard opt/changxing60/bin/changxing60-voiced \
+         opt/changxing60/bin/changxing60-smsd opt/changxing60/bin/changxing60-atd \
+         opt/changxing60/bin/changxing60-at opt/changxing60/bin/android-vendor-start \
+         opt/changxing60/bin/android-run opt/changxing60/bin/ndp-learn \
+         opt/changxing60/bin/mobile-data opt/changxing60/bin/charge-fix \
+         opt/changxing60/bin/wifi-fix opt/changxing60/bin/hotspot-watch \
+         opt/changxing60/bin/changxing60-next-boot opt/changxing60/bin/changxing60-audio-load \
+         opt/changxing60/bin/changxing60-vbc-load opt/changxing60/bin/display-modules \
+         opt/changxing60/bin/extra-modules opt/changxing60/bin/vendor-modules \
+         opt/changxing60/bin/net-split opt/changxing60/bin/openwrt-wifi-config \
+         opt/changxing60/bin/power-policy opt/changxing60/bin/quiet-console \
+         opt/changxing60/bin/regdb-load opt/changxing60/bin/wifi-mac \
+         opt/changxing60/bin/wifi-start opt/changxing60/bin/zram-start \
+         opt/changxing60/bin/bootdiag; do
     test -x $R/$b || { echo "build-rootfs: key binary missing from image: $b" >&2; exit 1; }
     test ! -L $R/$b || { echo "build-rootfs: key binary is a symlink, not staged content: $b" >&2; exit 1; }
 done
+# No SSH authorized_keys may ship, from any source (overlay, base rootfs,
+# apk package, ufi plugin): dropbear is password + LAN-only, and a shipped
+# key grants its holder root on every device. Check only, never delete.
+if find $R -name authorized_keys | grep -q .; then
+    echo "build-rootfs: authorized_keys present in image:" >&2
+    find $R -name authorized_keys >&2
+    exit 1
+fi
 # Audio module list gate: every module changxing60-audio-load loads by name
 # must be in the image module dir. The list is read out of the loader itself
 # (single source), so a renamed or dropped .ko fails here instead of as a

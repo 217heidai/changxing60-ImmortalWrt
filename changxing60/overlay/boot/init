@@ -146,32 +146,22 @@ log "stage=modules-done loaded=$loaded failed=$failed"
 diag modules-done
 
 # Locate misc now; whether slot a is restored is decided once the rootfs is known.
-# 7552n-port: universal partition scan (UFS names partitions sdaN without the mmcblk 'p');
-# PARTNAME in uevent does the filtering, so scanning every block device is safe.
-# boot_b first: misc must live on the same whole disk. Scanning every block
-# device and taking the last PARTNAME=misc lets a removable/USB disk with a
-# misc partition hijack the bootloader_control write.
+# Anchor on the internal disk first (userdata's disk via e5_storage_disk: eMMC/UFS
+# kind only, never removable/USB), then look up boot_b/misc on that disk only.
+# Scanning every block device for PARTNAME let a removable/USB disk carrying
+# boot_b/misc/e5root partitions hijack persist, the bootloader_control write
+# and the root mount.
+. /etc/storage.sh
 bootb=
+misc=
 rootdisk=
 for n in $(seq 1 20); do
-    for u in /sys/class/block/*/uevent; do
-        grep -qx PARTNAME=boot_b "$u" 2>/dev/null && bootb=/dev/$(basename "$(dirname "$u")")
-    done
-    [ -n "$bootb" ] && break
-    sleep 1
-    mdev -s
-done
-[ -n "$bootb" ] && rootdisk=$(basename "$(dirname "$(readlink -f "/sys/class/block/${bootb#/dev/}")")")
-misc=
-for n in $(seq 1 20); do
-    for u in /sys/class/block/*/uevent; do
-        grep -qx PARTNAME=misc "$u" 2>/dev/null || continue
-        cand=$(basename "$(dirname "$u")")
-        [ -n "$rootdisk" ] && [ "$(basename "$(dirname "$(readlink -f "/sys/class/block/$cand")")")" != "$rootdisk" ] && continue
-        misc=/dev/$cand
-    done
-    [ -n "$misc" ] && [ -b "$misc" ] && break
-    misc=
+    [ -n "$rootdisk" ] || rootdisk=$(e5_storage_disk 2>/dev/null)
+    if [ -n "$rootdisk" ]; then
+        [ -n "$bootb" ] || { node=$(e5_storage_part boot_b "$rootdisk" 2>/dev/null) && bootb=/dev/$node; }
+        [ -n "$misc" ] || { node=$(e5_storage_part misc "$rootdisk" 2>/dev/null) && misc=/dev/$node; }
+        [ -n "$bootb" ] && [ -b "$bootb" ] && [ -n "$misc" ] && [ -b "$misc" ] && break
+    fi
     sleep 1
     mdev -s
 done
@@ -308,6 +298,9 @@ if [ -f /run/rescue-token ]; then
         watchdog=$!
         IFS= read -r given
         rc=$?
+        # ttyGS0 raw mode and telnet both end the line with CR; read strips only LF,
+        # so without this the token compare could never match over serial.
+        given=${given%"$(printf '\r')"}
         kill $watchdog 2>/dev/null
         [ $rc = 0 ] || exit 1
         [ "$given" = "$(cat /run/rescue-token)" ] && break
@@ -387,8 +380,12 @@ rootdir=
 e5root_seen=
 for u in /sys/class/block/*/uevent; do
     grep -qx PARTNAME=e5root "$u" 2>/dev/null || continue
+    cand=$(basename "$(dirname "$u")")
+    # Same-disk only (see the rootdisk anchor above): an e5root on another disk
+    # neither mounts nor forbids the legacy offset fallback.
+    [ "$(e5_storage_parent "$cand" 2>/dev/null)" = "$rootdisk" ] || continue
     e5root_seen=1
-    rootloop=/dev/$(basename "$(dirname "$u")")
+    rootloop=/dev/$cand
     if [ -b "$rootloop" ] && mount -t ext4 -o ro,noload,noatime "$rootloop" /disk 2>>/run/rootmount.err; then
         rootdir=$(pick_root)
         [ -n "$rootdir" ] || { has_init /disk && rootdir=/disk; }

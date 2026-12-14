@@ -99,9 +99,50 @@ done
 at_ok() { changxing60-at -t 5 "$1" 2>/dev/null | grep -qx 'OK'; }
 
 direct=0
+# set_aside FILE.ready: park a frame that failed, counting its rounds in
+# the name (.failed1 -> .try1.ready -> .failed2 ...). After the third
+# failed round it is isolated as .dead and never retried: a bad frame
+# renamed back to .ready for ever looped import-fail -> direct_off ->
+# retry, taking direct delivery down with it every cycle.
+set_aside() {
+    _base=${1%.ready}
+    case $_base in
+        *.try[0-9])
+            _n=${_base##*.try}; _stem=${_base%.try*}
+            if [ "$_n" -ge 3 ]; then
+                mv "$1" "$_stem.dead" 2>/dev/null || rm -f "$1"
+                echo "changxing60-smsd: $1 failed $_n rounds; isolated as $_stem.dead" >&2
+            else
+                mv "$1" "$_stem.failed$((_n + 1))" 2>/dev/null || rm -f "$1"
+            fi ;;
+        *) mv "$1" "$_base.failed1" 2>/dev/null || rm -f "$1" ;;
+    esac
+}
+# clear_spool: pool whatever is spooled, without acknowledging. Run before
+# direct delivery is (re-)asked for: a stale frame from an earlier session
+# pooled afterwards would send AT+CNMA for whatever message the modem
+# happens to hold now, or fail the ack three rounds running and switch
+# direct delivery off. Imported here, it can do neither.
+clear_spool() {
+    for f in "$SPOOL"/*.ready; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        if [ -L "$f" ] || [ ! -f "$f" ]; then
+            mv "$f" "${f%.ready}.dead" 2>/dev/null || rm -f "$f"
+            continue
+        fi
+        if "$SMS" import-pdu "$f"; then
+            rm -f "$f"
+            echo "changxing60-smsd: pooled stale ${f##*/} before direct delivery" >&2
+        else
+            echo "changxing60-smsd: could not pool stale $f; set aside" >&2
+            set_aside "$f"
+        fi
+    done
+}
 # direct_on: ask for direct delivery; direct_off: the SIM path, and the frames still spooled set aside
 direct_on() {
     [ "${CHANGXING60_SMS_DIRECT:-1}" != 0 ] || return 1
+    clear_spool
     at_ok 'AT+CMGF=0' && at_ok 'AT+CSMS=1' && at_ok "$DIRECT_CNMI" || return 1
     direct=1
     : > "$DIRECT_FLAG" 2>/dev/null || true
@@ -137,7 +178,7 @@ process_spool() {
         # the spooler writes regular files; a link here is somebody else's, and is never followed
         if [ -L "$f" ] || [ ! -f "$f" ]; then
             echo "changxing60-smsd: $f is not a regular file; set aside" >&2
-            mv "$f" "${f%.ready}.failed" 2>/dev/null || rm -f "$f"
+            mv "$f" "${f%.ready}.dead" 2>/dev/null || rm -f "$f"
             continue
         fi
         "$SMS" import-pdu "$f" || { echo "changxing60-smsd: could not pool $f" >&2; return 1; }
@@ -189,7 +230,7 @@ while :; do
             # never keep asking the network's acknowledgement of a modem that refuses it; what was spooled stays,
             # set aside, and the SIM path takes over (the modem re-delivers what was never acknowledged there)
             failures=0
-            for f in "$SPOOL"/*.ready; do [ -f "$f" ] && mv "$f" "${f%.ready}.failed"; done
+            for f in "$SPOOL"/*.ready; do [ -f "$f" ] && set_aside "$f"; done
             direct_off "three rounds of pooling or acknowledging failed"
         fi
     fi
@@ -206,8 +247,13 @@ while :; do
         elapsed=0
         # Set-aside frames are retried, not abandoned: import dedupes, and with direct
         # delivery off process_spool pools without an acknowledgement to refuse.
-        for f in "$SPOOL"/*.failed; do
-            [ -f "$f" ] && mv "$f" "${f%.failed}.ready" && echo "changxing60-smsd: retrying set-aside ${f##*/}" >&2
+        for f in "$SPOOL"/*.failed "$SPOOL"/*.failed[0-9]; do
+            [ -f "$f" ] || continue
+            case $f in
+                *.failed[0-9]) _n=${f##*.failed}; _stem=${f%.failed*} ;;
+                *) _n=1; _stem=${f%.failed} ;;   # pre-counting name: first retry
+            esac
+            mv "$f" "$_stem.try$_n.ready" && echo "changxing60-smsd: retrying set-aside ${f##*/} (round $_n)" >&2
         done
         "$SMS" sync >/dev/null || true
         # the modem drops direct routing by itself (mt=0: no indication at all) after an acknowledgement that never

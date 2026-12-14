@@ -15,10 +15,12 @@ BC_B=/run/changxing60/misc-bc-slot-b-trial.bin
 MISC=$(cat /run/changxing60/misc-dev 2>/dev/null || readlink -f /dev/block/by-name/misc)
 
 # Never write bootloader_control into whatever a stale misc-dev file or a
-# renamed partition points at: target must be a block device, payload the
-# exact 32-byte BC struct.
+# renamed partition points at: target must be a block device whose uevent
+# PARTNAME is misc, payload the exact 32-byte BC struct.
 check_misc() {
     [ -b "$MISC" ] || { echo "misc target $MISC is not a block device; refusing" >&2; exit 1; }
+    grep -qx PARTNAME=misc "/sys/class/block/$(basename "$(readlink -f "$MISC")")/uevent" 2>/dev/null \
+        || { echo "misc target $MISC is not PARTNAME=misc; refusing" >&2; exit 1; }
     [ -f "$1" ] && [ "$(wc -c < "$1")" -eq 32 ] || { echo "boot control payload $1 missing or not 32 bytes; refusing" >&2; exit 1; }
 }
 write_bc() {
@@ -36,8 +38,8 @@ slot_state() {
 }
 
 case "${1:-status}" in
-    linux)   mkdir -p /etc/changxing60; echo linux > "$CONF"; write_bc "$BC_B"; echo "default boot: linux (slot b armed)" ;;
-    android) mkdir -p /etc/changxing60; echo android > "$CONF"; write_bc "$BC_A"; echo "next boot: android (slot a)" ;;
+    linux)   write_bc "$BC_B"; mkdir -p /etc/changxing60; echo linux > "$CONF"; echo "default boot: linux (slot b armed)" ;;
+    android) write_bc "$BC_A"; mkdir -p /etc/changxing60; echo android > "$CONF"; echo "next boot: android (slot a)" ;;
     --rearm)
         # Boot-ok health gate: re-arming slot b declares this boot good, so
         # require the system to have actually stayed up and root to be

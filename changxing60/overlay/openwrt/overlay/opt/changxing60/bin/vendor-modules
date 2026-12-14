@@ -57,34 +57,43 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 
 # insmod by path, not modprobe: this tree ships no modules.dep for busybox modprobe to read, and
 # modprobe says nothing at all when the .ko is simply absent -- the trap display-modules documents.
+# rc is honest: missing/failed is 1, so callers (and the exit status)
+# can tell. Loading continues past a failure; the rc accumulates.
 load() {
-	[ -f "$MODDIR/$1" ] || { echo "MISSING $1 in $MODDIR"; return 0; }
+	[ -f "$MODDIR/$1" ] || { echo "MISSING $1 in $MODDIR"; return 1; }
 	loaded "$(basename "$1" .ko)" && { echo "already loaded $1"; return 0; }
 	if timeout 15 insmod "$MODDIR/$1" 2>/tmp/changxing60-vm-$1.err; then
 		echo "loaded $1"
 	else
 		echo "FAILED $1: $(cat /tmp/changxing60-vm-$1.err)"
+		return 1
 	fi
 }
 
 group_crypto() {
+	rc=0
 	for m in aes-neon-blk aes-ce-ccm ghash-ce sha1-ce arc4 twofish_common twofish_generic; do
-		load $m.ko
+		load $m.ko || rc=1
 	done
+	return $rc
 }
 
 group_usbnet() {
-	for m in asix ax88179_178a; do load $m.ko; done
+	rc=0
+	for m in asix ax88179_178a; do load $m.ko || rc=1; done
+	return $rc
 }
 
 group_misc() {
 	# Order matters where one module registers a provider another probes against: virt-dma
 	# before sprd-dma, ion_ipc_trusty before ion_cma_heap. zlog (bootreason, sensorhub) and
 	# kfifo_buf/sipc-core/soc_id/systimer are already up from the boot set.
+	rc=0
 	for m in virt-dma sprd-dma apsys-dvfs sprd_map misc_sprd_uid ion_ipc_trusty ion_cma_heap \
 	         zte_bootreason zte_stats_info board_state smartpa_stat ledtrig-pattern sensorhub; do
-		load $m.ko
+		load $m.ko || rc=1
 	done
+	return $rc
 }
 
 # Everything already proved safe on this box, in the order it was proved. The TRYING/OK pair
@@ -100,13 +109,15 @@ load_good() {
 	echo "TRYING good-set : $(wc -l < $GOOD) modules" >> "$BISECT_LOG"
 	sync
 	echo "== vendor-good ($(wc -l < $GOOD) modules)"
+	rc=0
 	while read -r m; do
 		case "$m" in ''|\#*) continue ;; esac
-		load "$m"
+		load "$m" || rc=1
 	done < "$GOOD"
 	sleep 15
 	echo "OK good-set" >> "$BISECT_LOG"
 	sync
+	return $rc
 }
 
 # verdict_of_previous_boot: a boot that died while loading left TRYING with no verdict behind it.
@@ -195,9 +206,11 @@ case "$1" in
 probe)
 	shift
 	[ $# -gt 0 ] || { echo "usage: vendor-modules probe MOD.ko ..."; exit 1; }
-	for m in "$@"; do load "$m"; done
+	rc=0
+	for m in "$@"; do load "$m" || rc=1; done
+	exit $rc
 	;;
-bisect) bisect ;;
+bisect) bisect; exit $? ;;
 status)
 	echo "groups(default)=$GROUPS"
 	echo "--- loaded from our stage dir"
@@ -208,14 +221,16 @@ status)
 	[ -f "$GOOD" ] && { echo "--- vendor-good"; sed 's/^/  /' "$GOOD"; }
 	[ -f "$BISECT_BAD" ] && { echo "--- vendor-bad"; sed 's/^/  /' "$BISECT_BAD"; }
 	[ -f "$BISECT_LOG" ] && { echo "--- bisect log (tail)"; tail -12 "$BISECT_LOG" | sed 's/^/  /'; }
+	exit 0
 	;;
 '')
+	rc=0
 	for g in $GROUPS; do
 		case "$g" in
-		crypto) group_crypto ;;
-		usbnet) group_usbnet ;;
-		misc) group_misc ;;
-		*) echo "unknown group $g" ;;
+		crypto) group_crypto || rc=1 ;;
+		usbnet) group_usbnet || rc=1 ;;
+		misc) group_misc || rc=1 ;;
+		*) echo "unknown group $g"; rc=1 ;;
 		esac
 	done
 	# Judge the previous boot before loading the good set again: bisect_verdict used to run only
@@ -224,7 +239,15 @@ status)
 	# log lines before this boot's marker, and load_good writes that marker, so a second default
 	# run in the same boot cannot judge (or drop) anything twice.
 	bisect_verdict
-	load_good
+	load_good || rc=1
+	# The touchscreen loads by default (owner decision 2026-12-13; the
+	# digitizer on this unit was reported misbehaving, which is why it
+	# used to be opt-in -- see touch-ctl). `touch-ctl off` writes off
+	# to the flag and keeps it off across boots. Default branch only:
+	# status/probe/bisect are read-only or diagnostic and must not
+	# load touch as a side effect.
+	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on || rc=1
+	exit $rc
 	;;
 *)
 	echo "usage: vendor-modules [probe MOD.ko ...|bisect|status]"
@@ -232,8 +255,3 @@ status)
 	;;
 esac
 
-# The touchscreen loads by default (owner decision 2026-12-13; the digitizer on this unit was
-# reported misbehaving, which is why it used to be opt-in -- see touch-ctl). `touch-ctl off`
-# writes off to the flag and keeps it off across boots.
-[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on
-true

@@ -1,5 +1,6 @@
 # vendored 2026-12-12 from 217heidai/e5-linux boot/part-prepare.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
 # Local divergence 2026-12-14 (review 13): power-loss resume below -- upstream re-sync must carry it or the fix is lost.
+# Local divergence 2026-12-14 (review 22): format gate right after field validation -- same re-sync rule.
 # Destructive first stage, activated by a device-bound boot command line.
 # Userdata is never read/mounted. The stock recovery owns formatting/encryption.
 part_prepare() {
@@ -36,6 +37,12 @@ EOF
         case "$actual" in ''|0*|*[!0-9]*) part_reject ;; esac
         [ "${#actual}" -le 12 ] || part_reject
     done
+    # Format gate: leave now, before any field is used as a device name or in
+    # arithmetic. Continuing past a reject fed malformed fields to $((...)) and
+    # /sys paths; an arithmetic expansion error can exit this shell -- PID 1 --
+    # instead of falling through to the normal (Android) boot path. return 0:
+    # a rejected request is not a failure of this boot (see part_reject above).
+    [ -z "$part_rejected" ] || return 0
     actual=$(e5_storage_parent "$node") || part_reject
     dev=/dev/$node disk=/dev/$actual
     [ -b "$dev" ] && [ -b "$disk" ] && [ -b "$misc" ] || part_reject

@@ -60,15 +60,49 @@ bearer_prefix() {
 }
 
 # in_prefix ADDR STEM: ADDR is a plain IPv6 address (hex digits and colons only, so nothing ip could
-# read as an option or a second argument) that starts with STEM: (inside the /64), and is not the
-# subnet-router anycast STEM::.
+# read as an option or a second argument) inside the /64 STEM names, and is not the subnet-router
+# anycast address. Compared numerically on the first 64 bits, not as a string: `ip` prints the
+# compressed form (2408:8207::1234, leading zeros dropped) while STEM is four plain hextets, so a
+# string prefix test missed exactly the host routes this exists to remove.
 in_prefix() {
-    case $1 in
-        ''|-*|*[!0-9a-f:]*) return 1 ;;
-        "$2::") return 1 ;;
-        "$2:"*) return 0 ;;
-    esac
-    return 1
+    case $1 in ''|-*|*[!0-9a-fA-F:]*) return 1 ;; esac
+    awk -v addr="$1" -v stem="$2" '
+        function hex(s,   v, i, c) {
+            if (s == "" || length(s) > 4) return -1
+            v = 0
+            for (i = 1; i <= length(s); i++) {
+                c = index("0123456789abcdef", tolower(substr(s, i, 1)))
+                if (c == 0) return -1
+                v = v * 16 + c - 1
+            }
+            return v
+        }
+        BEGIN {
+            ns = split(stem, sp, ":")
+            if (ns != 4) exit 1
+            for (i = 1; i <= 4; i++) { sv[i] = hex(sp[i]); if (sv[i] < 0) exit 1 }
+            # expand ADDR to 8 hextets, honouring one "::"
+            dc = index(addr, "::")
+            if (dc > 0) {
+                head = substr(addr, 1, dc - 1); tail = substr(addr, dc + 2)
+                if (index(tail, "::") > 0) exit 1
+                nh = (head == "") ? 0 : split(head, hp, ":")
+                nt = (tail == "") ? 0 : split(tail, tp, ":")
+                if (nh + nt > 7) exit 1
+                n = 0
+                for (i = 1; i <= nh; i++) av[++n] = hex(hp[i])
+                for (i = nh + nt; i < 8; i++) av[++n] = 0
+                for (i = 1; i <= nt; i++) av[++n] = hex(tp[i])
+            } else {
+                n = split(addr, hp, ":")
+                if (n != 8) exit 1
+                for (i = 1; i <= 8; i++) av[i] = hex(hp[i])
+            }
+            for (i = 1; i <= 8; i++) if (av[i] < 0) exit 1
+            for (i = 1; i <= 4; i++) if (av[i] != sv[i]) exit 1
+            if (av[5] == 0 && av[6] == 0 && av[7] == 0 && av[8] == 0) exit 1
+            exit 0
+        }'
 }
 
 # Below the RA route's 256 (see above). Before upstream's review this was 1024, which lost to the RA

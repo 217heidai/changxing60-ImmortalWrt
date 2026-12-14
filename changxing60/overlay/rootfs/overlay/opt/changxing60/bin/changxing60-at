@@ -121,8 +121,19 @@ if [ -p "$DIR/cmd" ]; then
     held=0
     case ${CHANGXING60_AT_LOCK_HELD:-} in
         ''|*[!0-9]*) ;;
-        *) [ "$(cat "$lock" 2>/dev/null)" = "$CHANGXING60_AT_LOCK_HELD" ] && kill -0 "$CHANGXING60_AT_LOCK_HELD" 2>/dev/null &&
-               held=1 ;;
+        *) if [ "$(cat "$lock" 2>/dev/null)" = "$CHANGXING60_AT_LOCK_HELD" ] &&
+              kill -0 "$CHANGXING60_AT_LOCK_HELD" 2>/dev/null; then
+               # Named in the file is not holding it: a holder that already
+               # unlocked (or a reused pid) leaves its number behind, and
+               # borrowing then runs unlocked beside the real holder. The
+               # holder keeps fd 8 on $lock for the whole transaction, so
+               # require that descriptor to still be open in that process.
+               for _fd in "/proc/$CHANGXING60_AT_LOCK_HELD/fd/"*; do
+                   case $(readlink "$_fd" 2>/dev/null) in
+                       "$lock"|*/"$lock") held=1; break ;;
+                   esac
+               done
+           fi ;;
     esac
     # The wait is in seconds of the clock, not in rounds: a round is meant to be 0.1 s, but where no sleep takes a
     # fraction each one is a whole second, and the 90 s wait became 900 s (kanoqwq/mu300-linux@25f8d0c)
@@ -151,9 +162,18 @@ if [ -p "$DIR/cmd" ]; then
             due=$(cat "$lock.until" 2>/dev/null || true)
             case $due in ''|*[!0-9]*) ;; *)
                 if [ -n "$owner" ] && [ "$(date +%s)" -gt "$due" ] &&
-                   { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-at; then
-                    echo "changxing60-at: pid $owner held the AT lock past its own deadline; ending it" >&2
-                    kill -9 "$owner" 2>/dev/null
+                   { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -qE 'changxing60-at( |$)'; then
+                    # Re-read at the last moment: the holder may have
+                    # finished and a new one taken the lock (or the pid
+                    # been reused) since the reads above -- only kill
+                    # the exact owner/deadline pair first observed.
+                    owner2=$(cat "$lock" 2>/dev/null || true)
+                    due2=$(cat "$lock.until" 2>/dev/null || true)
+                    if [ "$owner2" = "$owner" ] && [ "$due2" = "$due" ] &&
+                       { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -qE 'changxing60-at( |$)'; then
+                        echo "changxing60-at: pid $owner held the AT lock past its own deadline; ending it" >&2
+                        kill -9 "$owner" 2>/dev/null
+                    fi
                 fi ;;
             esac
             [ "$(date +%s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
@@ -164,7 +184,7 @@ if [ -p "$DIR/cmd" ]; then
         # the deadline note goes while the flock is still held (the EXIT trap runs before the descriptor
         # closes), so it can never delete the next holder's; the lock file itself stays -- unlinking an
         # flock file would let two holders lock two different inodes under one name
-        trap 'rm -f "$lock.until" 2>/dev/null' EXIT
+        trap '[ "$(cat "$lock" 2>/dev/null)" = $$ ] && : > "$lock" 2>/dev/null; rm -f "$lock.until" 2>/dev/null' EXIT
     fi
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -173,7 +193,7 @@ if [ -p "$DIR/cmd" ]; then
     answer=$DIR/answer.$$
     rm -f "$answer" "$answer.part"
     if [ "$held" = 0 ]; then
-        trap 'rm -f "$lock.until" "$answer" "$answer.part" 2>/dev/null' EXIT
+        trap '[ "$(cat "$lock" 2>/dev/null)" = $$ ] && : > "$lock" 2>/dev/null; rm -f "$lock.until" "$answer" "$answer.part" 2>/dev/null' EXIT
     else
         trap 'rm -f "$answer" "$answer.part" 2>/dev/null' EXIT   # the lock is the caller's
     fi

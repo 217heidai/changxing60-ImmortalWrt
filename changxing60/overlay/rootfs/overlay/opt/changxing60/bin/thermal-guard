@@ -1,54 +1,107 @@
 #!/bin/sh
 # Thermal safety for kernels without SoC trip points (mainline: the stock DT only has trips on the vendor virtual
-# zone). Reads the hottest on-die sensor every 5 s: above HOT caps every cpufreq policy one step lower, below COOL
-# lifts the cap one step, above CRIT powers off. The 5.4 vendor kernel throttles itself, so this exits there.
+# zone). Reads the hottest CPU sensor every 5 s: above HOT caps every cpufreq policy one step lower, below COOL
+# lifts the cap one step, above CRIT powers off. The 5.4 vendor kernel throttles itself, so this exits there --
+# but only a CPU zone's trip proves that: the vendor virtual zone carries trips of its own while the CPU zones
+# have none, and exiting on those left the CPU unguarded. The virtual zone's temperature is likewise not a
+# CPU temperature, so it never feeds the hottest reading either.
 HOT=${CHANGXING60_THERMAL_HOT:-85000}
 COOL=${CHANGXING60_THERMAL_COOL:-75000}
 CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
 
+zone_type() { cat "$1/type" 2>/dev/null; }
+is_cpu_zone() { case $(zone_type "$1") in *[Cc][Pp][Uu]*|*cluster*|*core*) return 0 ;; *) return 1 ;; esac; }
+is_virtual_zone() { case $(zone_type "$1") in *virtual*) return 0 ;; *) return 1 ;; esac; }
+
 for z in /sys/class/thermal/thermal_zone*; do
-    [ -e "$z/trip_point_0_temp" ] && { echo "kernel thermal trips present, nothing to do"; exit 0; }
+    [ -d "$z" ] || continue
+    is_cpu_zone "$z" && [ -e "$z/trip_point_0_temp" ] &&
+        { echo "kernel CPU thermal trips present, nothing to do"; exit 0; }
 done
 
+# hottest: the hottest CPU-zone reading, or empty when nothing readable.
+# Zones with no CPU type at all (naming we do not know) fall back to every
+# non-virtual zone; a virtual zone is never believed.
 hottest() {
-    local max=0 t
-    for z in /sys/class/thermal/thermal_zone*/temp; do
-        read -r t < "$z" 2>/dev/null || continue
-        [ "$t" -gt "$max" ] 2>/dev/null && max=$t
+    local max= t z pass
+    for pass in cpu any; do
+        max=
+        for z in /sys/class/thermal/thermal_zone*; do
+            [ -d "$z" ] || continue
+            if [ "$pass" = cpu ]; then is_cpu_zone "$z" || continue
+            else is_virtual_zone "$z" && continue; fi
+            read -r t < "$z/temp" 2>/dev/null || continue
+            case $t in ''|*[!0-9-]*) continue ;; esac
+            [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
+        done
+        [ -n "$max" ] && { echo "$max"; return 0; }
     done
-    echo "$max"
+    return 1
 }
 
-# step POLICY DIR (-1 lower, +1 higher): move scaling_max_freq to the neighbouring available frequency
+# step POLICY DIR (-1 lower, +1 higher): move scaling_max_freq to the neighbouring available frequency.
+# Raising only ever undoes a cap this guard itself set (tracked per policy in
+# cap_<policy>): a limit the user set by hand is never raised past, and a
+# policy we never capped is left alone.
 step() {
-    local p=$1 dir=$2 cur prev= f next=
-    read -r cur < "$p/scaling_max_freq"
-    for f in $(tr ' ' '\n' < "$p/scaling_available_frequencies" | sort -n); do
+    local p=$1 dir=$2 cur prev= f next= name ours ceil
+    name=$(basename "$p" | tr -c 'A-Za-z0-9_' '_')
+    eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
+    read -r cur < "$p/scaling_max_freq" 2>/dev/null || return 0
+    if [ "$dir" -gt 0 ]; then
+        # only raise what we lowered, and only while it is still our value
+        [ -n "$ours" ] && [ "$cur" = "$ours" ] || return 0
+    fi
+    for f in $(tr ' ' '\n' < "$p/scaling_available_frequencies" 2>/dev/null | sort -n); do
         if [ "$dir" -lt 0 ]; then
             [ "$f" -lt "$cur" ] && next=$f
         elif [ -z "$next" ] && [ "$f" -gt "$cur" ]; then
             next=$f
         fi
     done
-    [ -n "$next" ] && echo "$next" > "$p/scaling_max_freq"
+    [ -n "$next" ] || return 0
+    # never raise past the limit that was there before we first lowered it
+    if [ "$dir" -gt 0 ] && [ -n "$ceil" ] && [ "$next" -gt "$ceil" ]; then
+        next=$ceil
+        [ "$next" -gt "$cur" ] || return 0
+    fi
+    if echo "$next" > "$p/scaling_max_freq" 2>/dev/null; then
+        if [ "$dir" -lt 0 ] && [ -z "$ceil" ]; then eval "ceil_$name=$cur"; fi
+        eval "cap_$name=$next"
+        if [ "$dir" -gt 0 ] && [ "$next" = "$ceil" ]; then
+            eval "cap_$name="; eval "ceil_$name="
+        fi
+    fi
 }
 
-crit_n=0; hot_n=0
+crit_n=0; hot_n=0; state=
 while :; do
-    t=$(hottest)
+    t=$(hottest) || t=
+    if [ -z "$t" ]; then
+        # no reading is not a cool reading: never raise frequencies on it
+        [ "$state" = noread ] || logger -t thermal-guard "no CPU temperature reading; holding cpufreq limits"
+        state=noread; crit_n=0; hot_n=0
+        sleep 5
+        continue
+    fi
     # one spiky/garbage sample must not power off or cap: require repeats
     if [ "$t" -ge "$CRIT" ]; then crit_n=$((crit_n+1)); else crit_n=0; fi
     if [ "$t" -ge "$HOT" ]; then hot_n=$((hot_n+1)); else hot_n=0; fi
     if [ "$crit_n" -ge 3 ]; then
         logger -t thermal-guard "critical temperature ${t} mC x$crit_n, powering off"
         poweroff
+        state=crit
     elif [ "$hot_n" -ge 2 ]; then
-        for p in /sys/devices/system/cpu/cpufreq/policy*; do step "$p" -1; done
-        logger -t thermal-guard "hot (${t} mC): lowered cpufreq limits"
+        for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$p" ] && step "$p" -1; done
+        # log the transition, not every 5 s tick of a long hot spell
+        [ "$state" = hot ] || logger -t thermal-guard "hot (${t} mC): lowering cpufreq limits"
+        state=hot
     elif [ "$t" -le "$COOL" ]; then
-        for p in /sys/devices/system/cpu/cpufreq/policy*; do
-            [ "$(cat $p/scaling_max_freq)" -lt "$(cat $p/cpuinfo_max_freq)" ] && step "$p" 1
-        done
+        for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$p" ] && step "$p" 1; done
+        [ "$state" = cool ] || logger -t thermal-guard "cool (${t} mC): restoring cpufreq limits"
+        state=cool
+    else
+        state=warm
     fi
     sleep 5
 done

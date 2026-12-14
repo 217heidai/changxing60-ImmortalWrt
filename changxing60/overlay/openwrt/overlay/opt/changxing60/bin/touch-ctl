@@ -51,7 +51,11 @@ on)
 			fail=1
 		fi
 	done
-	sleep 1
+	# the input device can take a few seconds to register after insmod
+	for n in 1 2 3 4 5; do
+		grep -qi 'axs_ts\|axs15205' /proc/bus/input/devices 2>/dev/null && break
+		sleep 1
+	done
 	if grep -qi 'axs_ts\|axs15205' /proc/bus/input/devices 2>/dev/null; then
 		echo "ok: touch controller is on the input layer"
 		grep -i -A4 'axs_ts' /proc/bus/input/devices | grep -E 'Name|Handlers'
@@ -65,6 +69,10 @@ on)
 	;;
 off)
 	fail=0
+	# flag first: even if an rmmod below fails (module busy), touch must
+	# stay off at the next boot -- that is what the user just asked for
+	mkdir -p /etc/changxing60
+	echo off > $FLAG
 	# reverse order: the framework releases the bus before the bus goes away (no tac: busybox
 	# builds differ in whether they ship it, this does not)
 	rev=
@@ -74,11 +82,7 @@ off)
 		rmmod "$m" 2>/tmp/changxing60-touch-$m.err && echo "unloaded $m" || \
 			{ echo "FAILED to unload $m: $(cat /tmp/changxing60-touch-$m.err)"; fail=1; }
 	done
-	if [ "$fail" = 0 ]; then
-		mkdir -p /etc/changxing60
-		echo off > $FLAG
-		echo "touch off (flag=off, stays off at boot)"
-	fi
+	[ "$fail" = 0 ] && echo "touch off (flag=off, stays off at boot)"
 	exit $fail
 	;;
 status)

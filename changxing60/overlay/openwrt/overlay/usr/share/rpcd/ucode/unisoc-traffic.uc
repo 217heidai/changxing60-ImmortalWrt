@@ -28,13 +28,11 @@ function read_json(path) {
 
 function wan_device() {
 	let c = cursor();
-	let dev = c.get('unisoc_modem', 'main', 'data_device') || '';
-	if (dev != '' && fs.stat('/sys/class/net/' + dev))
-		return dev;
-	for (let d in ['sipa_eth0', 'usb0', 'wwan0', 'rmnet0'])
-		if (fs.stat('/sys/class/net/' + d))
-			return d;
-	return dev || 'sipa_eth0';
+	let dev = c.get('unisoc_modem', 'main', 'data_device') || 'sipa_eth0';
+	// No fallback list: usb0 is the LAN gadget here, and booking its (or
+	// any other device's) counters as WAN traffic corrupts the ledger.
+	// Device absent -> null, and the round does not sample at all.
+	return fs.stat('/sys/class/net/' + dev) ? dev : null;
 }
 
 function counters(dev) {
@@ -61,13 +59,20 @@ function load_state() {
 // name is unique per write: a fixed '<path>.tmp' lets two writers (the
 // lock holder and a round that stole its stale lock) interleave into
 // one tmp file and rename a torn mix over the ledger.
-let tmp_seq = 0;
 function write_atomic(path, data) {
-	let tmp = path + '.tmp.' + time() + '.' + (tmp_seq++) + '.' + length(data);
+	// mkdtemp is the only creator of the name, so two writers in the same
+	// second (the lock holder and a round that stole its stale lock) can
+	// never share a tmp file -- time+sequence collided across processes.
+	let dir = fs.mkdtemp(fs.dirname(path) + '/.unisoc-traffic-XXXXXX');
+	if (dir == null)
+		return false;
+	let tmp = dir + '/state';
 	let f = fs.open(tmp, 'w');
-	if (f == null || f.write(data) == null) {
+	// a short write (full flash) is a torn ledger, not a save
+	if (f == null || f.write(data) != length(data)) {
 		if (f) f.close();
 		fs.unlink(tmp);
+		fs.rmdir(dir);
 		return false;
 	}
 	// Flush to flash before the rename, or a power cut can rename a name
@@ -76,18 +81,27 @@ function write_atomic(path, data) {
 	f.close();
 	if (!fs.rename(tmp, path)) {
 		fs.unlink(tmp);
+		fs.rmdir(dir);
 		return false;
 	}
+	fs.rmdir(dir);
 	return true;
 }
 
 function save_state(st, force) {
+	// Stolen-lock guard: a round that ran past the 10 s stale limit may
+	// have lost the lock to a newer round; saving now would overwrite
+	// its ledger with this round's older one. Recheck the token before
+	// each write, not just at release.
+	if (!lock_mine())
+		return;
 	write_atomic(RUN_STATE, sprintf('%J', st));
 	let etc = fs.stat(ETC_STATE);
 	if (force || !etc || time() - etc.mtime >= 600) {
 		fs.mkdir('/etc/unisoc-modem', 0o755);
 		fs.mkdir('/etc/unisoc-modem/traffic', 0o755);
-		write_atomic(ETC_STATE, sprintf('%J', st));
+		if (lock_mine())
+			write_atomic(ETC_STATE, sprintf('%J', st));
 	}
 }
 
@@ -97,12 +111,22 @@ function save_state(st, force) {
 // older than 10 s is a crashed holder and is stolen.
 const LOCKDIR = '/run/unisoc-traffic.lockdir';
 let lock_token = null;
+function unique_token() {
+	let d = fs.mkdtemp('/run/.unisoc-traffic-tok-XXXXXX');
+	if (d == null)
+		return sprintf('%d', time());
+	fs.rmdir(d);
+	return d;
+}
+function lock_mine() {
+	return lock_token != null && fs.readfile(LOCKDIR + '/token') == lock_token;
+}
 function lock_acquire() {
 	for (let i = 0; i < 50; i++) {
 		if (fs.mkdir(LOCKDIR, 0o755)) {
 			// Owner token: a holder whose lock was stolen as stale must
 			// not release the thief's lock on its way out.
-			lock_token = sprintf('%d.%d', time(), tmp_seq++);
+			lock_token = unique_token();
 			fs.writefile(LOCKDIR + '/token', lock_token);
 			return true;
 		}
@@ -142,7 +166,7 @@ function sample() {
 function sample_locked(may_save) {
 	let st = load_state();
 	let dev = wan_device();
-	let cur = counters(dev);
+	let cur = dev ? counters(dev) : null;
 	let now = localtime(time());
 	let day = sprintf('%04d-%02d-%02d', now.year, now.mon, now.mday);
 	let mon = sprintf('%04d-%02d', now.year, now.mon);

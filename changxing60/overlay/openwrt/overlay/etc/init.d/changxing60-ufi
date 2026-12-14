@@ -19,17 +19,31 @@ start() {
     # longer than the old 120 s cap. If it never answers, skip replay
     # entirely -- no done marker, so the next boot retries.
     (
-        i=0
-        while [ "$i" -lt 240 ]; do
+        # One waiter at a time: a second start (service restarted, boot
+        # race) must not queue a second replay behind the first.
+        exec 9>>/run/changxing60-ufi.lock
+        flock -n 9 || exit 0
+        # Epoch deadline, not a round count: each probe can itself wait
+        # (AT lock + answer budget), so counting rounds at 2 s apiece
+        # stretched the 240 s cap without bound. The probe gets a small
+        # lock-wait/budget of its own for the same reason -- the defaults
+        # (90 s lock wait, T+31 budget) are for real commands, not a
+        # readiness check retried every 2 s.
+        deadline=$(( $(date +%s) + 240 ))
+        while [ "$(date +%s)" -lt "$deadline" ]; do
             owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)
             if [ -n "$owner" ] && [ -d "/proc/$owner" ] && [ -p /run/changxing60-at/cmd ] &&
                { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd &&
-               /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
-                /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1
+               CHANGXING60_AT_LOCK_WAIT=2 CHANGXING60_AT_BUDGET=6 \
+                   /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
+                [ "$(date +%s)" -lt "$deadline" ] || exit 0
+                /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
                 exit 0
             fi
-            i=$((i + 2))
-            sleep 2
+            left=$((deadline - $(date +%s)))
+            [ "$left" -gt 0 ] || break
+            [ "$left" -gt 2 ] && left=2
+            sleep "$left"
         done
     ) &
 }

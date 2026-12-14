@@ -17,20 +17,20 @@
 # retry does not reset values the owner may have set in the meantime (APN, hostname, LAN address,
 # hotspot.conf).
 fail=0
-touch /etc/config/network /etc/config/system
+touch /etc/config/network /etc/config/system || fail=1
 uci -q show network.lan >/dev/null 2>&1 || {
-	uci -q set network.brlan=device
-	uci -q set network.brlan.name='br-lan'
-	uci -q set network.brlan.type='bridge'
-	uci -q set network.lan=interface
-	uci -q set network.lan.proto='static'
-	uci -q set network.lan.device='br-lan'
+	uci -q set network.brlan=device || fail=1
+	uci -q set network.brlan.name='br-lan' || fail=1
+	uci -q set network.brlan.type='bridge' || fail=1
+	uci -q set network.lan=interface || fail=1
+	uci -q set network.lan.proto='static' || fail=1
+	uci -q set network.lan.device='br-lan' || fail=1
 }
-uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/null
+uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/null || fail=1
 # Owner-visible values only when unset, so a retry after a partial first boot keeps theirs.
-[ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60'
-[ -n "$(uci -q get network.lan.ipaddr)" ] || uci -q set network.lan.ipaddr='192.168.9.1'
-[ -n "$(uci -q get network.lan.netmask)" ] || uci -q set network.lan.netmask='255.255.255.0'
+[ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60' || fail=1
+[ -n "$(uci -q get network.lan.ipaddr)" ] || uci -q set network.lan.ipaddr='192.168.9.1' || fail=1
+[ -n "$(uci -q get network.lan.netmask)" ] || uci -q set network.lan.netmask='255.255.255.0' || fail=1
 # Seed-only, like hostname/APN above: an upgrade re-running uci-defaults
 # must not reset owner timezone/description or a changed WAN protocol.
 [ -n "$(uci -q get system.@system[0].description)" ] || uci -q set system.@system[0].description='Changxing 60 (ZTE 7552N) - OpenWrt' || fail=1
@@ -39,16 +39,26 @@ uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/
 uci -q show network.wan >/dev/null 2>&1 || uci -q set network.wan=interface || fail=1
 [ -n "$(uci -q get network.wan.proto)" ] || uci -q set network.wan.proto='changxing60cell' || fail=1
 # apn='' only seeds a fresh wan; never clear one the owner (or install.conf below) already set.
-uci -q get network.wan.apn >/dev/null 2>&1 || uci -q set network.wan.apn=''
+uci -q get network.wan.apn >/dev/null 2>&1 || uci -q set network.wan.apn='' || fail=1
 uci -q delete network.wan6 2>/dev/null || true
 # the armsr default bridges eth0; the changxing60 LAN bridge carries the USB gadget (Wi-Fi joins via wireless config)
-dev=$(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -1)
+# Virgin first boot seeds the bridge as the named section network.brlan (above), which the
+# anonymous-@device search below cannot see -- usb0 silently never joined br-lan there. Use
+# brlan directly when it is the br-lan device; the search stays for installs whose bridge is
+# an anonymous section. No bridge found at all is a failure, not a silent skip.
+if [ "$(uci -q get network.brlan.name)" = br-lan ]; then
+	dev=brlan
+else
+	dev=$(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -1)
+fi
 if [ -n "$dev" ]; then
 	# Ensure usb0 is a port without dropping owner-added bridge ports.
 	case " $(uci -q get network.$dev.ports) " in
 	*' usb0 '*) ;;
-	*) uci add_list network.$dev.ports='usb0' ;;
+	*) uci add_list network.$dev.ports='usb0' || fail=1 ;;
 	esac
+else
+	fail=1
 fi
 uci commit system || fail=1
 uci commit network || fail=1
@@ -74,7 +84,7 @@ if [ -f /etc/e5/install.conf ]; then
                 print v; exit
             }' /etc/e5/install.conf
     }
-    mkdir -p /etc/changxing60
+    mkdir -p /etc/changxing60 || fail=1
     ssid=$(e5conf E5_WIFI_SSID); psk=$(e5conf E5_WIFI_KEY); channel=$(e5conf E5_WIFI_CHANNEL)
     # Whitelists: SSID 1-32 bytes, PSK 8-63 printable ASCII (WPA), channel a plain number.
     # Anything else is dropped to empty and the wifi-config defaults take over, rather than
@@ -82,15 +92,22 @@ if [ -f /etc/e5/install.conf ]; then
     [ "${#ssid}" -ge 1 ] && [ "${#ssid}" -le 32 ] || ssid=
     case "$psk" in *[![:print:]]*) psk= ;; esac
     [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ] || psk=
-    case "$channel" in ''|*[!0-9]*) channel= ;; esac
-    # wifi-config defaults to 5g and rewrites a 2.4g channel to 36; carry
-    # the band across so a 2.4g choice in the installer stays 2.4g.
-    case "$channel" in '') band=5 ;; *) [ "$channel" -le 14 ] && band=2.4 || band=5 ;; esac
+    case "$channel" in ''|*[!0-9]*|????*) channel= ;; esac
+    # Only real channels: 1-14 (2.4g) or 36-165 (5g). Anything else (0, 15-35, 166+)
+    # drops to empty and the wifi-config default takes over. wifi-config defaults to
+    # 5g and rewrites a 2.4g channel to 36; carry the band across so a 2.4g choice in
+    # the installer stays 2.4g.
+    band=5
+    if [ -n "$channel" ]; then
+        if [ "$channel" -ge 1 ] && [ "$channel" -le 14 ]; then band=2.4
+        elif [ "$channel" -ge 36 ] && [ "$channel" -le 165 ]; then band=5
+        else channel=; fi
+    fi
     if [ ! -e /etc/changxing60/hotspot.conf ]; then
         # printf, not echo: echo may interpret backslash escapes in the values as new lines.
         printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
-            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/hotspot.conf
-        chmod 600 /etc/changxing60/hotspot.conf
+            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/hotspot.conf || fail=1
+        chmod 600 /etc/changxing60/hotspot.conf || fail=1
     fi
     apn=$(e5conf E5_APN)
     case "$apn" in *[!A-Za-z0-9._-]*) apn= ;; esac
@@ -99,10 +116,10 @@ if [ -f /etc/e5/install.conf ]; then
         { uci -q set network.wan.apn="$apn" && uci commit network || fail=1; }
 fi
 if [ "$(cat /etc/e5linux/default-boot 2>/dev/null)" = linux ]; then
-    mkdir -p /etc/changxing60
-    echo linux > /etc/changxing60/default-boot
+    mkdir -p /etc/changxing60 || fail=1
+    echo linux > /etc/changxing60/default-boot || fail=1
 fi
-rm -f /etc/e5/part-trial
+rm -f /etc/e5/part-trial || fail=1
 # br-lan is now the USB management link only; the hotspot moves to br-wifi/192.168.8.0/24 so the
 # device stops handing the PC on the other end of the cable a default route and a DNS server.
 # net-split holds the whole change (and the reason for it) and is idempotent, so an install made
@@ -119,7 +136,7 @@ sh /opt/changxing60/bin/net-split || {
 	logger -t changxing60-uci-defaults "net-split failed (rc=$?) -- the hotspot will have no firewall zone and no client will get an address; retrying next boot"
 	fail=1
 }
-grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh' >> /etc/inittab
+grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh' >> /etc/inittab || fail=1
 # SSH only on the USB management link: network.lan is br-lan/192.168.9.1 (set
 # above; net-split keeps it there and puts the hotspot on network.wifi), so
 # binding dropbear to lan keeps it off the hotspot and the cellular WAN while
@@ -127,7 +144,7 @@ grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh'
 # image any more; password auth on 192.168.9.1 is the way in until the owner
 # adds their own key. The base tarball ships /etc/config/dropbear with one
 # section; add it if a future base does not, same guard as network/system.
-uci -q show dropbear.@dropbear[0] >/dev/null 2>&1 || uci -q add dropbear dropbear >/dev/null
+uci -q show dropbear.@dropbear[0] >/dev/null 2>&1 || uci -q add dropbear dropbear >/dev/null || fail=1
 uci -q set dropbear.@dropbear[0].Interface='lan' || fail=1
 uci commit dropbear || fail=1
 # Non-zero keeps this script in uci-defaults for the next boot (see fail= at the top).

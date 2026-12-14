@@ -149,8 +149,12 @@ at_lock() {
     trap 'exit 143' TERM
 }
 at_unlock() {
-    # the deadline note goes while the flock is still held, so it cannot delete the next holder's;
-    # the lock file itself stays (unlinking an flock file splits the lock across two inodes)
+    # the deadline note and our pid go while the flock is still held, so
+    # they cannot delete the next holder's -- and a stale pid left in the
+    # file is what a later CHANGXING60_AT_LOCK_HELD check would borrow on.
+    # The lock file itself stays (unlinking an flock file splits the lock
+    # across two inodes); only its contents are cleared.
+    [ "$(cat "$ATDIR/lock" 2>/dev/null)" = $$ ] && : > "$ATDIR/lock" 2>/dev/null
     rm -f "$ATDIR/lock.until" 2>/dev/null
     flock -u 8 2>/dev/null; exec 8>&-
     unset CHANGXING60_AT_LOCK_HELD

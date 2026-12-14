@@ -31,16 +31,17 @@ case "${1:-} ${2:-}" in
             for rat in nr lte; do
                 case $rat in
                     nr)  fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.arfcn' 2>/dev/null)
-                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.pci' 2>/dev/null) ;;
+                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.pci' 2>/dev/null)
+                         pcmax=1007 ;;
                     lte) fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.lte.earfcn' 2>/dev/null)
-                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.lte.pci' 2>/dev/null) ;;
+                         pc=$(printf '%s' "$snap" | jsonfilter -e '@.serving.lte.pci' 2>/dev/null)
+                         pcmax=503 ;;
                 esac
-                case $fr in ''|*[!0-9]*) continue ;; esac
+                case $fr in ''|*[!0-9]*|????????*) continue ;; esac
                 [ "$fr" -gt 0 ] || continue
-                case $pc in ''|*[!0-9]*)
-                    printf '{"ok":0,"error":"Serving %s cell has no valid PCI"}\n' "$rat"
-                    exit 1 ;;
-                esac
+                # an unusable NR pci is not fatal: the LTE cell may be fine
+                case $pc in ''|*[!0-9]*|?????*) continue ;; esac
+                [ "$pc" -le "$pcmax" ] || continue
                 exec /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc"
             done
             printf '{"ok":0,"error":"No serving cell to lock to"}\n'

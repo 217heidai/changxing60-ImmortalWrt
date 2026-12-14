@@ -115,8 +115,11 @@ static int read_full(int fd, uint8_t *b, int n, int timeout_ms)
 	return got;
 }
 
-/* send one command and wait for its Command Complete; returns the status byte or -1 */
-static int hci_cmd(int fd, uint16_t op, const uint8_t *param, int len)
+/* send one command and wait for its Command Complete; returns the status byte or -1.
+ * ret_off: where the status sits in the return parameters (0 normally; the
+ * Marlin3 enable reply puts a 2-byte mode before it, so its status is at 2 --
+ * reading ev[3] there returns the mode's low byte, always 0, never a failure) */
+static int hci_cmd_off(int fd, uint16_t op, const uint8_t *param, int len, int ret_off)
 {
 	uint8_t pkt[260] = { 0x01, op & 0xff, op >> 8, len };
 	memcpy(pkt + 4, param, len);
@@ -128,11 +131,16 @@ static int hci_cmd(int fd, uint16_t op, const uint8_t *param, int len)
 		if (h[0] != 0x04) { hexdump("? skip", h, 1); continue; }
 		if (read_full(fd, h + 1, 2, 1000) < 0 || read_full(fd, ev, h[2], 1000) < 0) break;
 		hexdump(">", ev, h[2]);
-		if (h[1] == 0x0e && h[2] >= 4 && (ev[1] | ev[2] << 8) == op) return ev[3];
+		if (h[1] == 0x0e && h[2] >= 4 + ret_off && (ev[1] | ev[2] << 8) == op) return ev[3 + ret_off];
 		if (h[1] == 0x0f && h[2] >= 4 && (ev[2] | ev[3] << 8) == op && ev[0]) return ev[0];
 	}
 	fprintf(stderr, "no Command Complete for 0x%04x\n", op);
 	return -1;
+}
+
+static int hci_cmd(int fd, uint16_t op, const uint8_t *param, int len)
+{
+	return hci_cmd_off(fd, op, param, len, 0);
 }
 
 int main(int argc, char **argv)
@@ -183,9 +191,9 @@ int main(int argc, char **argv)
 	if ((st = hci_cmd(fd, 0xfca0, buf, n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
 	n = serialize(rf_fields, rv, buf);
 	if ((st = hci_cmd(fd, 0xfca2, buf, n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
-	/* the enable reply carries mode (2 bytes) before the status, so report it only */
-	st = hci_cmd(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3);
-	if (st < 0) { fprintf(stderr, "enable failed\n"); return 1; }
+	/* the enable reply carries mode (2 bytes) before the status */
+	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 2);
+	if (st != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
 	for (int i = 0; i < nextra; i++) {
 		uint8_t pb[255];
 		int pl = 0;

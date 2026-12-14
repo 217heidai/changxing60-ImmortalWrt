@@ -127,10 +127,12 @@ up_locked() {
     echo $$ > "$ATTACH_LOCK"
     # The dial itself is a radio state machine: hold the radio lock for the
     # whole attach, not just skip when a lock apply holds it (the check in
-    # watch() races the apply starting). A lock apply's SFUN restart ifups
-    # the WAN from inside the lock; that attach waits here until the apply
-    # releases, which is the point. Bounded: netifd retries a failed setup.
-    radio_acquire
+    # watch() races the apply starting). But wait only briefly for it: a
+    # lock apply's SFUN restart ifups the WAN from inside the lock and may
+    # itself wait for that attach, so an attach queueing the full 180 s
+    # behind the apply deadlocks the pair until the timeout. Fail fast
+    # instead -- netifd retries the setup, by when the apply has released.
+    radio_acquire "${CHANGXING60_RADIO_LOCK_WAIT:-10}"
     up "$@"
 }
 
@@ -330,6 +332,25 @@ cp_state() {
 }
 
 cp_reset() {
+    # Hold the radio lock for the whole restart: checking radio_busy once
+    # and then spending ~90 s stopping/starting the CP left a window in
+    # which a lock apply could start its SFUN dance on a modem being
+    # restarted under it. A holder past the stale limit (radio_busy_fresh)
+    # does not veto: that is the hung apply this path exists to outlast.
+    local _own=0 _rc
+    if [ "${RADIO_HELD:-0}" != 1 ]; then
+        if radio_try_acquire; then _own=1
+        elif radio_busy_fresh; then
+            note "cp-reset refused: radio lock held (apply/dial in progress)"
+            echo "cp-reset: radio lock held, refusing" >&2
+            return 1
+        fi
+    fi
+    cp_reset_locked; _rc=$?
+    [ "$_own" = 1 ] && radio_release
+    return $_rc
+}
+cp_reset_locked() {
     local cp_out cp_rc state0 state1 state2
     [ "${CHANGXING60_CP_RESET:-1}" = 1 ] || return 1
     [ -x "$CP_TOOL" ] || { note "cp-reset refused: $CP_TOOL is not executable"; echo "cp-reset: $CP_TOOL missing" >&2; return 1; }
@@ -431,7 +452,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     # owner-requested down, must never be escalated into a CP restart or
     # reboot -- the holder is mid-state-machine and will finish or time out.
     [ -e /run/changxing60-mobile-data-down ] && return 0
-    radio_busy && return 0
+    radio_busy_fresh && return 0
     read -r now _ < /proc/uptime 2>/dev/null || return 0
     now=${now%.*}
     age=$((now - $1))
@@ -440,6 +461,15 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     # arrives here as $2 = the time that attach began, so this does not mute the wedged-pending case.)
     [ $((now - $2)) -ge 60 ] || return 0
     [ -e "$REBOOT_MARK" ] && return 0   # once per boot
+    # Take the radio lock for the whole escalation (CP restart, then the
+    # reboot decision), not just check it once at the top: the CP restart
+    # alone takes ~90 s, and an apply starting inside that window was
+    # then rebooted mid-state-machine. If a fresh holder beat us to it,
+    # abandon this round; a stale holder (past the hold limit) does not
+    # veto -- proceed without the lock rather than never reboot.
+    local _own=0
+    if radio_try_acquire; then _own=1
+    elif radio_busy_fresh; then return 0; fi
 
     # Before giving up on this boot, spend the one repair that is stronger than re-attaching:
     # restart the CP. It re-creates the modem stack the wedge lives in, and the dry run showed
@@ -452,7 +482,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
         touch "$CP_MARK"
         note "call unusable for ${age}s, repairs not helping: restarting the CP"
         echo "call unusable for ${age}s, repairs not helping: restarting the CP" >&2
-        cp_reset && return 0            # it worked; watch() sees the call back on the next tick
+        if cp_reset; then [ "$_own" = 1 ] && radio_release; return 0; fi  # worked; watch() sees the call back
     elif [ -e "$CP_MARK" ]; then
         cp_tried=1
     fi
@@ -465,7 +495,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     if [ "$cp_tried" -eq 1 ] && [ "$st" -eq 2 ]; then
         st=1
     fi
-    [ "$st" -eq 1 ] || return 0         # it answered (0), or it must not be asked (2)
+    if [ "$st" -ne 1 ]; then [ "$_own" = 1 ] && radio_release; return 0; fi  # answered (0), or must not be asked (2)
     echo "call unusable for ${age}s, repairs not helping and no answer to AT: rebooting" >&2
     note "call unusable for ${age}s, repairs not helping and no answer to AT (at_state=$st, cp_restart_spent=$cp_tried): rebooting"
     touch "$REBOOT_MARK"
@@ -473,6 +503,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     sleep 1
     # CHANGXING60_REBOOT_CMD is a test seam: it lets the decision be exercised without restarting the box.
     ${CHANGXING60_REBOOT_CMD:-reboot}
+    [ "$_own" = 1 ] && radio_release
 }
 
 # The modem firmware occasionally resets itself (modem_control reloads it); it comes back with the radio off and
@@ -617,18 +648,48 @@ status() {
 # flock is per open-file-description, so a nested dial would wait on its
 # own parent until the timeout.
 RADIO_LOCK=${CHANGXING60_RADIO_LOCK:-/run/changxing60-radio.lock}
+# A holder stamps "pid epoch" into the lock file. radio_busy stays the
+# plain truth (held or not, for the panel/watch repair skip), while
+# radio_busy_fresh is the watchdog's veto: a holder past
+# CHANGXING60_RADIO_LOCK_MAX seconds is a hung apply, and vetoing on it
+# for ever meant the watchdog could never reboot past it. No readable
+# stamp counts as fresh -- never reboot on a guess.
+RADIO_HELD=0
+radio_stamp() { printf '%s %s\n' "$$" "$(date +%s)" > "$RADIO_LOCK" 2>/dev/null || true; }
 radio_busy() {  # true when a live process holds the radio lock
     command -v flock >/dev/null 2>&1 || return 1
     ! ( exec 9>>"$RADIO_LOCK" && flock -n 9 ) 2>/dev/null
 }
-radio_acquire() {  # hold the radio lock on fd 9 until this process exits
+radio_busy_fresh() {  # held, and not held past the stale limit
+    radio_busy || return 1
+    local _pid _since
+    read -r _pid _since < "$RADIO_LOCK" 2>/dev/null || return 0
+    case ${_since:-} in ''|*[!0-9]*) return 0 ;; esac
+    [ $(( $(date +%s) - _since )) -le "${CHANGXING60_RADIO_LOCK_MAX:-900}" ]
+}
+radio_try_acquire() {  # non-blocking; 0 = held by us now (or no flock)
+    [ "${MU300_RADIO_LOCKED:-}" = 1 ] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 9>>"$RADIO_LOCK" 2>/dev/null || return 1
+    flock -n 9 || { exec 9>&-; return 1; }
+    RADIO_HELD=1
+    radio_stamp
+}
+radio_release() {
+    [ "${RADIO_HELD:-0}" = 1 ] || return 0
+    RADIO_HELD=0
+    flock -u 9 2>/dev/null; exec 9>&-
+}
+radio_acquire() {  # radio_acquire [WAIT]: hold the radio lock on fd 9 until exit
     [ "${MU300_RADIO_LOCKED:-}" = 1 ] && return 0
     command -v flock >/dev/null 2>&1 || return 0
     exec 9>>"$RADIO_LOCK"
-    if ! flock -w "${CHANGXING60_RADIO_LOCK_WAIT:-180}" 9; then
+    if ! flock -w "${1:-${CHANGXING60_RADIO_LOCK_WAIT:-180}}" 9; then
         echo "mobile-data: radio lock busy, not dialling" >&2
         exit 75
     fi
+    RADIO_HELD=1
+    radio_stamp
 }
 radio_locked() {  # radio_locked CMD...
     [ $# -ge 1 ] || { echo "usage: $0 radio-locked CMD..." >&2; exit 2; }
@@ -638,6 +699,7 @@ radio_locked() {  # radio_locked CMD...
         echo "mobile-data: radio lock busy, command not run" >&2
         exit 75
     fi
+    radio_stamp
     MU300_RADIO_LOCKED=1 "$@"
 }
 

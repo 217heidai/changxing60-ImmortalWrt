@@ -55,6 +55,15 @@ die() { echo "$PROG: $*" >&2; exit 1; }
 need_file() { [ -f "$1" ] || die "missing required file: $1"; }
 need_dir() { [ -d "$1" ] || die "missing required directory: $1"; }
 need_exec() { [ -x "$1" ] || die "not executable: $1"; }
+# Revision stamps, located from this script (changxing60/package.sh in the
+# repo), never from the cwd: a cwd guess silently stamped "unknown" when
+# the packager ran from anywhere but the repo root. Missing/empty is fatal.
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TOP=$(cd "$SCRIPT_DIR/.." && pwd)
+MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
+[ -n "$MU300_REV" ] || die "empty $TOP/mu300-rev.txt"
+E5_REV=$(cat "$SCRIPT_DIR/e5-rev.txt") || die "cannot read $SCRIPT_DIR/e5-rev.txt"
+[ -n "$E5_REV" ] || die "empty $SCRIPT_DIR/e5-rev.txt"
 
 KERNEL= MODULES= ROOTFS= BUSYBOX= DUMPS= PROFILE= INSTALLER_BUNDLE=
 MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
@@ -122,8 +131,7 @@ n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
-    REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
-    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${REV%"${REV#???????}"}"
+    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
 fi
 case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
 
@@ -137,6 +145,10 @@ done
 
 PKGNAME="changxing60-$VERSION"
 OUTDIR="$OUT/$VERSION"
+# A previous run's verified stamp must not survive this run: if anything
+# below fails, a stale BUILD-RUN.json would still claim state=verified
+# for a package this run never produced.
+rm -f "$OUTDIR/BUILD-RUN.json"
 WORK=$(mktemp -d)
 trap '$SUDO rm -rf "$WORK"' EXIT INT TERM
 STAGE="$WORK/pkg"
@@ -214,6 +226,40 @@ rm -f "$WORK/openwrt.ext4"
 # from $ROOT into DEST. Files already copied by an earlier call (tracked in
 # $seen) are skipped, so a second addon tar ships only what the first lacks.
 seen=""
+# resolve_in_root NAME: print NAME with every symlink component resolved
+# INSIDE $ROOT (an absolute target is rebased onto $ROOT, the way it will
+# resolve on the device). Plain [ -f ]/cp follow an absolute symlink to
+# the build host, so a rootfs entry pointing at /usr/lib/... shipped the
+# host file. A target escaping $ROOT (../ above the root) is fatal.
+resolve_in_root() {
+    python3 - "$ROOT" "$1" <<'PYEOF'
+import os, sys
+root, name = sys.argv[1], sys.argv[2]
+parts, resolved, hops = name.split('/'), [], 0
+while parts:
+    part = parts.pop(0)
+    if part in ('', '.'):
+        continue
+    if part == '..':
+        if not resolved:
+            sys.exit('symlink escapes rootfs: ' + name)
+        resolved.pop()
+        continue
+    cand = '/'.join(resolved + [part])
+    path = os.path.join(root, cand)
+    if os.path.islink(path):
+        hops += 1
+        if hops > 40:
+            sys.exit('symlink loop in rootfs: ' + name)
+        target = os.readlink(path)
+        if os.path.isabs(target):
+            resolved = []
+        parts = target.split('/') + parts
+    else:
+        resolved.append(part)
+print('/'.join(resolved))
+PYEOF
+}
 copy_closure() {
     dest=$1; shift
     pending="$*"
@@ -222,8 +268,9 @@ copy_closure() {
         for name in "$@"; do
             case " $seen " in *" $name "*) continue;; esac
             seen="$seen $name"
-            src="$ROOT/$name"
-            [ -f "$src" ] || die "copy_closure: $name not in rootfs"
+            resolved=$(resolve_in_root "$name") || die "copy_closure: $name does not resolve inside rootfs"
+            src="$ROOT/$resolved"
+            [ -f "$src" ] && [ ! -L "$src" ] || die "copy_closure: $name not in rootfs"
             # Must be an ARM64 ELF (musl), or the on-device tools cannot run:
             # ELF64 little-endian magic plus e_machine EM_AARCH64 (b7 00 at
             # offset 18); magic alone would pass an x86_64 ELF64 binary.
@@ -329,8 +376,6 @@ open(sys.argv[2], 'a').write('\n')
 PYEOF
 
 # --- RELEASE.json + BUILD.json + VERSION ---
-MU300_REV=$(cat mu300-rev.txt 2>/dev/null || echo unknown)
-E5_REV=$(cat changxing60/e5-rev.txt 2>/dev/null || echo unknown)
 EPOCH=$(date -u +%s)
 python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" <<'PYEOF'
 import hashlib, json, sys
@@ -363,6 +408,12 @@ PYEOF
 # path), and zip would store the link instead of the payload.
 links=$(find "$STAGE" -type l)
 [ -z "$links" ] || die "symlinks in package staging: $links"
+# Everything the installer executes by path must keep its exec bit through
+# staging; a 644 copy fails only on the device, mid-install.
+for f in "$STAGE/OpenWrt-Installer.py" "$STAGE/files/busybox" \
+    "$STAGE/files/e5-ufs-id" "$STAGE"/files/*.sh; do
+    [ -x "$f" ] || die "not executable in package staging: $f"
+done
 
 # --- SHA256SUMS: package-root-relative paths, every file except itself ---
 # openwrt-tools' inspect_package and flash.py's check_package both resolve

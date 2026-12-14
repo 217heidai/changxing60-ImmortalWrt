@@ -48,6 +48,13 @@ while IFS= read -r f; do
     /*|..|../*|*/..|*/../*)
       echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree)" >&2
       exit 1 ;;
+    # Whitespace (incl. a CRLF carriage return) or a glob character makes
+    # the entry name a path that does not exist: rm -rf silently deletes
+    # nothing and the still-present assert below checks the same wrong
+    # path, so the file the entry meant to drop ships.
+    *[[:space:]]*|*[*?]*|*'['*)
+      echo "DELETE-LIST REJECTED: $f (no whitespace or glob characters)" >&2
+      exit 1 ;;
   esac
 done < "$OVL/delete-list.txt"
 while IFS= read -r f; do
@@ -73,6 +80,17 @@ leftover=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -iname '*mu300*' 
 if [ -n "$leftover" ]; then
   echo "RESIDUAL mu300 FILES in the shipped overlays (delete-list.txt needs them):" >&2
   echo "$leftover" >&2
+  exit 1
+fi
+
+# 3c. No SSH authorized_keys ships (dropbear is password + LAN-only): a key
+# file in either shipped overlay -- ours or an upstream addition -- would
+# grant whoever holds that private key root on every device. build-rootfs.sh
+# re-checks the assembled image; this fails earlier, at overlay time.
+keys=$(find "$WORK/openwrt/overlay" "$WORK/rootfs/overlay" -name authorized_keys 2>/dev/null)
+if [ -n "$keys" ]; then
+  echo "AUTHORIZED_KEYS in the shipped overlays (none may ship):" >&2
+  echo "$keys" >&2
   exit 1
 fi
 

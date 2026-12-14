@@ -114,9 +114,9 @@ repair() {
 	echo $$ > "$WIFI_LOCK"
 	logger -t hotspot-watch "$1 -- restarting wifi (repair $((n + 1))/$MAX_REPAIR)"
 	echo $((n + 1)) > "$REPAIRS"
-	wifi down
+	wifi down 9<&-
 	sleep 2
-	wifi up
+	wifi up 9<&-
 	sleep 15
 	flock -u 9; exec 9>&-                        # released before the reboot decision below
 	why=$(radio_down)

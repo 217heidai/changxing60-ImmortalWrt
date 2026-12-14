@@ -54,7 +54,17 @@ say() { echo "changxing60-voiced: $*" | mask; }
 # can show and the buttons can end. So its absence is logged once per call and never treated as a failure.
 audio() {
     [ -x "$AUDIO" ] || return 0
-    "$AUDIO" "$1" >/dev/null 2>&1 || say "the audio hook refused to $1"
+    "$AUDIO" "$1" >/dev/null 2>&1 || { say "the audio hook refused to $1"; return 1; }
+}
+# audio_start: only success sets audio_on; a refusal is retried on later
+# polls (the AGDSP stack may still be loading), capped so a hook that
+# always refuses does not log once per poll for the whole call.
+audio_tries=0
+audio_start() {
+    [ "$audio_on" = 0 ] || return 0
+    [ "$audio_tries" -lt 10 ] || return 1
+    audio_tries=$((audio_tries + 1))
+    audio start && { audio_on=1; audio_tries=0; }
 }
 
 # urc_tail FILE MARKFILE: the lines added to FILE since the mark, then the mark is moved up. The mark lives in
@@ -147,6 +157,7 @@ finalize() {  # finalize: the call is over; write it down and go idle
     rm -f "$VREJECT" 2>/dev/null
     cur=idle; curnum=; curname=; curidx=; curdir=; since=; talk=
     if [ "$audio_on" = 1 ]; then audio stop; audio_on=0; fi
+    audio_tries=0
     miss=0
     state_write idle '' '' '' '' '' ''
 }
@@ -186,7 +197,10 @@ poll() {
     [ -n "$lnum" ] || lnum=$curnum
 
     if [ "$lstate" = "$cur" ] && [ "$lnum" = "$curnum" ] && [ "$new_idx" = "$curidx" ]; then
-        return 0     # nothing moved; do not rewrite the file
+        # nothing moved; do not rewrite the file -- but a refused audio
+        # hook is retried here, or one refusal silences the whole call
+        [ "$cur" = active ] && audio_start
+        return 0
     fi
 
     case $lstate in
@@ -196,7 +210,7 @@ poll() {
             ;;
         active)
             if [ -z "$talk" ]; then talk=$(date +%s); fi
-            if [ "$audio_on" = 0 ]; then audio start; audio_on=1; fi
+            audio_start
             ;;
         held)
             : ;;

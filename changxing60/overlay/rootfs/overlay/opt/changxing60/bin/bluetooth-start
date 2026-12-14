@@ -16,8 +16,10 @@ STATE=/var/lib/changxing60/bdaddr
 FW=/usr/lib/firmware
 
 # the WCN platform driver is loaded by changxing60-wifi; modprobe is a no-op if it is already there
-grep -q "^wcn_bsp " /proc/modules || $TO modprobe wcn_bsp
-grep -q "^sprdbt_tty " /proc/modules || $TO modprobe sprdbt_tty
+# A built-in driver is in neither /proc/modules nor modprobe's reach, and
+# modprobe then fails: warn only -- /dev/ttyBT0 below is the real gate.
+grep -q "^wcn_bsp " /proc/modules || $TO modprobe wcn_bsp || echo "bluetooth-start: modprobe wcn_bsp failed (built-in?)" >&2
+grep -q "^sprdbt_tty " /proc/modules || $TO modprobe sprdbt_tty || echo "bluetooth-start: modprobe sprdbt_tty failed (built-in?)" >&2
 for n in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
 [ -c /dev/ttyBT0 ] || { echo "no /dev/ttyBT0" >&2; exit 1; }
 
