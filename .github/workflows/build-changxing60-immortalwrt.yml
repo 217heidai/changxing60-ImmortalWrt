@@ -114,16 +114,28 @@ jobs:
 
       # Parse-check every script before building anything: check-scripts
       # covers the mu300+overlay tree, the repo-root scripts sit outside
-      # its ROOT and get sh -n here. A syntax error must fail this job,
-      # not surface (or silently truncate a build) hours in.
+      # its ROOT and get sh -n here. Glob both top-level script dirs so
+      # a newly added script (drop-superseded.sh was missed by the old
+      # explicit list) cannot escape the check. A syntax error must fail
+      # this job, not surface (or silently truncate a build) hours in.
       - name: Syntax-check scripts
         env:
           CHANGXING60_REQUIRE_NODE: '1'
           CHANGXING60_WORKFLOW: ${{ github.workspace }}/.github/workflows/build-changxing60-immortalwrt.yml
         run: |
-          for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh scripts/drop-cache.sh; do
+          for f in changxing60/*.sh scripts/*.sh; do
             sh -n "$f" || { echo "sh -n failed: $f" >&2; exit 1; }
           done
+          # Self-reference assertion: the header promises the kernel-volume
+          # and busybox cache keys hash this workflow file, so any edit
+          # invalidates those caches. Fail here if CHANGXING60_WORKFLOW
+          # stops naming this file, or either cache key stops hashing it.
+          wf=.github/workflows/build-changxing60-immortalwrt.yml
+          [ "$CHANGXING60_WORKFLOW" = "$GITHUB_WORKSPACE/$wf" ] && [ -f "$wf" ] || {
+            echo "CHANGXING60_WORKFLOW does not name this workflow: $CHANGXING60_WORKFLOW" >&2; exit 1; }
+          n=$(grep -F 'hashFiles(' "$wf" | grep -Fc "'$wf'" || true)
+          [ "$n" -ge 2 ] || {
+            echo "cache keys no longer both hash this workflow ($n)" >&2; exit 1; }
           python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
           bash mu300/tools/check-scripts.sh
 
@@ -148,24 +160,25 @@ jobs:
       # (and the ccache apt package with it). Instead, restore the volume
       # from cache (e5's openwrt-src pattern): GitHub runners are fresh
       # VMs, so the volume never survives a run on its own. Key covers the
-      # mu300 revision, the kernel overlay files, the kernel patches, apply-overlay.sh and this workflow;
-      # restore-keys falls back to the newest volume for this OS when an
-      # input changed, so the build still starts from the old tree and
-      # rebuilds incrementally (build-all.sh re-fetches a changed source
-      # revision and re-applies changed patches on top of it).
-      # v2 generation: archives packed before the pack step used
-      # pipefail may hold a truncated tar inside a valid zstd frame (a
-      # tar failure was masked by the zstd success), and restore-keys
-      # would keep resurrecting them. The v2 prefix abandons that
-      # generation instead of restoring it.
+      # mu300 revision, the whole changxing60 overlay and patch set,
+      # apply-overlay.sh, delete-list.txt, fetch-mu300.sh and this
+      # workflow; restore-keys falls back to the newest volume for this
+      # OS when an input changed, so the build still starts from the old
+      # tree and rebuilds incrementally (build-all.sh re-fetches a
+      # changed source revision and re-applies changed patches on it).
+      # v3 generation, wider hash: the v2 key hashed only overlay/kernel
+      # and kernel-*.patch, so a delete-list, non-kernel patch or other
+      # overlay change reaching the kernel build kept an exact hit on a
+      # volume built without it. The v3 prefix (key and restore-keys)
+      # abandons that generation instead of restoring it.
       - name: Restore the kernel build volume
         id: kernel-cache
         uses: actions/cache/restore@v6
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/**', 'changxing60/patches/**', 'changxing60/apply-overlay.sh', 'changxing60/delete-list.txt', 'scripts/fetch-mu300.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
           restore-keys: |
-            kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-
+            kernel-volume-v3-${{ runner.os }}-${{ runner.arch }}-
         continue-on-error: true
 
       - name: Clear half-restored cached kernel volume archive
@@ -194,15 +207,17 @@ jobs:
             # cold-build instead; the pack step re-caches a good archive.
             # Host zstd -t runs before anything is unpacked, so a corrupt
             # archive is rejected whole (and its cache entry dropped)
-            # instead of half-extracted. A zstd -t failure, or a missing or
+            # instead of half-extracted. A zstd -t failure, a missing or
             # mismatched content marker after unpacking (the pack step
-            # stamps the volume with the key it is saved under), drops
-            # the cache entry, reporting dropped=true so pack/save below
-            # re-cache the cold-built volume even on an exact-key hit.
-            # An unpack failure after zstd -t passed, or a failure to read
-            # the content marker, may be transient container/apk/docker
-            # trouble rather than a bad archive, so that entry is kept
-            # for the next run instead of dropped.
+            # stamps the volume with the key it is saved under), or a
+            # failure to read that marker, drops the cache entry,
+            # reporting dropped=true so pack/save below re-cache the
+            # cold-built volume even on an exact-key hit: an entry whose
+            # marker cannot be read cannot be verified as this volume, and
+            # keeping it would restore (and fail to verify) the same
+            # archive on every later run. An unpack failure after zstd -t
+            # passed may be transient container/apk/docker trouble rather
+            # than a bad archive, so that entry is kept for the next run.
             # pipefail (bash: alpine sh has none) keeps a zstd failure
             # mid-stream from being masked by the tar success.
             if ! zstd -t ci-work/kernel-volume.tar.zst; then
@@ -222,8 +237,10 @@ jobs:
                 sh scripts/drop-cache.sh "$CACHE_KEY"
               fi
             else
-              echo "::warning::could not read the cached kernel volume content marker; clearing it and cold-building, keeping the cache entry"
+              echo "::warning::could not read the cached kernel volume content marker; clearing it, dropping the cache entry and cold-building"
+              echo "dropped=true" >> "$GITHUB_OUTPUT"
               docker volume rm -f mu300-kernel || true
+              sh scripts/drop-cache.sh "$CACHE_KEY"
             fi
             else
               rc=$?
@@ -265,7 +282,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.busybox-cache.outputs.cache-primary-key }}
         run: |
-          if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64' && ! readelf -l work/busybox/ext/usr/bin/busybox | grep -q INTERP && work/busybox/ext/usr/bin/busybox true && env -i work/busybox/ext/usr/bin/busybox sh -c 'sha256sum work/busybox/ext/usr/bin/busybox >/dev/null'; then
+          if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64' && ! readelf -l work/busybox/ext/usr/bin/busybox | grep -q INTERP && work/busybox/ext/usr/bin/busybox true && env -i PATH=/nonexistent work/busybox/ext/usr/bin/busybox sh -c 'sha256sum work/busybox/ext/usr/bin/busybox >/dev/null'; then
             exit 0
           fi
           echo "::warning::cached static busybox is not an executable statically linked ARM aarch64 ELF with a working standalone shell; dropping the cache entry and rebuilding"
@@ -285,11 +302,13 @@ jobs:
           # tc references the CBQ qdisc (TCA_CBQ_*), removed from Linux 6.8
           # headers; the boot/flash flow never uses tc, so drop the applet.
           sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
-          # The installer probes the staged busybox with PATH cleared and
-          # calls its sha256sum as a bare applet name; that needs the
+          # The installer probes the staged busybox with no usable PATH
+          # and calls its sha256sum as a bare applet name; that needs the
           # standalone shell, which defconfig leaves off (default n), or
           # the install fails with "sh: sha256sum: not found"
-          # (217heidai/e5-linux issue #8).
+          # (217heidai/e5-linux issue #8). The probes below therefore use
+          # env -i PATH=/nonexistent: env -i alone lets sh install a
+          # default PATH that could resolve the host sha256sum instead.
           sed -i 's/# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' .config
           make -j4 CROSS_COMPILE=aarch64-linux-gnu-
           cp busybox "$GITHUB_WORKSPACE/work/busybox/ext/usr/bin/busybox"
@@ -305,10 +324,11 @@ jobs:
           file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64'
           ! readelf -l work/busybox/ext/usr/bin/busybox | grep -q INTERP
           work/busybox/ext/usr/bin/busybox true
-          # Standalone-shell probe: with an empty environment (no PATH)
-          # the busybox sh must still resolve its sha256sum applet, as
-          # the installer calls it that way.
-          env -i work/busybox/ext/usr/bin/busybox sh -c 'sha256sum work/busybox/ext/usr/bin/busybox'
+          # Standalone-shell probe: with PATH=/nonexistent (env -i alone
+          # lets sh install a default PATH that could resolve the host
+          # sha256sum) the busybox sh must still resolve its own sha256sum
+          # applet, as the installer calls it that way.
+          env -i PATH=/nonexistent work/busybox/ext/usr/bin/busybox sh -c 'sha256sum work/busybox/ext/usr/bin/busybox'
 
       - name: Save the static busybox to cache
         if: steps.busybox-cache.outputs.cache-hit != 'true' || steps.busybox-verify.outcome == 'failure'
@@ -860,10 +880,17 @@ jobs:
       # Fetch e5-linux at the pinned revision (changxing60/e5-rev.txt,
       # shallow, with its installer submodule) and stage the bundle files
       # flat; package.sh validates the full list and records e5_rev in
-      # BUILD.json. A floating HEAD would silently change the installer.
+      # BUILD.json. A floating HEAD would silently change the installer,
+      # so e5-rev.txt must be a full 40-hex commit and the checkout --
+      # superproject and every submodule gitlink -- must be clean at it.
       - name: Fetch the e5 installer bundle
         run: |
           E5_REV=$(cat changxing60/e5-rev.txt)
+          case "$E5_REV" in *[!0-9a-f]*|'')
+            echo "::error::bad changxing60/e5-rev.txt (want 40 lowercase hex): $E5_REV"; exit 1 ;;
+          esac
+          [ "${#E5_REV}" -eq 40 ] || {
+            echo "::error::bad changxing60/e5-rev.txt (want 40 lowercase hex): $E5_REV"; exit 1; }
           git init -q e5
           git -C e5 remote add origin https://github.com/217heidai/e5-linux.git
           git -C e5 fetch -q --depth 1 origin "$E5_REV"
@@ -871,6 +898,26 @@ jobs:
           [ "$(git -C e5 rev-parse HEAD)" = "$E5_REV" ] || {
             echo "::error::e5-linux HEAD is not the pinned $E5_REV"; exit 1; }
           git -C e5 submodule update --init --depth 1
+          # The bundle is copied verbatim, so the checkout must be exactly
+          # the pinned tree: clean superproject, and every submodule at
+          # (and clean at) the gitlink the pinned commit records -- a
+          # dirty or drifted submodule would stage unpinned installer code.
+          [ -z "$(git -C e5 status --porcelain --recurse-submodules)" ] || {
+            echo "::error::e5-linux checkout is not clean:"
+            git -C e5 status --porcelain --recurse-submodules; exit 1; }
+          gitlinks=$(git -C e5 ls-files --stage | awk '$1 == "160000" {print $2, $4}')
+          [ -n "$gitlinks" ] || {
+            echo "::error::e5-linux has no submodule gitlinks; expected its installer submodule"; exit 1; }
+          while read -r want sub; do
+            got=$(git -C "e5/$sub" rev-parse HEAD 2>/dev/null || true)
+            [ "$got" = "$want" ] || {
+              echo "::error::e5 submodule $sub is at ${got:-<unreadable>}, gitlink pins $want"; exit 1; }
+            [ -z "$(git -C "e5/$sub" status --porcelain --recurse-submodules)" ] || {
+              echo "::error::e5 submodule $sub is not clean:"
+              git -C "e5/$sub" status --porcelain --recurse-submodules; exit 1; }
+          done <<EOF
+          $gitlinks
+          EOF
           mkdir -p installer-bundle
           cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
             e5/openwrt/bundle/part-two-stage.py \
