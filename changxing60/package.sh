@@ -421,7 +421,7 @@ $SUDO chown -R 0:0 "$ROOT"
 # preserved the tarball builder's clock, so inode times in the image
 # (and every archive entry) changed on each rebuild. The ext4
 # superblock mkfs time is mke2fs's own and still varies.
-find "$ROOT" -exec touch -h -d "@$EPOCH" {} +
+$SUDO find "$ROOT" -exec touch -h -d "@$EPOCH" {} +
 $SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
 $SUDO e2fsck -fn "$WORK/openwrt.ext4" >/dev/null
 gzip -n -1 -c "$WORK/openwrt.ext4" > "$STAGE/files/openwrt.ext4.gz"
