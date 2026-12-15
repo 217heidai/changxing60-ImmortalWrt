@@ -61,7 +61,12 @@ BISECT_WINDOW=20
 VENDOR_LOCK=${CHANGXING60_VENDOR_LOCK:-/run/changxing60-vendor-modules.lock}
 vendor_lock() {  # vendor_lock wait|try
 	command -v flock >/dev/null 2>&1 || return 0
-	exec 9>>"$VENDOR_LOCK" 2>/dev/null || return 0
+	# Probe the open in a subshell first: a redirection failure on a
+	# bare exec is fatal in ash/dash (special builtin), so the
+	# "|| return 0" fallback never ran and an unopenable lock file
+	# killed the loader instead of letting it proceed unlocked.
+	( exec 9>>"$VENDOR_LOCK" ) 2>/dev/null || return 0
+	exec 9>>"$VENDOR_LOCK"
 	if [ "$1" = try ]; then
 		flock -n 9 || { exec 9>&-; return 1; }
 	else
@@ -106,7 +111,7 @@ group_misc() {
 	# kfifo_buf/sipc-core/soc_id/systimer are already up from the boot set.
 	rc=0
 	for m in virt-dma sprd-dma apsys-dvfs sprd_map misc_sprd_uid ion_ipc_trusty ion_cma_heap \
-	         zte_bootreason zte_stats_info board_state smartpa_stat ledtrig-pattern sensorhub; do
+	         zte_bootreason zte_stats_info smartpa_stat ledtrig-pattern sensorhub; do
 		load $m.ko || rc=1
 	done
 	return $rc

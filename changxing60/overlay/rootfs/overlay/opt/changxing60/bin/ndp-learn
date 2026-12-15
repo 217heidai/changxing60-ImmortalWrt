@@ -141,6 +141,15 @@ retry_pending_old() {
     [ -n "$pending_old" ] || return 0
     _keep=
     for _p in $pending_old; do
+        # A pending prefix can become the current one again (the
+        # carrier renumbers back, and dropping it failed while it
+        # was old): never drop the route last_prefix is using.
+        # Keep it pending -- once it stops being current, the
+        # retry drops it then.
+        if [ "$_p" = "${last_prefix:-}" ]; then
+            _keep="$_keep $_p"
+            continue
+        fi
         drop_old_one "$_p" || _keep="$_keep $_p"
     done
     pending_old=$_keep

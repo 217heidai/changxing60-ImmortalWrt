@@ -46,11 +46,14 @@ case "${1:-} ${2:-}" in
                 # Not exec: a serving NR cell the modem refuses to lock
                 # to (NSA anchor, unsupported SPFORCEFRQ target) must
                 # fall back to the LTE cell, the same way an unusable
-                # NR pci already does above. Output is captured so a
+                # NR pci already does above. Stdout is captured so a
                 # failed NR attempt's error JSON is not printed ahead
-                # of the LTE attempt's answer.
+                # of the LTE attempt's answer; stderr is not captured
+                # with it -- the plugin parses stdout as JSON, and a
+                # diagnostic line merged into it breaks the parse of
+                # an otherwise good answer.
                 tried=1
-                last_out=$(/usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc" 2>&1)
+                last_out=$(/usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
                 last_rc=$?
                 if [ "$last_rc" = 0 ]; then
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"

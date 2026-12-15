@@ -105,7 +105,9 @@ done
 # mu300 rev, so that path deletes right after the rev is read. The new
 # stamp is written last, after validation (end of this script).
 if [ -n "$VERSION" ]; then
-    case "$VERSION" in *[!A-Za-z0-9._-]*) die "bad --version: $VERSION";; esac
+    # Dot-leading (., .., .hidden) rejected too: the version becomes a
+    # directory under --out, and .. would escape it.
+    case "$VERSION" in .*|*[!A-Za-z0-9._-]*) die "bad --version: $VERSION";; esac
     rm -f "$OUT/$VERSION/BUILD-RUN.json"
 fi
 MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
@@ -119,7 +121,7 @@ E5_REV=$(cat "$SCRIPT_DIR/e5-rev.txt") || die "cannot read $SCRIPT_DIR/e5-rev.tx
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
     VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
-    case "$VERSION" in *[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
+    case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
     rm -f "$OUT/$VERSION/BUILD-RUN.json"
 fi
 PKGNAME="changxing60-$VERSION"
@@ -138,6 +140,14 @@ need_file "$KERNEL"
 need_dir "$MODULES"
 need_file "$ROOTFS"
 need_file "$BUSYBOX"; need_exec "$BUSYBOX"
+# Key binaries must be ARM64 ELF: a wrong-arch busybox/e5-ufs-id is
+# executable and passes every existence check, then fails on the device
+# with exec format error mid-install. file(1) names the architecture.
+check_arm64() {
+    command -v file >/dev/null 2>&1 || die "missing host tool: file"
+    file "$1" | grep -q 'ARM aarch64' || die "not an ARM64 binary: $1"
+}
+check_arm64 "$BUSYBOX"
 need_dir "$DUMPS"
 need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
@@ -167,7 +177,7 @@ n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 # tree, and the tree must be owned by root:root inside the image.
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
-for cmd in python3 mke2fs e2fsck gzip readelf zip unzip; do
+for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
 
@@ -204,7 +214,14 @@ tar -xzf "$ROOTFS" -C "$ROOT"
 # checked, not swallowed: an unwalkable subtree must fail, not pass.
 keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extracted rootfs failed"
 [ -z "$keys" ] || die "authorized_keys in rootfs (none may ship): $keys"
+# Overlay marker: the rootfs tarball is an input here, and a vanilla or
+# pre-overlay tarball would package cleanly into a release that boots
+# without the changxing60 services. build-rootfs.sh gates the marker in
+# the image it builds; re-check the extracted tree that actually ships.
+grep -q '^changxing60-overlay' "$ROOT/etc/changxing60/overlay-marker" 2>/dev/null ||
+    die "rootfs has no changxing60 overlay marker (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built before the marker existed"
 mkdir -p "$ROOT/usr/libexec"
+check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
 chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
 # flock may ship as util-linux-flock (ALTERNATIVES) with /usr/bin/flock a
@@ -505,17 +522,23 @@ for p in sorted(stage.rglob('*')):
 PYEOF
 
 # --- zip + sidecars ---
+# Zip to a temporary name in the output directory (same filesystem, so
+# the final mv is atomic), validate that file, and only then move it
+# into place: a zip that fails validation, or a run killed mid-zip, must
+# not leave a corrupt archive at the release path where a later upload
+# step would pick it up as the finished package.
 mkdir -p "$OUTDIR"
 ARCHIVE="$(cd "$OUTDIR" && pwd)/$PKGNAME.zip"
-(cd "$STAGE" && zip -q -r "$ARCHIVE" .)
-[ -f "$ARCHIVE" ] || die "zip failed: $ARCHIVE"
-(cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
-cp "$STAGE/files/BUILD.json" "$OUTDIR/$PKGNAME.json"
+ARCHIVE_TMP="$(cd "$OUTDIR" && pwd)/.$PKGNAME.zip.part"
+trap '$SUDO rm -rf "$WORK"; rm -f "$ARCHIVE_TMP"' EXIT INT TERM
+rm -f "$ARCHIVE_TMP"
+(cd "$STAGE" && zip -q -r "$ARCHIVE_TMP" .)
+[ -f "$ARCHIVE_TMP" ] || die "zip failed: $ARCHIVE_TMP"
 
 # --- validate the zip the way openwrt-tools' inspect_package does ---
 # (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
 # payloads, OpenWrt-Installer.py, and RELEASE.json image_version.)
-python3 - "$ARCHIVE" <<'PYEOF'
+python3 - "$ARCHIVE_TMP" <<'PYEOF'
 import hashlib, json, re, sys, zipfile
 archive = sys.argv[1]
 with zipfile.ZipFile(archive) as z:
@@ -546,7 +569,10 @@ with zipfile.ZipFile(archive) as z:
     assert rel['image_version'], 'RELEASE.json has no image_version'
 print('package validated:', archive)
 PYEOF
-unzip -l "$ARCHIVE"
+unzip -l "$ARCHIVE_TMP"
+mv "$ARCHIVE_TMP" "$ARCHIVE"
+(cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
+cp "$STAGE/files/BUILD.json" "$OUTDIR/$PKGNAME.json"
 # BUILD-RUN.json claims state=verified, so it is written last: only
 # after the validation above passed and nothing after it can fail the
 # run and leave a verified stamp on an unfinished package.

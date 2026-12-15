@@ -500,9 +500,13 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     fi
 
     # cp_reset_locked dropped the lock for its wait; take it back before
-    # deciding to reboot. A fresh holder now is an apply that started in
-    # that window: abandon this round rather than reboot it mid-dance.
-    if [ "$_own" = 1 ] && [ "${RADIO_HELD:-0}" != 1 ]; then
+    # deciding to reboot. The same recheck is owed when the first
+    # acquire failed on a stale holder and we never held the lock at
+    # all (_own=0): that holder may have released during the wait and
+    # a fresh apply taken the lock since, and gating the recheck on
+    # _own rebooted exactly that apply mid-dance. A fresh holder now
+    # abandons this round; a still-stale one does not veto.
+    if [ "${RADIO_HELD:-0}" != 1 ]; then
         if radio_try_acquire; then _own=1
         elif radio_busy_fresh; then return 0; fi
     fi
@@ -515,6 +519,14 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
         st=1
     fi
     if [ "$st" -ne 1 ]; then [ "$_own" = 1 ] && radio_release; return 0; fi  # answered (0), or must not be asked (2)
+    # Still not holding the lock (a stale holder never released):
+    # at_state took seconds, and the stale holder may have released
+    # into a fresh apply during it. One last recheck before the
+    # reboot itself, same terms as above.
+    if [ "${RADIO_HELD:-0}" != 1 ]; then
+        if radio_try_acquire; then _own=1
+        elif radio_busy_fresh; then return 0; fi
+    fi
     echo "call unusable for ${age}s, repairs not helping and no answer to AT: rebooting" >&2
     note "call unusable for ${age}s, repairs not helping and no answer to AT (at_state=$st, cp_restart_spent=$cp_tried): rebooting"
     touch "$REBOOT_MARK"
@@ -703,17 +715,46 @@ radio_busy() {  # true when a live process holds the radio lock
 }
 radio_busy_fresh() {  # held, and not held past the stale limit
     radio_busy || return 1
-    local _pid _since _now _fd _lock
+    local _pid _since _now _fd _lock _max _mtime _wall
+    _max=${CHANGXING60_RADIO_LOCK_MAX:-900}
     read -r _pid _since < "$RADIO_LOCK" 2>/dev/null || return 0
     case ${_pid:-} in ''|*[!0-9]*) return 0 ;; esac
     case ${_since:-} in ''|*[!0-9]*) return 0 ;; esac
+    read -r _now _ < /proc/uptime 2>/dev/null || return 0
+    _now=${_now%.*}
+    # A stamp from the future is not an uptime stamp at all (an old
+    # wall-clock stamp, a stepped clock), so its age proves nothing --
+    # but the lock file's mtime is when the stamp was written, and
+    # that age does: a holder who stamped past the limit ago is stale
+    # however the stamp reads. No readable mtime, or an mtime in the
+    # future (the clock stepped back after the stamp), is fresh:
+    # never reboot on a guess.
+    if [ "$_since" -gt "$_now" ]; then
+        _mtime=$(stat -c %Y "$RADIO_LOCK" 2>/dev/null) || return 0
+        case ${_mtime:-} in ''|*[!0-9]*) return 0 ;; esac
+        _wall=$(date +%s 2>/dev/null) || return 0
+        case ${_wall:-} in ''|*[!0-9]*) return 0 ;; esac
+        [ "$_mtime" -le "$_wall" ] || return 0
+        [ $((_wall - _mtime)) -le "$_max" ]
+        return
+    fi
     # The stamp must describe the holder radio_busy just saw, not the
     # previous one: between the busy probe and this read the old holder
     # can release and a new one take the lock before stamping it, and
     # the old (stale) stamp then lifts the veto over a fresh holder.
     # The stamped pid must be alive and still hold an fd on the lock
     # file; anything else is a stamp about somebody else -- fresh.
-    [ -d "/proc/$_pid" ] || return 0
+    # One exception: a stamped pid that is dead AND a stamp already
+    # past the stale limit. The lock is still held then only by an fd
+    # a child inherited (radio_locked's command outliving its parent),
+    # and that hold began at the stamp, past the limit ago: stale,
+    # or it vetoes the watchdog for ever. A young stamp with a dead
+    # pid keeps the fresh verdict -- that is the release/take race
+    # above, or an inherited fd that only just started.
+    if [ ! -d "/proc/$_pid" ]; then
+        [ $((_now - _since)) -le "$_max" ]
+        return
+    fi
     _lock=$(readlink -f "$RADIO_LOCK" 2>/dev/null) || _lock=$RADIO_LOCK
     local _held=0
     for _fd in "/proc/$_pid/fd/"*; do
@@ -722,12 +763,7 @@ radio_busy_fresh() {  # held, and not held past the stale limit
         esac
     done
     [ "$_held" = 1 ] || return 0
-    read -r _now _ < /proc/uptime 2>/dev/null || return 0
-    _now=${_now%.*}
-    # A stamp from the future (an old wall-clock stamp, a stepped clock)
-    # proves nothing about age: fresh, never reboot on a guess.
-    [ "$_since" -le "$_now" ] || return 0
-    [ $((_now - _since)) -le "${CHANGXING60_RADIO_LOCK_MAX:-900}" ]
+    [ $((_now - _since)) -le "$_max" ]
 }
 radio_try_acquire() {  # non-blocking; 0 = held by us now (or no flock)
     [ "${MU300_RADIO_LOCKED:-}" = 1 ] && return 0

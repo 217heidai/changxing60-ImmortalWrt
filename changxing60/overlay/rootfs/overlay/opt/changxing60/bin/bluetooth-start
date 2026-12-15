@@ -12,8 +12,11 @@ command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 exec 9>>/var/run/changxing60-bluetooth.lock
 flock -n 9 || { echo "bluetooth-start already running" >&2; exit 1; }
 CONF=/etc/changxing60/bluetooth.conf
-STATE=/var/lib/changxing60/bdaddr
-FW=/usr/lib/firmware
+STATE=/etc/changxing60/bdaddr
+# build-rootfs.sh installs vendor firmware in /lib/firmware; /usr/lib/firmware
+# is only the fallback (same order as regdb-load).
+FW=/lib/firmware
+[ -e "$FW/bt_configure_pskey.ini" ] || FW=/usr/lib/firmware
 
 # the WCN platform driver is loaded by changxing60-wifi; modprobe is a no-op if it is already there
 # A built-in driver is in neither /proc/modules nor modprobe's reach, and
@@ -23,7 +26,10 @@ grep -q "^sprdbt_tty " /proc/modules || $TO modprobe sprdbt_tty || echo "bluetoo
 for n in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
 [ -c /dev/ttyBT0 ] || { echo "no /dev/ttyBT0" >&2; exit 1; }
 
-# BDADDR= in bluetooth.conf wins; otherwise a stable locally administered address derived from machine-id
+# BDADDR= in bluetooth.conf wins; otherwise a random locally administered address, generated
+# once and persisted in /etc/changxing60/bdaddr. The old derivation hashed /etc/machine-id,
+# which is empty in the shipped image (assemble.sh truncates it), so every device hashed the
+# same empty string and presented the identical BDADDR.
 BDADDR=$(sed -n 's/^BDADDR=\([0-9A-Fa-f:]\{17\}\)$/\1/p' "$CONF" 2>/dev/null | tail -n1)
 # reject multicast/broadcast/zero first octet from conf or state alike
 valid_bdaddr() {
@@ -35,12 +41,15 @@ valid_bdaddr "$BDADDR" || BDADDR=
 if [ -z "$BDADDR" ]; then
     if ! valid_bdaddr "$(cat "$STATE" 2>/dev/null)"; then
         mkdir -p "${STATE%/*}"
-        h=$(printf 'changxing60-bt-%s' "$(cat /etc/machine-id)" | sha256sum | cut -c1-12)
+        h=$(dd if=/dev/urandom bs=6 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        [ "${#h}" -eq 12 ] || { echo "bluetooth-start: cannot read 6 random bytes from /dev/urandom for BDADDR" >&2; exit 1; }
         first=$(( (0x$(echo "$h" | cut -c1-2) | 0x02) & 0xfe ))
         printf '%02x:%s:%s:%s:%s:%s\n' "$first" "$(echo "$h" | cut -c3-4)" "$(echo "$h" | cut -c5-6)" \
-            "$(echo "$h" | cut -c7-8)" "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)" > "$STATE"
+            "$(echo "$h" | cut -c7-8)" "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)" > "$STATE.tmp" \
+            && mv "$STATE.tmp" "$STATE"
     fi
     BDADDR=$(cat "$STATE")
+    valid_bdaddr "$BDADDR" || { echo "bluetooth-start: no valid BDADDR in $STATE" >&2; exit 1; }
 fi
 
 # power-cycle the BT function of the combo chip so the controller starts from its ROM defaults

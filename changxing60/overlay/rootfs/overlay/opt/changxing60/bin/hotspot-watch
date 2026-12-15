@@ -158,9 +158,18 @@ repair() {
 		if [ -e "$REBOOT_MARK" ]; then
 			logger -t hotspot-watch "radio still down ($why) and already rebooted once; leaving it"
 		else
+			# The mark is the only thing that stops the next boot
+			# doing this all again and rebooting for ever, so it
+			# gates the reboot: if it cannot be written (/etc
+			# read-only or full), rebooting anyway trades a dead
+			# radio for a reboot loop. Leave the box up instead.
+			if ! touch "$REBOOT_MARK" 2>/dev/null; then
+				logger -t hotspot-watch "radio still down ($why) after $MAX_REPAIR repairs, but cannot write $REBOOT_MARK; not rebooting"
+				note "radio still down ($why) after $MAX_REPAIR repairs, but cannot write $REBOOT_MARK; not rebooting"
+				return
+			fi
 			logger -t hotspot-watch "radio still down ($why) after $MAX_REPAIR repairs; rebooting"
 			note "radio still down ($why) after $MAX_REPAIR repairs (reset_dump=$(cat "$RESETDUMP" 2>/dev/null)): rebooting"
-			touch "$REBOOT_MARK"
 			sync
 			sleep 1
 			# CHANGXING60_HOTSPOT_REBOOT_CMD is a test seam, the same idea as mobile-data's

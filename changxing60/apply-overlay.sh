@@ -13,7 +13,64 @@ WORK=$TOP/mu300
 [ -d "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
 
 # 1. Copy overlay files into the mu300 tree (overwrites same-path files, adds new ones).
+# cp only adds/overwrites: a file removed from the overlay would stay in
+# the work tree forever and keep shipping. Track what the overlay put
+# there in a manifest at the work-tree root; on the next run, paths in
+# the old manifest but not in the current overlay are cleaned up first
+# (restored from mu300 HEAD if upstream tracks them -- the overlay had
+# overwritten an upstream file -- deleted if they were overlay-only).
+# First run has no manifest and just records one.
+MANIFEST="$WORK/.changxing60-overlay-files"
+new_list=$(mktemp)
+trap 'rm -f "$new_list"' EXIT INT TERM
+# find to a file first, rc checked: piped into sed/sort, a find that
+# could not walk part of the overlay would report sort's rc and record
+# a partial manifest, and the next run would delete the missing paths.
+(cd "$OVL/overlay" && find . \( -type f -o -type l \) -print) > "$new_list.raw" || {
+  echo "OVERLAY LIST FAILED: cannot walk $OVL/overlay" >&2; exit 1; }
+sed 's|^\./||' "$new_list.raw" | LC_ALL=C sort > "$new_list"
+rm -f "$new_list.raw"
+# One path per line: whitespace/glob names cannot be represented safely.
+if grep -q '[[:space:]*?[]' "$new_list"; then
+  echo "OVERLAY LIST REJECTED: overlay path with whitespace or glob character:" >&2
+  grep '[[:space:]*?[]' "$new_list" >&2; exit 1
+fi
+if [ -f "$MANIFEST" ]; then
+  while IFS= read -r f || [ -n "$f" ]; do
+    case "$f" in ''|'#'*) continue ;; esac
+    case "$f" in
+      /*|.|..|../*|*/..|*/../*|*[[:space:]]*|*[*?]*|*'['*)
+        echo "OVERLAY MANIFEST REJECTED: $f" >&2; exit 1 ;;
+    esac
+    grep -qxF "$f" "$new_list" && continue
+    # A symlinked intermediate component would redirect the cleanup
+    # outside the work tree (same guard as the delete list below).
+    p= rest=$f
+    while case "$rest" in */*) true ;; *) false ;; esac; do
+      p=${p:+$p/}${rest%%/*}
+      rest=${rest#*/}
+      if [ -L "$WORK/$p" ]; then
+        echo "OVERLAY MANIFEST REJECTED: $f (intermediate component $p is a symlink)" >&2
+        exit 1
+      fi
+    done
+    if git -C "$WORK" ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+      git -C "$WORK" checkout HEAD -- "$f"
+      echo "overlay removed, restored upstream: $f"
+    else
+      rm -f "$WORK/$f"
+      echo "overlay removed, deleted stale: $f"
+    fi
+    # Prune directories the removal emptied, up to the work-tree root.
+    d=$(dirname "$f")
+    while [ "$d" != "." ]; do
+      rmdir "$WORK/$d" 2>/dev/null || break
+      d=$(dirname "$d")
+    done
+  done < "$MANIFEST"
+fi
 cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
+cp "$new_list" "$MANIFEST"
 
 # Overlay scripts edited through the GitHub API lose their executable bit
 # (stored 100644), so the cp above can overwrite mu300's executable script

@@ -214,6 +214,56 @@ want "modem_control absent -> the refusal is on the ext4" \
     "$(noted 'cp-reset refused: modem_control is not running')" "1"
 ps() { echo " 1234 root /vendor/bin/modem_control"; }
 
+# 10. radio_busy_fresh's stale verdicts. A real holder keeps the flock
+# while the stamp in the file is rewritten under it.
+echo "== radio_busy_fresh: dead pid and future stamps"
+unset CHANGXING60_RADIO_LOCK_MAX
+RADIO_LOCK=$T/radio.lock; RADIO_HELD=0
+( exec 9>>"$RADIO_LOCK"; flock 9; /bin/sleep 5 ) &
+holder=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do radio_busy && break; /bin/sleep 0.2; done
+fresh() { if radio_busy_fresh; then echo fresh; else echo stale; fi; }
+printf '999999 %s\n' $((U - 1000)) > "$RADIO_LOCK"
+want "dead pid + stamp past the limit -> stale" "$(fresh)" "stale"
+printf '999999 %s\n' $((U - 10)) > "$RADIO_LOCK"
+want "dead pid + young stamp -> fresh (release/take race)" "$(fresh)" "fresh"
+printf '%s %s\n' "$holder" $((U + 100000)) > "$RADIO_LOCK"
+touch -d "@$(( $(date +%s) - 1000 ))" "$RADIO_LOCK"
+want "future stamp + old lock mtime -> stale" "$(fresh)" "stale"
+touch "$RADIO_LOCK"
+want "future stamp + young lock mtime -> fresh" "$(fresh)" "fresh"
+printf '%s %s\n' "$holder" $((U - 1000)) > "$RADIO_LOCK"
+want "live holder past the limit -> stale" "$(fresh)" "stale"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+
+# 11. The stale-holder window in maybe_reboot: the first acquire fails
+# on a stale holder (so the lock is never held, _own=0), the CP restart
+# is spent in its passive wait, and a fresh holder takes the lock in
+# that window. The recheck before the reboot decision must run even
+# though we never held the lock -- gating it on _own rebooted the
+# fresh apply mid-dance. Stubs count the freshness checks: top,
+# first acquire, cp_reset, and the recheck is the fourth.
+echo "== maybe_reboot rechecks when it never held the lock"
+reset
+AT_STATE=1; PROBE_OK=0; CP_EXIT=1; RADIO_HELD=0
+FRESH_CALLS=0
+radio_try_acquire() { return 1; }
+radio_busy_fresh() { FRESH_CALLS=$((FRESH_CALLS + 1)); [ "$FRESH_CALLS" -ge 4 ]; }
+maybe_reboot $((U-400)) $((U-300)) >/dev/null 2>&1
+want "stale holder, then fresh in the CP wait -> CP restart was spent" \
+    "$(cat "$CPLOG" 2>/dev/null | tr '\n' ',')" "stop,start,"
+want "the recheck ran without the lock ever being held" "$FRESH_CALLS" "4"
+want "fresh holder in the window -> no reboot" "$(rebooted && echo yes || echo no)" "no"
+# ... and the same window inside at_state: stale through the first
+# recheck, fresh by the last one before the reboot itself.
+reset
+AT_STATE=1; PROBE_OK=0; CP_EXIT=1; RADIO_HELD=0
+FRESH_CALLS=0
+radio_busy_fresh() { FRESH_CALLS=$((FRESH_CALLS + 1)); [ "$FRESH_CALLS" -ge 5 ]; }
+maybe_reboot $((U-400)) $((U-300)) >/dev/null 2>&1
+want "fresh holder arriving during at_state -> no reboot" \
+    "$(rebooted && echo yes || echo no)" "no"
+
 echo
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

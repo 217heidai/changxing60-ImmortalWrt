@@ -28,7 +28,7 @@ cp /logdw $R/opt/changxing60/bin/logdw
 if [ -d /android-gpu-subset ]; then cp -an /android-gpu-subset/. $R/opt/changxing60/android/; fi
 if [ -e /cltest ]; then install -D -m755 /cltest $R/opt/changxing60/android/system/bin/cltest; fi
 if [ -e /bt-init ]; then cp /bt-init $R/opt/changxing60/bin/changxing60-bt-init; fi
-for u in changxing60-vendor.service:sysinit.target changxing60-lan.service:multi-user.target changxing60-ssh-hostkeys.service:sysinit.target changxing60-telnetd.service:multi-user.target serial-getty@ttyGS0.service:getty.target ssh.socket:sockets.target changxing60-wifi.service:multi-user.target changxing60-mobile-data.service:multi-user.target changxing60-mobile-data-watch.service:multi-user.target changxing60-fixups.service:sysinit.target changxing60-zram.service:swap.target changxing60-boot-ok.service:multi-user.target changxing60-cp_diskserver.service:multi-user.target changxing60-refnotify.service:multi-user.target changxing60-extra-modules.service:multi-user.target changxing60-hotspot.service:multi-user.target changxing60-bluetooth.service:multi-user.target changxing60-thermal-guard.service:multi-user.target changxing60-firewall.service:sysinit.target changxing60-kmsg.service:sysinit.target systemd-networkd.service:multi-user.target; do
+for u in changxing60-vendor.service:sysinit.target changxing60-lan.service:multi-user.target changxing60-ssh-hostkeys.service:sysinit.target serial-getty@ttyGS0.service:getty.target ssh.socket:sockets.target changxing60-wifi.service:multi-user.target changxing60-mobile-data.service:multi-user.target changxing60-mobile-data-watch.service:multi-user.target changxing60-fixups.service:sysinit.target changxing60-zram.service:swap.target changxing60-boot-ok.service:multi-user.target changxing60-cp_diskserver.service:multi-user.target changxing60-refnotify.service:multi-user.target changxing60-extra-modules.service:multi-user.target changxing60-hotspot.service:multi-user.target changxing60-bluetooth.service:multi-user.target changxing60-thermal-guard.service:multi-user.target changxing60-firewall.service:sysinit.target changxing60-kmsg.service:sysinit.target systemd-networkd.service:multi-user.target; do
   svc=${u%%:*}; tgt=${u##*:}
   mkdir -p $R/etc/systemd/system/$tgt.wants
   src=/etc/systemd/system/$svc; [ -e $R$src ] || src=/usr/lib/systemd/system/$svc
@@ -37,5 +37,8 @@ for u in changxing60-vendor.service:sysinit.target changxing60-lan.service:multi
 done
 # no graphical/serial login noise on a headless dongle; keep ttyS1 console for debugging
 ln -sfn /dev/null $R/etc/systemd/system/getty@tty1.service
-cd $R && tar --numeric-owner -czf /w/changxing60-ubuntu-26.04-rootfs.tar.gz .
+# telnetd unit ships but is not enabled by default (cleartext login);
+# enable by hand: systemctl enable --now changxing60-telnetd
+cd $R && tar --numeric-owner -czf /w/.changxing60-ubuntu-26.04-rootfs.tar.gz.part . \
+  && mv /w/.changxing60-ubuntu-26.04-rootfs.tar.gz.part /w/changxing60-ubuntu-26.04-rootfs.tar.gz
 ls -la /w/changxing60-ubuntu-26.04-rootfs.tar.gz; du -sh $R

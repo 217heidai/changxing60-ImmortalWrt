@@ -79,8 +79,11 @@ step() {
         # ceil is the lowest limit seen before we lowered, not the first:
         # a cap the user set by hand below ours, then a hot step from
         # there, must not be raised back past the hand-set value when it
-        # cools -- ceil=min(ceil, cur) on every lowering.
-        if [ "$dir" -lt 0 ] && { [ -z "$ceil" ] || [ "$cur" -lt "$ceil" ]; }; then
+        # cools -- ceil=min(ceil, cur) on lowering, but only when cur is
+        # not our own cap: lowering again from our own value would drag
+        # ceil down one step per hot tick, and cooling would then only
+        # ever restore that one step.
+        if [ "$dir" -lt 0 ] && [ "$cur" != "$ours" ] && { [ -z "$ceil" ] || [ "$cur" -lt "$ceil" ]; }; then
             ceil=$cur; eval "ceil_$name=$cur"
         fi
         eval "cap_$name=$next"

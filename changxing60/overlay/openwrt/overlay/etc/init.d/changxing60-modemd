@@ -24,11 +24,18 @@ USE_PROCD=1
 export PATH="$PATH:/opt/changxing60/busybox-bin"
 
 start_service() {
-	# same guard as changxing60-vendor: there is no modem stack to talk to on the mainline kernel
-	[ -e /dev/modem ] || [ -e /dev/pmsys ] || { logger -t changxing60-modemd "no modem stack in $(uname -r)"; return 0; }
 	[ -x /opt/changxing60/bin/changxing60-modemd ] || { logger -t changxing60-modemd "no binary"; return 0; }
+	# Wait for the modem node inside the procd command, never in
+	# start_service (the changxing60-at shape, same as
+	# changxing60-vendor): at START=12 the node can still be missing
+	# while its module/uevent is in flight, and returning without
+	# opening an instance never gets a second chance. Bounded
+	# (240 s) so a kernel without the modem stack (mainline) says
+	# so instead of spinning silently; procd respawns and retries,
+	# which also covers the node arriving late.
+	local wait_modem='n=0; while [ ! -e /dev/modem ] && [ ! -e /dev/pmsys ]; do n=$((n+1)); [ "$n" -gt 240 ] && { echo "changxing60-modemd: no modem node appeared" >&2; exit 1; }; sleep 1; done'
 	procd_open_instance modemd
-	procd_set_param command /opt/changxing60/bin/changxing60-modemd
+	procd_set_param command /bin/sh -c "$wait_modem; exec /opt/changxing60/bin/changxing60-modemd"
 	procd_set_param respawn 3600 10 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

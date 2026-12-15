@@ -32,7 +32,8 @@ upstream version against the overlay copy by hand and carry the fix over
 |---|---|
 | `openwrt/build-rootfs.sh` | 6Leokk rewrote it (309 lines vs mu300's 526). Restored here: the ImmortalWrt flavour switch (default 25.12.2), usign verification, and the 4 rootfs patches (fw4 x2, wifi x2). 6Leokk had dropped all three. |
 | `install.sh` | 6Leokk rewrote it (199 lines vs mu300's 1325): single device, single system. |
-| `kernel/linux.config`, `kernel/device.config` | The 7552N kernel configuration itself. |
+| `kernel/device.config` | The 7552N kernel configuration (reference; CI's base is mu300's f50-stock config + the fragment). |
+| `kernel/linux.config` | Snapshot of a past merged .config, for reference only — not a CI build input (see its header). |
 | `boot/init`, `boot/build-boot-image.py`, `boot/android-boot-linux.sh`, `boot/flash-trial.sh`, `boot/module-order.txt` | The 7552N boot chain (slot b + misc + trial boot). |
 | `rootfs/Dockerfile`, `rootfs/assemble.sh` | The 7552N rootfs assembly entry points. |
 | `kernel/build-linux.sh`, `kernel/build-display.sh`, `kernel/build-wlan.sh` | The 7552N kernel build entry points (changxing60 fragment). |

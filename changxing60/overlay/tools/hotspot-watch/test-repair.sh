@@ -180,6 +180,21 @@ want "flock held -> counter untouched" "$([ -e "$REPAIRS" ] && echo yes || echo 
 want "flock held -> the skip is in the ring" "$(grep -c 'skipping this cycle' "$LOGGERLOG")" "1"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
+# 12. The reboot mark cannot be written (/etc read-only or full): the
+# mark is the only thing stopping the next boot rebooting again, so
+# an unwritable mark must stop this reboot too -- a dead radio is
+# better than a reboot loop.
+reset
+SELFHEAL=$T/selfheal.log
+REBOOT_MARK=$T/no-such-dir/rebooted
+printf '5' > "$REPAIRS"
+WHY="atcmd probe failed"
+repair "$WHY" 2>/dev/null
+want "unwritable reboot mark -> no reboot" "$(rebooted && echo yes || echo no)" "no"
+want "and it says why in the ring" "$(grep -c 'cannot write .*; not rebooting' "$LOGGERLOG")" "1"
+want "and on the ext4" "$(noted 'cannot write .*; not rebooting')" "1"
+REBOOT_MARK=$T/rebooted
+
 echo
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

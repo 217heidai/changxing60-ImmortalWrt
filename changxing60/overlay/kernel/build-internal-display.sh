@@ -25,7 +25,9 @@ OUT=/src/out-display
 # docs/changxing60/port-design.md), exactly as build-linux.sh does it -- without it clang tries to
 # assemble the arm64 inline asm as x86_64 and dies on "unknown register name 'x0' in asm".
 M="make O=/src/out-linux ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld ${CROSS_COMPILE:+CROSS_COMPILE=$CROSS_COMPILE} -j${JOBS:-$(nproc)}"
-mkdir -p $OUT
+# Clear $OUT first: build-display.sh (the DP path) writes the same directory and
+# build-all.sh copies $OUT/*.ko wholesale, so a stale .ko here would ship.
+rm -rf $OUT && mkdir -p $OUT
 
 # ---------------------------------------------------------------- sprd-drm (internal panel)
 D=/src/ext-sprd-drm

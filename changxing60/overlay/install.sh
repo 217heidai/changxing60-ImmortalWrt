@@ -98,7 +98,7 @@ pull_bin() { # pull_bin "<device-side producer writing $T/changxing60-pull.bin>"
 [ -s "$WORK/dumps/misc-head.bin" ] || pull_bin "dd if=/dev/block/by-name/misc bs=4096 count=1 of=$T/changxing60-pull.bin" "$WORK/dumps/misc-head.bin"
 [ -d "$WORK/android-subset" ] || sh "$TOP/android-vendor/extract-subset.sh" "$WORK/android-subset"
 # 7552N firmware variants are _aa/.xpe (F50 used _ab); pre-seeded files (rescue/firmware/fw/) are kept
-for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config_xpe.ini wifi_board_config_ab.ini bt_configure_pskey.ini bt_configure_rf.ini; do
+for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini; do
     [ -s "$WORK/firmware/$f" ] && { echo "  firmware cached: $f"; continue; }
     for d in /odm/firmware /vendor/firmware /vendor/etc; do
         if [ "$(su_do "[ -f $d/$f ] && echo y")" = y ]; then pull_bin "cp $d/$f $T/changxing60-pull.bin" "$WORK/firmware/$f"; break; fi

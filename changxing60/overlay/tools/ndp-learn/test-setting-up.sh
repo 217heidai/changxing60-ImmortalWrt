@@ -72,6 +72,28 @@ echo "== lock alive AND pending is the boot case the bug was about"
 reset; mkdir -p "$ATTACH_LOCK"; echo "$$" > "$ATTACH_LOCK/pid"; UBUS_JSON='{"pending":true}'
 want "both signals -> hold off" "$(holding)" "yes"
 
+echo "== pending_old never drops the current prefix"
+# A prefix whose drop failed while it was old can become current
+# again (carrier renumbers back): retrying its drop would delete
+# the route in use. It stays pending; the other pending prefix is
+# still dropped.
+IPLOG=$T/ip.log; : > "$IPLOG"
+ip() { echo "ip $*" >> "$IPLOG"; }
+logger() { :; }
+last_prefix='2408:1:2:3::/64'
+pending_old=' 2408:1:2:3::/64 2408:9:9:9::/64'
+retry_pending_old
+want "current prefix route not dropped" \
+    "$(grep -c 'route del 2408:1:2:3::/64' "$IPLOG" || true)" "0"
+want "other pending prefix still dropped (both metrics)" \
+    "$(grep -c 'route del 2408:9:9:9::/64' "$IPLOG" || true)" "2"
+want "current prefix stays pending for later" "$pending_old" ' 2408:1:2:3::/64'
+last_prefix='2408:9:9:9::/64'
+retry_pending_old
+want "once no longer current, it is dropped" \
+    "$(grep -c 'route del 2408:1:2:3::/64' "$IPLOG" || true)" "2"
+want "pending list empties" "$pending_old" ''
+
 echo
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

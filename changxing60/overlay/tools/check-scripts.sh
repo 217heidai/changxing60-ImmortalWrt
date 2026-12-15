@@ -46,22 +46,27 @@ interp() {
 }
 
 check() {
-    local f=$1 rel=${1#"$ROOT"/} i rc
+    local f=$1 rel=${1#"$ROOT"/} i out st
     i=$(interp "$f") || return 0
+    # Judge the exit code, not just the output: a checker that fails
+    # silently (or is missing) used to count as a pass. Python is checked
+    # with compile() rather than py_compile, which drops __pycache__ in
+    # the tree being checked (and refuses cfile=/dev/null since 3.12).
     case $i in
-        sh|dash|ash)  rc=$(sh -n "$f" 2>&1) ;;
-        bash)         rc=$(bash -n "$f" 2>&1) ;;
-        python3|python) rc=$(python3 -c 'import sys,py_compile; py_compile.compile(sys.argv[1], doraise=True)' "$f" 2>&1) ;;
+        sh|dash|ash)  out=$(sh -n "$f" 2>&1); st=$? ;;
+        bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
+        python3|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
         # rc.common scripts are sh fragments behind a wrapper; anything else is not ours to judge
-        rc.common|*rc.common) rc=$(sh -n "$f" 2>&1) ;;
+        rc.common|*rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
         *) return 0 ;;
     esac
-    if [ -z "$rc" ]; then
+    if [ "$st" -eq 0 ] && [ -z "$out" ]; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
         echo "FAIL $rel"
-        printf '%s\n' "$rc" | sed 's/^/       /'
+        [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/       /'
+        [ "$st" -ne 0 ] && echo "       checker exited $st"
     fi
 }
 
@@ -160,7 +165,7 @@ check_views() {
 # Skipped, loudly, when node is absent: a check that quietly does not run reads exactly like one that
 # passed, which is the failure this whole file exists to stop.
 check_views_runtime() {
-    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view out nfiles nfail
+    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view out nfiles nfail st
     [ -d "$dir" ] || return 0
     if ! command -v node >/dev/null 2>&1; then
         echo "note: node not found -- view JS was not executed (static require check only)"
@@ -170,7 +175,17 @@ check_views_runtime() {
     [ "$nfiles" -gt 0 ] || return 0
     # Run from $ROOT with a relative glob so the failures name files the way the rest of this output does.
     out=$(cd "$ROOT" && node tools/luci-view-check.js openwrt/overlay/www/luci-static/resources/view/*/*.js 2>&1)
+    st=$?
     nfail=$(printf '%s\n' "$out" | grep -c '^FAIL ' || true)
+    # A node crash (harness syntax error, missing file) prints no FAIL
+    # lines; counting only those credited every view as passed. The exit
+    # code is the verdict when there are no FAIL lines to count.
+    if [ "$st" -ne 0 ] && [ "$nfail" -eq 0 ]; then
+        fail=$((fail + 1))
+        echo "FAIL tools/luci-view-check.js (node exited $st, no FAIL lines)"
+        printf '%s\n' "$out" | sed 's/^/       /'
+        return
+    fi
     if [ "$nfail" -eq 0 ]; then
         pass=$((pass + nfiles))
     else
@@ -203,4 +218,7 @@ check_views_runtime
 
 echo
 echo "$pass passed, $fail failed"
+# Zero checked is not a pass: it means ROOT is not the tree this script
+# thinks it is, which is exactly the false green CI must not ship on.
+[ "$pass" -gt 0 ] || { echo "FAIL: no scripts were checked (ROOT=$ROOT)"; exit 1; }
 [ "$fail" -eq 0 ] || exit 1

@@ -206,3 +206,25 @@ CONFIG_VENDOR_SQC_COMM_MODULE=y
 CONFIG_VENDOR_SQC_MODULE=m
 CONFIG_VENDOR_SQC_NETLINK=m
 CONFIG_VENDOR_SQC_BQ2560X=m
+# Touch firmware built into the kernel (device.config:1620-21; the F50 stock
+# base has CONFIG_EXTRA_FIRMWARE="" and no DIR, so without this the axs15205
+# driver has no firmware to load). The four .bin must exist under
+# drivers/vendor/common/firmware in the GPL kernel tree -- nothing in this
+# overlay or its patches provides them, so if that tree lacks them the
+# kernel build fails naming the missing file instead of shipping touch
+# without firmware.
+CONFIG_EXTRA_FIRMWARE="axs_4_96_default_firmware_easyquick.bin axs_4_96_default_firmware_lectron.bin axs_4_96_default_firmware_ykl_new.bin axs_4_96_default_firmware_lianchuang_new.bin"
+CONFIG_EXTRA_FIRMWARE_DIR="drivers/vendor/common/firmware"
+
+# LCD switches + SAR parameter (values from device.config; the F50 stock base
+# leaves all four LCD switches off and carries SAR_PARA="anthurium", the F50's
+# SAR table, not the 7552N's).
+CONFIG_ZTE_LCD_COMMON_FUNCTION=y
+CONFIG_ZTE_LCD_DELAY_OPEN_BL=y
+CONFIG_ZTE_LCD_DISABLE_SSC=y
+CONFIG_ZTE_LCD_CALI_MODE_SUPPORT=y
+CONFIG_SAR_PARA="default"
+# The F50 stock base builds the generic BQ2560X charger as a module; the 7552N
+# uses the SQC stack above (CONFIG_VENDOR_SQC_BQ2560X=m) and device.config
+# leaves this off -- two drivers for one charger chip must not both ship.
+# CONFIG_CHARGER_BQ2560X is not set

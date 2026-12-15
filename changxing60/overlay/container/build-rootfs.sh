@@ -83,6 +83,7 @@ rm -f "$WORK/r/etc/rc.d/"*network \
       "$WORK/r/etc/rc.d/"*sysntpd \
       "$WORK/r/etc/rc.d/"*gpio_switch
 
-tar -czf "$OUT" -C "$WORK/r" .
+mkdir -p "$(dirname "$OUT")"
+tar -czf "$OUT.part" -C "$WORK/r" . && mv "$OUT.part" "$OUT"
 echo "built $OUT"
 du -h "$OUT"

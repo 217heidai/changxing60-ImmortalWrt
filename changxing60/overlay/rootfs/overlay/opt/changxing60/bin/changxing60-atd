@@ -70,21 +70,15 @@ one_request() {
 }
 
 [ -c "$DEV" ] || { echo "changxing60-atd: $DEV is not a character device" >&2; exit 1; }
-# $DIR is ours alone, or it is made so: /run takes files from every user on these images, and in a directory
-# somebody else made first (or behind his symlink) the command fifo would be his to write - AT commands, to the
-# modem, as us - and every answer his to read. Recovered from, not refused: without this daemon there is no
-# modem at all. The same helper as changxing60-voice (lib/run-dir.sh); the owner asked for is whoever runs this (root).
-RUN_DIR_LIB=${CHANGXING60_RUN_DIR_LIB:-/opt/changxing60/lib/run-dir.sh}
-if [ -r "$RUN_DIR_LIB" ]; then
-    # shellcheck disable=SC1090
-    . "$RUN_DIR_LIB"
-    case $DIR in */*) mkdir -p "${DIR%/*}" 2>/dev/null ;; esac
-    run_dir_take "$DIR" "$(id -u)" changxing60-atd || exit 1
-    chmod 755 "$DIR"
-else
-    echo "changxing60-atd: $RUN_DIR_LIB is missing; $DIR is not checked" >&2
-    mkdir -p "$DIR"
-fi
+# $DIR is made, not checked: a lib/run-dir.sh helper was planned here
+# (take the directory over if somebody else made it first, or hid a
+# symlink there -- the command fifo in it is AT commands to the modem
+# as us, and every answer his to read), but no such helper ever
+# shipped in lib/, so the branch that sourced it was dead and every
+# start took the unchecked path below. Say so plainly instead of
+# keeping the dead branch: until a helper exists and is tested, $DIR
+# ownership is not verified.
+mkdir -p "$DIR"
 
 # Exactly one daemon, or the modem looks dead to the whole device. Two of them read the same SIPC channel and
 # each gets a random half of every reply, and the newcomer replaces the command fifo under the one already

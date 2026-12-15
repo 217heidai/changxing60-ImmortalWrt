@@ -6,7 +6,7 @@
 #   tools/stage-adapt.sh --manifest   print just the generated manifest
 #   tools/stage-adapt.sh --stage      build, push, install, then prove the device runs these bytes
 #
-# The payload is *derived*, never remembered.  The 25 modules come from out-linux/ (the build whose
+# The payload is *derived*, never remembered.  The 24 modules come from out-linux/ (the build whose
 # vermagic matches the kernel on the board, checked per module below) and the four scripts come from
 # openwrt/overlay/, which is where they are edited.  The manifest is written during the same run, from
 # the very bytes that go into the tarball.
@@ -53,7 +53,6 @@ crypto	twofish_generic.ko
 usbnet	asix.ko
 usbnet	ax88179_178a.ko
 misc	apsys-dvfs.ko
-misc	board_state.ko
 misc	ion_cma_heap.ko
 misc	ion_ipc_trusty.ko
 misc	ledtrig-pattern.ko
