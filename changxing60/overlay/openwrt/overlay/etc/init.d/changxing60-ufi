@@ -40,7 +40,13 @@ start() {
                CHANGXING60_AT_LOCK_WAIT=2 CHANGXING60_AT_BUDGET=6 \
                    /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
                 [ "$(uptime_s)" -lt "$deadline" ] || exit 0
-                /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
+                # Bounded: this waiter holds the flock on fd 9 while it
+                # waits, so a hung lock.real would block every later
+                # replay for the rest of the boot. 90 s is the adapter
+                # replay_timeout in etc/config/unisoc_modem. A missing
+                # timeout applet must not skip the replay.
+                command -v timeout >/dev/null 2>&1 && TO="timeout 90" || TO=
+                $TO /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
                 exit 0
             fi
             left=$((deadline - $(uptime_s)))

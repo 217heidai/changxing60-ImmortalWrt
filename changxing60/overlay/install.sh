@@ -121,13 +121,13 @@ docker run --rm -v "$TOP/tools":/src:ro -v "$WORK/tools":/o changxing60-kbuild-c
   aarch64-linux-gnu-gcc -O2 -static -o /o/logdw/logdw /src/logdw/logdw.c &&
   aarch64-linux-gnu-gcc -O2 -static -o /o/bt-init/changxing60-bt-init /src/bt-init/changxing60-bt-init.c'
 for b in "$WORK/busybox" "$WORK/tools/logdw/logdw" "$WORK/tools/bt-init/changxing60-bt-init"; do
-    file "$b" | grep -qi aarch64 || die "$b is not arm64: $(file -b "$b")"
+    file -b "$b" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "$b is not arm64: $(file -b "$b")"
 done
 if [ -d "$WORK/android-gpu-subset" ]; then
     L=$(mktemp -d "$WORK/cllibs.XXXX")
     cp "$WORK/android-gpu-subset/vendor/lib64/libOpenCL.so" "$WORK/android-subset/apex/com.android.runtime/lib64/bionic/libc.so" \
        "$WORK/android-subset/apex/com.android.runtime/lib64/bionic/libdl.so" "$L/"
-    docker run --rm -v "$TOP/tools/gpu":/w -v "$L":/l:ro -v "$WORK/tools/gpu":/o changxing60-kbuild sh -c \
+    docker run --rm -v "$TOP/tools/gpu":/w:ro -v "$L":/l:ro -v "$WORK/tools/gpu":/o changxing60-kbuild sh -c \
       'ln -sf /usr/bin/clang-12 /usr/local/bin/clang; cp -r /w /tmp/gpu && sh /tmp/gpu/build.sh /l && cp /tmp/gpu/cltest /o/'
     rm -rf "$L"
 fi
@@ -139,12 +139,13 @@ case " $OSES " in *" ubuntu "*) reuse ubuntu || {
     B=$(mktemp -d "$WORK/ubuntu-build.XXXX")
     tar -C "$TOP/rootfs" --exclude ./base.tar --exclude './*.tar.gz' -cf - . | tar -xf - -C "$B"
     cid=$(docker create changxing60-ubuntu:26.04 /bin/true); docker export "$cid" > "$B/base.tar"; docker rm "$cid" >/dev/null
-    gpuargs=""
-    [ -d "$WORK/android-gpu-subset" ] && gpuargs="-v $WORK/android-gpu-subset:/android-gpu-subset:ro -v $WORK/tools/gpu/cltest:/cltest:ro"
-    # shellcheck disable=SC2086
+    # Mounts accumulate in "$@" (quoted), never in a string expanded
+    # unquoted: a $WORK containing spaces split into bogus mounts.
+    set --
+    [ -d "$WORK/android-gpu-subset" ] && set -- -v "$WORK/android-gpu-subset:/android-gpu-subset:ro" -v "$WORK/tools/gpu/cltest:/cltest:ro"
     docker run --rm -v "$B":/w -v "$WORK/out/modules":/kmods:ro -v "$WORK/out":/kout:ro -v "$WORK/firmware":/firmware:ro \
       -v "$WORK/android-subset":/android-subset:ro -v "$WORK/tools/logdw/logdw":/logdw:ro \
-      -v "$WORK/tools/bt-init/changxing60-bt-init":/bt-init:ro $gpuargs changxing60-ubuntu:26.04 bash /w/assemble.sh >/dev/null
+      -v "$WORK/tools/bt-init/changxing60-bt-init":/bt-init:ro "$@" changxing60-ubuntu:26.04 bash /w/assemble.sh >/dev/null
     mv "$B/changxing60-ubuntu-26.04-rootfs.tar.gz" "$WORK/changxing60-ubuntu.tar.gz"; rm -rf "$B"; } ;;
 esac
 case " $OSES " in *" openwrt "*) reuse openwrt || {

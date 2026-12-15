@@ -12,8 +12,19 @@ WSRC=${WSRC:-/src/ext-wlan_combo}
 # (sprd_cfg80211_dump_station / sprd_cfg80211_get_channel defined twice; run #2 failed). Use mu300's marker
 # check instead: skip when the tree already carries this patch set.
 cd "$WSRC"
-# marker sum must match build-all.sh patched_copy, which since review34 also hashes MODULES_REV
-sum=$({ printf '%s\n' "${MODULES_REV:-}"; cat /work/patches/wlan_combo-*.patch; } | sha256sum | cut -d" " -f1)
+# MODULES_REV is part of the marker sum (build-all.sh patched_copy
+# hashes it too, and passes it into the container with -e). Run by
+# hand without it, the sum silently differed and the marker check
+# below reported a patch-set mismatch that was not one -- or wrote a
+# marker no build-all run would accept. Fail with the actual cause.
+# This file is invoked as a file (bash /work/build-wlan.sh), not
+# embedded in build-all.sh single-quoted docker script, so the
+# printf format below keeps its single quotes; patched_copy, which
+# is embedded, must use double quotes for the same printf.
+[ -n "${MODULES_REV:-}" ] || {
+    echo "build-wlan: MODULES_REV is not set: export it (see MODULES_REV in kernel/build-all.sh) or run kernel/build-all.sh" >&2
+    exit 1; }
+sum=$({ printf '%s\n' "$MODULES_REV"; cat /work/patches/wlan_combo-*.patch; } | sha256sum | cut -d" " -f1)
 if [ -f .mu300-patches ]; then
     [ "$(cat .mu300-patches)" = "$sum" ] ||
         { echo "$WSRC carries another set of Wi-Fi patches: run kernel/build-all.sh (it starts from pristine sources)" >&2; exit 1; }

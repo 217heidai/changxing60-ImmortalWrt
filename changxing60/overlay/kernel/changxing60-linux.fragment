@@ -1,5 +1,8 @@
-# changxing60 (ZTE F50) general-purpose Linux additions on top of the stock F50 config.
-# Applied with scripts/kconfig/merge_config.sh; everything not listed stays as stock.
+# changxing60 (ZTE 7552N) general-purpose Linux additions on top of device.config,
+# the 7552N baseline build-linux.sh copies to .config before merging this fragment.
+# Applied with scripts/kconfig/merge_config.sh; everything not listed stays as in
+# device.config. (Not the stock F50 config: several comments below once assumed that
+# baseline, which does not enable the phone modules device.config already carries.)
 
 # --- systemd / udev requirements
 CONFIG_DEVTMPFS=y
@@ -206,9 +209,10 @@ CONFIG_VENDOR_SQC_COMM_MODULE=y
 CONFIG_VENDOR_SQC_MODULE=m
 CONFIG_VENDOR_SQC_NETLINK=m
 CONFIG_VENDOR_SQC_BQ2560X=m
-# Touch firmware built into the kernel (device.config:1620-21; the F50 stock
-# base has CONFIG_EXTRA_FIRMWARE="" and no DIR, so without this the axs15205
-# driver has no firmware to load). The four .bin must exist under
+# Touch firmware built into the kernel. The device.config baseline already
+# carries these two lines (device.config:1620-21); they are re-asserted here
+# so the fragment alone still states the requirement -- without them the
+# axs15205 driver has no firmware to load. The four .bin must exist under
 # drivers/vendor/common/firmware in the GPL kernel tree -- nothing in this
 # overlay or its patches provides them, so if that tree lacks them the
 # kernel build fails naming the missing file instead of shipping touch

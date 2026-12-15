@@ -147,6 +147,9 @@ for pass in 1 2 3; do
 done
 
 mkdir -p /work/out
+# No stale module from an earlier build may ride along: /work/out is
+# copied wholesale into the module set by the caller.
+rm -f /work/out/*.ko
 find $A -name "*.ko" -exec cp {} /work/out/ \;
 llvm-strip --strip-debug /work/out/*.ko 2>/dev/null || true
 echo "$(ls /work/out/*.ko | wc -l) audio modules"

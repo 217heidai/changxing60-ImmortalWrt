@@ -19,7 +19,7 @@ static int touch_x = -1, touch_y = -1;
 static int touch_down = 0;
 static int touch_max_x = 479, touch_max_y = 853;
 
-/* ---- cellular snapshot (from changxing60net status) ---- */
+/* ---- cellular snapshot (from changxing60-net-status --json) ---- */
 static double sig_rsrp = 0, sig_rsrq = 0, sig_sinr = 0;
 static int sig_band = 0, sig_pci = 0, sig_act = 0, sig_ok = 0;
 static int sig_arfcn = 0, sig_bw = 0, sig_mcs_ul = -1, sig_mcs_dl = -1, sig_neigh = 0;
@@ -466,7 +466,8 @@ static void usage_refresh(void)
 			}
 }
 
-/* The cellular snapshot comes from "ubus call changxing60net status", which takes ~1.5 s on this
+/* The cellular snapshot comes from "changxing60-net-status --json" (the ubus changxing60net
+ * rpcd backend it used to go through is removed), which takes ~1.5 s on this
  * box (it queries the modem). Run it in a child and parse the answer on a later tick: blocking the
  * UI loop for that long is exactly what made page switches stall. */
 static pid_t sig_pid = -1;
@@ -486,15 +487,14 @@ static void sig_parse(char *buf)
 	if (json_num_in(srv, sig, "sinr", &v)) sig_sinr = v;
 	if (json_num_in(srv, sig, "band", &v)) sig_band = (int)v;
 	if (json_num_in(srv, sig, "pci", &v)) sig_pci = (int)v;
-	if (json_num_in(srv, sig, "act", &v)) sig_act = (int)v;
 	const char *ops = strstr(buf, "\"ops\"");
 	if (ops) {
 		json_str_in(ops, sig, "plmn", sig_plmn, sizeof sig_plmn);
-		json_num_in(ops, sig, "act", &v);
-		sig_act = (int)v;
+		if (json_num_in(ops, sig, "act", &v)) sig_act = (int)v;
 	}
-	if (json_num_in(srv, sig, "arfcn", &v)) sig_arfcn = (int)v;
-	if (json_num_in(srv, sig, "bw_mhz", &v)) sig_bw = (int)v;
+	/* serving.lte: earfcn + bw; serving.nr: arfcn + bw_mhz (net-status --json) */
+	if (json_num_in(srv, sig, "arfcn", &v) || json_num_in(srv, sig, "earfcn", &v)) sig_arfcn = (int)v;
+	if (json_num_in(srv, sig, "bw_mhz", &v) || json_num_in(srv, sig, "bw", &v)) sig_bw = (int)v;
 	if (json_num_in(srv, sig, "ul_mcs", &v)) sig_mcs_ul = (int)v;
 	if (json_num_in(srv, sig, "dl_mcs", &v)) sig_mcs_dl = (int)v;
 	json_str_in(srv, sig, "gnb", sig_gnb, sizeof sig_gnb);
@@ -532,7 +532,7 @@ static void sig_fetch_start(void)
 	if (pid == 0) {
 		dup2(fds[1], 1);
 		close(fds[0]); close(fds[1]);
-		execl("/bin/sh", "sh", "-c", "ubus call changxing60net status", (char *)NULL);
+		execl("/bin/sh", "sh", "-c", "/opt/changxing60/bin/changxing60-net-status --json", (char *)NULL);
 		_exit(127);
 	}
 	close(fds[1]);

@@ -16,7 +16,11 @@ STATE=/etc/changxing60/bdaddr
 # build-rootfs.sh installs vendor firmware in /lib/firmware; /usr/lib/firmware
 # is only the fallback (same order as regdb-load).
 FW=/lib/firmware
-[ -e "$FW/bt_configure_pskey.ini" ] || FW=/usr/lib/firmware
+# Both files, non-empty regular files, in ONE directory: an empty pskey
+# in /lib/firmware (or the rf file only in /usr/lib/firmware) used to pin
+# FW to a directory bt-init then failed on, with no fallback.
+fw_ok() { [ -f "$1/bt_configure_pskey.ini" ] && [ -s "$1/bt_configure_pskey.ini" ] && [ -f "$1/bt_configure_rf.ini" ] && [ -s "$1/bt_configure_rf.ini" ]; }
+if ! fw_ok "$FW" && fw_ok /usr/lib/firmware; then FW=/usr/lib/firmware; fi
 
 # the WCN platform driver is loaded by changxing60-wifi; modprobe is a no-op if it is already there
 # A built-in driver is in neither /proc/modules nor modprobe's reach, and
@@ -30,16 +34,23 @@ for n in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
 # once and persisted in /etc/changxing60/bdaddr. The old derivation hashed /etc/machine-id,
 # which is empty in the shipped image (assemble.sh truncates it), so every device hashed the
 # same empty string and presented the identical BDADDR.
-BDADDR=$(sed -n 's/^BDADDR=\([0-9A-Fa-f:]\{17\}\)$/\1/p' "$CONF" 2>/dev/null | tail -n1)
-# reject multicast/broadcast/zero first octet from conf or state alike
+BDADDR=$(sed -n 's/^BDADDR=//p' "$CONF" 2>/dev/null | tail -n1 | tr -d ' \r')
+# reject multicast and zero first octet from conf or state alike: a
+# 00:xx:... address is not a usable unicast identity either
 valid_bdaddr() {
     case $1 in [0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;; *) return 1 ;; esac
     first=$((0x$(echo "$1" | cut -c1-2)))
-    [ $((first & 1)) -eq 0 ] && [ "$1" != "00:00:00:00:00:00" ]
+    [ "$first" -ne 0 ] && [ $((first & 1)) -eq 0 ]
 }
-valid_bdaddr "$BDADDR" || BDADDR=
+# A BDADDR= line that does not parse must say so, not silently fall
+# back to a generated address the user did not ask for.
+if [ -n "$BDADDR" ] && ! valid_bdaddr "$BDADDR"; then
+    echo "bluetooth-start: ignoring invalid BDADDR in $CONF: $BDADDR" >&2
+    BDADDR=
+fi
 if [ -z "$BDADDR" ]; then
     if ! valid_bdaddr "$(cat "$STATE" 2>/dev/null)"; then
+        [ -s "$STATE" ] && echo "bluetooth-start: regenerating invalid BDADDR state in $STATE" >&2
         mkdir -p "${STATE%/*}"
         h=$(dd if=/dev/urandom bs=6 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
         [ "${#h}" -eq 12 ] || { echo "bluetooth-start: cannot read 6 random bytes from /dev/urandom for BDADDR" >&2; exit 1; }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run commands on the changxing60 over telnet (busybox telnetd + /bin/login). stdlib only.
-usage: changxing60-telnet.py 'command'   env: CHANGXING60_HOST (192.168.77.1), CHANGXING60_USER/CHANGXING60_PASS (ubuntu)"""
+usage: CHANGXING60_PASS=... changxing60-telnet.py 'command'   env: CHANGXING60_HOST (192.168.77.1), CHANGXING60_USER (ubuntu), CHANGXING60_PASS (required, no default)"""
 import os, re, socket, sys, time
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 
@@ -34,9 +34,12 @@ def read_until(sock, needles, timeout):
             pass
     return buf
 
+pw = os.environ.get('CHANGXING60_PASS')
+if not pw:
+    sys.exit('set CHANGXING60_PASS (no default password)')
 s = socket.create_connection((os.environ.get('CHANGXING60_HOST', '192.168.77.1'), 23), 10)
 read_until(s, [b'login: '], 15); s.sendall(os.environ.get('CHANGXING60_USER', 'ubuntu').encode() + b'\r\n')
-read_until(s, [b'assword: '], 15); s.sendall(os.environ.get('CHANGXING60_PASS', 'ubuntu').encode() + b'\r\n')
+read_until(s, [b'assword: '], 15); s.sendall(pw.encode() + b'\r\n')
 read_until(s, [b'$ ', b'# '], 20)
 tag = 'CHANGXING60END%d' % int(time.time())
 s.sendall(('stty -echo; %s; echo; echo %s\r\n' % (' '.join(sys.argv[1:]), tag)).encode())

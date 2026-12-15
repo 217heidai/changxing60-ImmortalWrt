@@ -145,8 +145,11 @@ static int hci_cmd(int fd, uint16_t op, const uint8_t *param, int len)
 
 int main(int argc, char **argv)
 {
-	const char *dev = "/dev/ttyBT0", *pskey = "/usr/lib/firmware/bt_configure_pskey.ini";
-	const char *rf = "/usr/lib/firmware/bt_configure_rf.ini", *addr = NULL;
+	/* build-rootfs.sh installs the vendor firmware in /lib/firmware;
+	 * /usr/lib/firmware is only the fallback (same order as bluetooth-start). */
+	const char *dev = "/dev/ttyBT0", *pskey = "/lib/firmware/bt_configure_pskey.ini";
+	const char *rf = "/lib/firmware/bt_configure_rf.ini", *addr = NULL;
+	int pskey_given = 0, rf_given = 0;
 	char *extra[16];
 	int nextra = 0;
 	static uint32_t pv[64][16], rv[32][16];
@@ -156,8 +159,8 @@ int main(int argc, char **argv)
 	while ((c = getopt(argc, argv, "d:p:r:a:vx:")) != -1) {
 		switch (c) {
 		case 'd': dev = optarg; break;
-		case 'p': pskey = optarg; break;
-		case 'r': rf = optarg; break;
+		case 'p': pskey = optarg; pskey_given = 1; break;
+		case 'r': rf = optarg; rf_given = 1; break;
 		case 'a': addr = optarg; break;
 		case 'v': verbose = 1; break;
 		case 'x': if (nextra < 16) extra[nextra++] = optarg; break;
@@ -166,6 +169,12 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
+	if (!pskey_given && access(pskey, R_OK) != 0 &&
+	    access("/usr/lib/firmware/bt_configure_pskey.ini", R_OK) == 0)
+		pskey = "/usr/lib/firmware/bt_configure_pskey.ini";
+	if (!rf_given && access(rf, R_OK) != 0 &&
+	    access("/usr/lib/firmware/bt_configure_rf.ini", R_OK) == 0)
+		rf = "/usr/lib/firmware/bt_configure_rf.ini";
 	if (load_ini(pskey, pskey_fields, pv) || load_ini(rf, rf_fields, rv)) return 1;
 	if (addr) {
 		unsigned int m[6];

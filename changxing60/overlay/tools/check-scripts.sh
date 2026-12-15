@@ -39,10 +39,11 @@ fail=0
 interp() {
     head -c 2 "$1" 2>/dev/null | grep -q '#!' || return 1
     set -- $(head -n1 "$1" 2>/dev/null | sed 's/^#!//')
-    case ${1:-} in
-        */env) shift; printf '%s\n' "${1:-}" ;;
-        *)     printf '%s\n' "${1##*/}" ;;
-    esac
+    case ${1:-} in */env|env) shift ;; esac
+    # busybox is a multicall binary: "#!/bin/busybox sh" (boot/init) names
+    # sh, not busybox -- taking the first word skipped it silently.
+    case ${1:-} in */busybox|busybox) shift ;; esac
+    printf '%s\n' "${1##*/}"
 }
 
 check() {
@@ -56,9 +57,14 @@ check() {
         sh|dash|ash)  out=$(sh -n "$f" 2>&1); st=$? ;;
         bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
         python3|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
-        # rc.common scripts are sh fragments behind a wrapper; anything else is not ours to judge
+        # rc.common scripts are sh fragments behind a wrapper
         rc.common|*rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
-        *) return 0 ;;
+        # Allowlisted, counted, not parsed: no host parser for nft/ucode on
+        # the runner, and the one node script is the view-check harness
+        # itself. Anything else unknown FAILS -- silently skipping it is
+        # how boot/init (busybox sh) and boot/e5-gpt (ucode) went unchecked.
+        nft|ucode|node) pass=$((pass + 1)); return 0 ;;
+        *) fail=$((fail + 1)); echo "FAIL $rel"; echo "       unknown interpreter: $i"; return 0 ;;
     esac
     if [ "$st" -eq 0 ] && [ -z "$out" ]; then
         pass=$((pass + 1))
@@ -166,6 +172,14 @@ check_views() {
 # passed, which is the failure this whole file exists to stop.
 check_views_runtime() {
     local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view out nfiles nfail st
+    # CI sets CHANGXING60_REQUIRE_NODE=1: there, a missing node is a
+    # failed check, not a note -- the runner image dropping node must
+    # not quietly turn this gate off.
+    if [ "${CHANGXING60_REQUIRE_NODE:-0}" = 1 ] && ! command -v node >/dev/null 2>&1; then
+        fail=$((fail + 1))
+        echo "FAIL node (CHANGXING60_REQUIRE_NODE=1 but node not found)"
+        return
+    fi
     [ -d "$dir" ] || return 0
     if ! command -v node >/dev/null 2>&1; then
         echo "note: node not found -- view JS was not executed (static require check only)"
@@ -195,6 +209,73 @@ check_views_runtime() {
     fi
 }
 
+# The CI workflow's inline run: blocks are scripts too, and nothing else
+# parse-checks them: a quoting slip there fails a job hours in (or, in a
+# cleanup step, never visibly). Extract every run: block (block scalar
+# or one-liner), neutralise ${{ }} expressions, and bash -n each -- the
+# runner's default shell. Located relative to ROOT in both layouts
+# (mu300 tree in CI, overlay source in this repo), or named outright by
+# CHANGXING60_WORKFLOW, in which case a missing file is a failure.
+check_workflow() {
+    local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st
+    if [ -z "$wf" ]; then
+        for cand in "$ROOT/../.github/workflows/build-changxing60-immortalwrt.yml" \
+                    "$ROOT/../../.github/workflows/build-changxing60-immortalwrt.yml"; do
+            [ -f "$cand" ] && { wf=$cand; break; }
+        done
+        [ -n "$wf" ] || return 0
+    fi
+    if [ ! -f "$wf" ]; then
+        fail=$((fail + 1)); echo "FAIL workflow (not found: $wf)"; return
+    fi
+    tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL workflow (mktemp)"; return; }
+    n=$(python3 - "$wf" "$tmp" <<'PYEOF'
+import re, sys
+from pathlib import Path
+lines = Path(sys.argv[1]).read_text().splitlines()
+out, i, n = Path(sys.argv[2]), 0, 0
+while i < len(lines):
+    m = re.match(r'^(\s*)(?:-\s+)?run:\s*(.*)$', lines[i])
+    if not m:
+        i += 1
+        continue
+    indent, val, start = len(m.group(1)), m.group(2).strip(), i + 1
+    i += 1
+    if val in ('|', '>', '|-', '>-', '|+', '>+'):
+        block = []
+        while i < len(lines):
+            ln = lines[i]
+            if ln.strip() and len(ln) - len(ln.lstrip()) <= indent:
+                break
+            block.append(ln)
+            i += 1
+        ind = min((len(l) - len(l.lstrip()) for l in block if l.strip()), default=0)
+        script = '\n'.join(l[ind:] if l.strip() else '' for l in block)
+    else:
+        script = val
+    script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', script)
+    (out / ('%d.sh' % start)).write_text(script + '\n')
+    n += 1
+print(n)
+PYEOF
+) || n=
+    if [ -z "$n" ] || [ "$n" -eq 0 ]; then
+        fail=$((fail + 1)); echo "FAIL workflow (no run: blocks extracted from $wf)"
+        rm -rf "$tmp"; return
+    fi
+    for f in "$tmp"/*.sh; do
+        out=$(bash -n "$f" 2>&1); st=$?
+        if [ "$st" -eq 0 ] && [ -z "$out" ]; then
+            pass=$((pass + 1))
+        else
+            fail=$((fail + 1))
+            echo "FAIL workflow run: block at line $(basename "$f" .sh) of $wf"
+            [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/       /'
+        fi
+    done
+    rm -rf "$tmp"
+}
+
 # Everything that could plausibly be a script. git ls-files would miss the working-tree rename that is
 # in flight (the whole point is to check what is on disk, not what is committed), so this walks the
 # tree -- minus the heavy or foreign parts.
@@ -206,7 +287,6 @@ done < <(find "$ROOT" \
     -path "$ROOT/work" -prune -o \
     -path "$ROOT/dumps" -prune -o \
     -path "$ROOT/upstream" -prune -o \
-    -path "$ROOT/android-vendor" -prune -o \
     -path '*/__pycache__' -prune -o \
     -path '*/node_modules' -prune -o \
     -path "$ROOT/openwrt/overlay/www" -prune -o \
@@ -215,6 +295,7 @@ done < <(find "$ROOT" \
 check_embedded
 check_views
 check_views_runtime
+check_workflow
 
 echo
 echo "$pass passed, $fail failed"

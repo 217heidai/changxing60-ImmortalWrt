@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""scp to the changxing60 with password auth (no sshpass). usage: changxing60-scp.py LOCAL REMOTE_PATH"""
+"""scp to the changxing60 with password auth (no sshpass). usage: CHANGXING60_PASS=... changxing60-scp.py LOCAL REMOTE_PATH (no default password)"""
 import os, pty, select, sys
-pw = os.environ.get('CHANGXING60_PASS', 'ubuntu').encode()
+pw = os.environ.get('CHANGXING60_PASS')
+if not pw:
+    sys.exit('set CHANGXING60_PASS (no default password)')
+pw = pw.encode()
 cmd = ['scp', '-O', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
        '-o', 'PubkeyAuthentication=no', sys.argv[1], 'ubuntu@192.168.77.1:' + sys.argv[2]]
 pid, fd = pty.fork()

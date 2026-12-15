@@ -101,10 +101,18 @@ for os in $OSES; do
     fi
     if [ "$DEFAULT_LINUX" = 1 ]; then echo linux > $R/etc/changxing60/default-boot; else rm -f $R/etc/changxing60/default-boot; fi
     if [ -n "$PWHASH" ]; then
-        case $os in
-            ubuntu) sed -i "s|^ubuntu:[^:]*:|ubuntu:$PWHASH:|" $R/etc/shadow ;;
-            openwrt) sed -i "s|^root:[^:]*:|root:$PWHASH:|" $R/etc/shadow ;;
+        # A hash with sed metacharacters (|, &) would corrupt or
+        # silently no-op the substitution below, shipping the locked
+        # account the user thinks they set a password on.
+        case $PWHASH in *[!A-Za-z0-9./$]*)
+            say "PWHASH is not a SHA-512 crypt hash"; exit 1 ;;
         esac
+        case $os in ubuntu) acct=ubuntu ;; openwrt) acct=root ;; *) acct= ;; esac
+        if [ -n "$acct" ]; then
+            sed -i "s|^$acct:[^:]*:|$acct:$PWHASH:|" $R/etc/shadow
+            grep -Fq "$acct:$PWHASH:" $R/etc/shadow || {
+                say "no $acct entry in $R/etc/shadow: password not set"; exit 1; }
+        fi
     fi
     rm -f $tarball
 done

@@ -69,14 +69,17 @@ if [ -f "$MANIFEST" ]; then
     done
   done < "$MANIFEST"
 fi
+# Manifest lands (atomically) BEFORE the copy: killed mid-copy, the
+# next run still knows the full overlay set and simply re-copies;
+# with the old order it cleaned up against a stale manifest.
+cp "$new_list" "$MANIFEST.part.$$" && mv "$MANIFEST.part.$$" "$MANIFEST"
 cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
-cp "$new_list" "$MANIFEST"
 
 # Overlay scripts edited through the GitHub API lose their executable bit
 # (stored 100644), so the cp above can overwrite mu300's executable script
 # with a non-executable one and direct invocation fails (run #19:
 # openwrt/build-rootfs.sh Permission denied). Restore +x on all scripts.
-find "$WORK" -name '*.sh' -exec chmod +x {} +
+find "$WORK" -path "$WORK/.git" -prune -o -type f -name '*.sh' -exec chmod +x {} +
 
 # 2. Apply unified-diff patches. A patch that does not apply cleanly stops the
 # build: it means upstream changed the same lines, and the change needs review

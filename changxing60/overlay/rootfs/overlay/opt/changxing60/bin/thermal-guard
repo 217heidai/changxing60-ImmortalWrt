@@ -8,6 +8,10 @@
 HOT=${CHANGXING60_THERMAL_HOT:-85000}
 COOL=${CHANGXING60_THERMAL_COOL:-75000}
 CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
+# Cap state survives a guard restart (not a reboot: cpufreq resets
+# there anyway), or a restarted guard never raises a cap it set
+# before dying and the policy stays capped until reboot.
+STATE_DIR=${CHANGXING60_THERMAL_STATE:-/run/changxing60-thermal-guard}
 
 zone_type() { cat "$1/type" 2>/dev/null; }
 is_cpu_zone() {
@@ -57,6 +61,12 @@ step() {
     local p=$1 dir=$2 cur prev= f next= name ours ceil
     name=$(basename "$p" | tr -c 'A-Za-z0-9_' '_')
     eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
+    if [ -z "$ours" ] && [ -f "$STATE_DIR/$name" ]; then
+        read -r ours ceil < "$STATE_DIR/$name" 2>/dev/null || { ours=; ceil=; }
+        case $ours in ''|*[!0-9]*) ours=; ceil= ;; esac
+        case $ceil in ''|*[!0-9]*) ceil= ;; esac
+        eval "cap_$name=$ours"; eval "ceil_$name=$ceil"
+    fi
     read -r cur < "$p/scaling_max_freq" 2>/dev/null || return 0
     if [ "$dir" -gt 0 ]; then
         # only raise what we lowered, and only while it is still our value
@@ -76,19 +86,23 @@ step() {
         [ "$next" -gt "$cur" ] || return 0
     fi
     if echo "$next" > "$p/scaling_max_freq" 2>/dev/null; then
-        # ceil is the lowest limit seen before we lowered, not the first:
-        # a cap the user set by hand below ours, then a hot step from
-        # there, must not be raised back past the hand-set value when it
-        # cools -- ceil=min(ceil, cur) on lowering, but only when cur is
-        # not our own cap: lowering again from our own value would drag
-        # ceil down one step per hot tick, and cooling would then only
-        # ever restore that one step.
-        if [ "$dir" -lt 0 ] && [ "$cur" != "$ours" ] && { [ -z "$ceil" ] || [ "$cur" -lt "$ceil" ]; }; then
+        # ceil is the limit that was in force just before we lowered,
+        # whenever that limit was not our own cap: cur != ours means an
+        # external hand set it (lower or higher than any earlier ceil),
+        # so ceil=$cur exactly -- min() would refuse to restore a
+        # hand-raised limit, and lowering again from our own value must
+        # not drag ceil down one step per hot tick.
+        if [ "$dir" -lt 0 ] && [ "$cur" != "$ours" ]; then
             ceil=$cur; eval "ceil_$name=$cur"
         fi
         eval "cap_$name=$next"
         if [ "$dir" -gt 0 ] && [ "$next" = "$ceil" ]; then
             eval "cap_$name="; eval "ceil_$name="
+            rm -f "$STATE_DIR/$name"
+        else
+            mkdir -p "$STATE_DIR" 2>/dev/null &&
+                printf '%s %s\n' "$next" "$ceil" > "$STATE_DIR/$name.tmp" &&
+                mv "$STATE_DIR/$name.tmp" "$STATE_DIR/$name"
         fi
     fi
 }

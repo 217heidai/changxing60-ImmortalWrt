@@ -59,6 +59,14 @@ case "${1:-} ${2:-}" in
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"
                     exit 0
                 fi
+                # A failed NR attempt may have half-applied (freq set,
+                # mode refused): reset before the LTE attempt, or the
+                # LTE lock ships on top of a half NR lock. If the reset
+                # itself fails, do not layer LTE over it either.
+                if [ "$rat" = nr ] &&
+                   ! /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
+                    break
+                fi
             done
             if [ -n "$tried" ]; then
                 [ -n "$last_out" ] && printf '%s\n' "$last_out"

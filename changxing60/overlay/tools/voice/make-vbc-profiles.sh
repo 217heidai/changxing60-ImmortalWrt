@@ -4,9 +4,12 @@
 #
 #   tools/voice/make-vbc-profiles.sh [XMLDIR] [-o OUTDIR]
 #
-# XMLDIR defaults to work/audio/odm-xml, OUTDIR to firmware/ (which build-rootfs.sh copies into
-# /lib/firmware in the image -- see its line 100). Neither is in git: firmware/ is ignored as
-# proprietary build input, and work/ is ignored wholesale.
+# XMLDIR defaults to work/audio/odm-xml, OUTDIR to firmware/ (the local staging dir
+# build-rootfs.sh gates and copies into /lib/firmware in the image). work/ is ignored
+# wholesale; the local firmware/ staging dir is not committed either, but the eleven
+# gated files -- these three profiles included -- ARE committed under inputs/firmware/
+# for CI (see inputs/firmware/README.md), so regenerate and update that copy (and its
+# SHA256SUMS) when the profiles change.
 #
 # WHERE THE XML COMES FROM, and why this is not a device step. The four profiles are not stored as
 # binaries anywhere on the handset -- not in the rootfs, not in the vendor image, not in any

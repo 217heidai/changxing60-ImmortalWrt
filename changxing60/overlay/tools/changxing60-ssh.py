@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Run a command on the changxing60 over SSH with password auth (no sshpass needed).
-usage: CHANGXING60_PASS=ubuntu changxing60-ssh.py 'command'   (host 192.168.77.1, user ubuntu)"""
+usage: CHANGXING60_PASS=... changxing60-ssh.py 'command'   (host 192.168.77.1, user ubuntu; no default password)"""
 import os, pty, select, sys, time
 host = os.environ.get('CHANGXING60_HOST', 'ubuntu@192.168.77.1')
-pw = os.environ.get('CHANGXING60_PASS', 'ubuntu').encode()
+pw = os.environ.get('CHANGXING60_PASS')
+if not pw:
+    sys.exit('set CHANGXING60_PASS (no default password)')
+pw = pw.encode()
 cmd = ['ssh', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR',
        '-o', 'PubkeyAuthentication=no', host, ' '.join(sys.argv[1:]) + '; sleep 0.5']
 pid, fd = pty.fork()

@@ -10,7 +10,12 @@ board config, no Bluetooth PSKey/RF, no VBC call-audio profiles.
 These are proprietary blobs from the owner's own 7552N; they are not in
 `inputs/android-subset.tar.gz`. Put the files here (exact names, flat, no
 subdirectories) and commit them. `.gitkeep` and this README are stripped
-again when CI stages the directory.
+again when CI stages the directory. `SHA256SUMS` pins all eleven files:
+`build-rootfs.sh` verifies it when present (the CI staging carries it)
+and keeps it out of the image; regenerate it whenever a blob changes.
+The committed `bt_configure_pskey.ini` has `device_addr` zeroed --
+`bluetooth-start` supplies the per-device BDADDR at runtime, so no
+real device address belongs in this repo.
 
 ## From the device (install.sh pulls the same set)
 

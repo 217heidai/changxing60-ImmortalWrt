@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run shell commands on the changxing60 over its USB CDC-ACM console (ttyGS0 getty).
-usage: changxing60-serial.py [--user U --password P] 'command; command'   (stdlib only)"""
+usage: CHANGXING60_PASS=... changxing60-serial.py [--user U --password P] 'command; command'   (stdlib only)"""
 import argparse, glob, os, select, sys, termios, time, tty
 
 def open_port():
@@ -33,7 +33,7 @@ def read_until(fd, needles, timeout):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--user', default='ubuntu')
-    ap.add_argument('--password', default='ubuntu')
+    ap.add_argument('--password', default=os.environ.get('CHANGXING60_PASS'))
     ap.add_argument('--timeout', type=float, default=60)
     ap.add_argument('command')
     a = ap.parse_args()
@@ -41,6 +41,8 @@ def main():
     os.write(fd, b'\r')
     out = read_until(fd, [b'login:', b'$ ', b'# '], 10)
     if b'login:' in out:
+        if not a.password:
+            sys.exit('login required: set CHANGXING60_PASS or pass --password (no default password)')
         os.write(fd, a.user.encode() + b'\r')
         read_until(fd, [b'assword:'], 10)
         os.write(fd, a.password.encode() + b'\r')

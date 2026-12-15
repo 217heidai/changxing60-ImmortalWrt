@@ -117,15 +117,28 @@ MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
 case "$MU300_REV" in *[!0-9a-f]*|'') die "bad mu300-rev.txt (want 40 lowercase hex): $MU300_REV";; esac
 [ "${#MU300_REV}" -eq 40 ] || die "bad mu300-rev.txt (want 40 lowercase hex): $MU300_REV"
 E5_REV=$(cat "$SCRIPT_DIR/e5-rev.txt") || die "cannot read $SCRIPT_DIR/e5-rev.txt"
-[ -n "$E5_REV" ] || die "empty $SCRIPT_DIR/e5-rev.txt"
+case "$E5_REV" in *[!0-9a-f]*|'') die "bad e5-rev.txt (want 40 lowercase hex): $E5_REV";; esac
+[ "${#E5_REV}" -eq 40 ] || die "bad e5-rev.txt (want 40 lowercase hex): $E5_REV"
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
     VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
     case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
     rm -f "$OUT/$VERSION/BUILD-RUN.json"
 fi
+# A quoted rootfs glob must resolve to exactly one tarball here, not
+# pick the first of several stale ones (or die later as a missing file
+# named with a literal *): the workflow gates its glob the same way.
+case "$ROOTFS" in *[*?[]*)
+    set -- $ROOTFS
+    [ $# -eq 1 ] && [ -f "$1" ] || die "--rootfs glob must match exactly one file, got: $*"
+    ROOTFS=$1 ;;
+esac
 PKGNAME="changxing60-$VERSION"
 OUTDIR="$OUT/$VERSION"
+# A failed run must not leave the previous run's package trio at the
+# release path for an upload step to pick up as this run's output
+# (BUILD-RUN.json is deleted above for the same reason).
+rm -f "$OUTDIR/$PKGNAME.zip" "$OUTDIR/$PKGNAME.zip.sha256" "$OUTDIR/$PKGNAME.json"
 # The mu300 tree the boot material is taken from must be the pinned
 # revision the package stamps claim (build-rootfs.sh gates its tree
 # the same way); a tree at another HEAD would ship unpinned boot code
@@ -145,7 +158,7 @@ need_file "$BUSYBOX"; need_exec "$BUSYBOX"
 # with exec format error mid-install. file(1) names the architecture.
 check_arm64() {
     command -v file >/dev/null 2>&1 || die "missing host tool: file"
-    file "$1" | grep -q 'ARM aarch64' || die "not an ARM64 binary: $1"
+    file -b "$1" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "not an ARM64 binary: $1"
 }
 check_arm64 "$BUSYBOX"
 need_dir "$DUMPS"
@@ -172,12 +185,19 @@ done
 # The modules dir must hold every module the boot image's module-order lists.
 n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 [ "$n_ko" -gt 0 ] || die "no .ko files in --modules $MODULES"
+# Spot-check architecture early: a wrong-arch Image/.ko set (x86_64
+# build output, another board) passes every existence check and only
+# fails on the device. The arm64 Image header magic is "ARMd" at
+# offset 56; .ko are ELF, so check_arm64 applies to a sample one.
+[ "$(od -An -tx1 -j 56 -N 4 "$KERNEL" 2>/dev/null | tr -d ' \n')" = 41524d64 ] ||
+    die "kernel is not an ARM64 Image (no ARMd magic at offset 56): $KERNEL"
+for ko in "$MODULES"/*.ko; do check_arm64 "$ko"; break; done
 
 # Root (or sudo) is needed: mke2fs -d populates the image from the rootfs
 # tree, and the tree must be owned by root:root inside the image.
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
-for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file; do
+for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
 
@@ -200,8 +220,8 @@ else
     need_file "$LOGDW"; need_exec "$LOGDW"
 fi
 # Sanity: it must be a static ARM64 ELF, or the boot ramdisk cannot run it.
-file "$LOGDW" | grep -q 'ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
-file "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked (must be static): $LOGDW"
+file -b "$LOGDW" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
+file -b "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked (must be static): $LOGDW"
 
 # --- rootfs: extract first (boot ramdisk takes its ucode set from here) ---
 ROOT="$WORK/rootfs"
@@ -218,7 +238,8 @@ keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extra
 # pre-overlay tarball would package cleanly into a release that boots
 # without the changxing60 services. build-rootfs.sh gates the marker in
 # the image it builds; re-check the extracted tree that actually ships.
-grep -q '^changxing60-overlay' "$ROOT/etc/changxing60/overlay-marker" 2>/dev/null ||
+{ [ -f "$ROOT/etc/changxing60/overlay-marker" ] && [ ! -L "$ROOT/etc/changxing60/overlay-marker" ] &&
+  grep -qx 'changxing60-overlay v1' "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
     die "rootfs has no changxing60 overlay marker (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built before the marker existed"
 mkdir -p "$ROOT/usr/libexec"
 check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
@@ -321,8 +342,8 @@ copy_closure() {
             # Must be an ARM64 ELF (musl), or the on-device tools cannot run:
             # ELF64 little-endian magic plus e_machine EM_AARCH64 (b7 00 at
             # offset 18); magic alone would pass an x86_64 ELF64 binary.
-            head -c 20 "$src" | od -An -tx1 | tr -d '\n' | \
-                grep -q '7f 45 4c 46 02 01.*b7 00' || \
+            head -c 20 "$src" | od -An -tx1 | tr -d ' \n' | \
+                grep -qE '^7f454c460201[0-9a-f]{24}b700$' || \
                 die "copy_closure: $name is not an ARM64 ELF"
             mkdir -p "$dest/$(dirname "$name")"
             cp "$src" "$dest/$name"; chmod 755 "$dest/$name"
@@ -332,6 +353,12 @@ copy_closure() {
             # likewise fatal, not an empty dependency list.
             dyn=$(readelf -d "$src") || die "copy_closure: readelf failed on $name"
             for lib in $(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+                # A NEEDED name is a bare soname; a / (or space/glob
+                # char, which the pending word-split would mangle)
+                # would resolve outside lib/ and usr/lib/.
+                case "$lib" in ''|*[!A-Za-z0-9._+-]*)
+                    die "copy_closure: $name has a bad NEEDED library name: $lib" ;;
+                esac
                 found=
                 for d in lib usr/lib; do
                     if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; found=1; break; fi
@@ -529,8 +556,8 @@ PYEOF
 # step would pick it up as the finished package.
 mkdir -p "$OUTDIR"
 ARCHIVE="$(cd "$OUTDIR" && pwd)/$PKGNAME.zip"
-ARCHIVE_TMP="$(cd "$OUTDIR" && pwd)/.$PKGNAME.zip.part"
-trap '$SUDO rm -rf "$WORK"; rm -f "$ARCHIVE_TMP"' EXIT INT TERM
+ARCHIVE_TMP="$(cd "$OUTDIR" && pwd)/.$PKGNAME.zip.part.$$"
+trap '$SUDO rm -rf "$WORK"; rm -f "$ARCHIVE_TMP" "$OUTDIR"/.*.part.$$' EXIT INT TERM
 rm -f "$ARCHIVE_TMP"
 (cd "$STAGE" && zip -q -r "$ARCHIVE_TMP" .)
 [ -f "$ARCHIVE_TMP" ] || die "zip failed: $ARCHIVE_TMP"
@@ -571,22 +598,28 @@ print('package validated:', archive)
 PYEOF
 unzip -l "$ARCHIVE_TMP"
 mv "$ARCHIVE_TMP" "$ARCHIVE"
-(cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > "$PKGNAME.zip.sha256")
-cp "$STAGE/files/BUILD.json" "$OUTDIR/$PKGNAME.json"
+# Sidecars land via .part.$$ + mv like the zip: a killed run must not
+# leave a truncated .sha256/.json beside a good zip.
+(cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > ".$PKGNAME.zip.sha256.part.$$" \
+    && mv ".$PKGNAME.zip.sha256.part.$$" "$PKGNAME.zip.sha256")
+cp "$STAGE/files/BUILD.json" "$OUTDIR/.$PKGNAME.json.part.$$"
+mv "$OUTDIR/.$PKGNAME.json.part.$$" "$OUTDIR/$PKGNAME.json"
 # BUILD-RUN.json claims state=verified, so it is written last: only
 # after the validation above passed and nothing after it can fail the
 # run and leave a verified stamp on an unfinished package.
-python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" <<'PYEOF'
+python3 - "$OUTDIR" "$PKGNAME" "$VERSION" "$MU300_REV" "$EPOCH" "$$" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 out, name, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+part = out / ('.BUILD-RUN.json.part.' + sys.argv[6])
 z = out / (name + '.zip')
-(out / 'BUILD-RUN.json').write_text(json.dumps({
+part.write_text(json.dumps({
     'state': 'verified', 'profile': 'changxing60', 'version': version,
     'mu300_rev': rev, 'build_epoch': epoch,
     'assets': [{'profile': 'changxing60', 'file': z.name,
                 'bytes': z.stat().st_size,
                 'sha256': hashlib.sha256(z.read_bytes()).hexdigest()}],
 }, indent=2) + '\n')
+part.replace(out / 'BUILD-RUN.json')
 PYEOF
 echo "$PROG: wrote $ARCHIVE"

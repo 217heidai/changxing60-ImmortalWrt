@@ -57,7 +57,7 @@ fi
 echo "kernel release from module vermagic: $KREL"
 
 # Required inputs, checked FIRST -- before the tarball download, the checksum fetch and the two
-# container runs below. The `opt` helper further down expands to NOTHING when a path is absent, so a
+# container runs below. The optional mounts further down expand to NOTHING when a path is absent, so a
 # missing input does not fail the build: it silently produces an image without it, and nothing
 # downstream notices. That is not hypothetical. tools/bt-init/changxing60-bt-init was absent from the
 # repository for as long as this script existed, so every rebuild quietly dropped the Bluetooth init
@@ -69,7 +69,7 @@ echo "kernel release from module vermagic: $KREL"
 # builds busybox, logdw and bt-init -- and only then calls this script with CHANGXING60_INPUTS=$WORK.
 # So running this script directly, which its own usage line above invites, omits both. Name them here
 # so that mistake is a failed build with a reason, not an image that boots and has no WAN. Checked up
-# here rather than beside `opt` so the failure costs a second instead of a download and an apt-get.
+# here rather than beside the mounts so the failure costs a second instead of a download and an apt-get.
 for req in busybox android-subset; do
     if [ ! -e "$IN/$req" ]; then
         echo "build-rootfs: required input $IN/$req is missing." >&2
@@ -80,8 +80,8 @@ for req in busybox android-subset; do
     fi
 done
 
-# Vendor firmware, same silent-omission shape and worse: the `opt firmware`
-# mount below expands to nothing when $IN/firmware is absent, so CI -- which
+# Vendor firmware, same silent-omission shape and worse: the optional
+# firmware mount below expands to nothing when $IN/firmware is absent, so CI -- which
 # never staged it -- shipped images whose /lib/firmware held only
 # regulatory.db: no WCN/GNSS modem firmware, no Wi-Fi board config, no
 # Bluetooth PSKey/RF, no VBC call-audio profiles, and every job green.
@@ -95,7 +95,7 @@ audio_structure dsp_vbc cvs"
 fw_missing=
 fw_have=0
 for f in $FW_FILES; do
-    if [ -s "$IN/firmware/$f" ]; then fw_have=$((fw_have + 1)); else fw_missing="$fw_missing $f"; fi
+    if [ -f "$IN/firmware/$f" ] && [ -s "$IN/firmware/$f" ]; then fw_have=$((fw_have + 1)); else fw_missing="$fw_missing $f"; fi
 done
 if [ -n "$fw_missing" ]; then
     echo "build-rootfs: vendor firmware missing or empty in $IN/firmware:" >&2
@@ -107,6 +107,27 @@ if [ -n "$fw_missing" ]; then
     exit 1
 fi
 echo "vendor firmware: $fw_have/11 files in $IN/firmware"
+# Content gate, not just presence: inputs/firmware/SHA256SUMS pins all
+# eleven blobs, and CI stages it alongside them, so a corrupted or
+# swapped blob fails here instead of on the device. A device-pulled
+# local set carries no manifest (its pskey is device-specific) and
+# skips this; the manifest itself never ships (removed in the image).
+if [ -f "$IN/firmware/SHA256SUMS" ]; then
+    for f in $FW_FILES; do
+        grep -q "  $f\$" "$IN/firmware/SHA256SUMS" || {
+            echo "build-rootfs: $f not listed in $IN/firmware/SHA256SUMS" >&2; exit 1; }
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$IN/firmware" && sha256sum -c SHA256SUMS >/dev/null) || {
+            echo "build-rootfs: vendor firmware sha256 mismatch in $IN/firmware" >&2; exit 1; }
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$IN/firmware" && shasum -a 256 -c SHA256SUMS >/dev/null) || {
+            echo "build-rootfs: vendor firmware sha256 mismatch in $IN/firmware" >&2; exit 1; }
+    else
+        echo "build-rootfs: no sha256sum/shasum to verify $IN/firmware/SHA256SUMS" >&2; exit 1
+    fi
+    echo "vendor firmware: sha256 manifest verified (11 files)"
+fi
 
 # Staleness of the module set. install.sh refreshes $IN/out/modules from $KOUT/modules on every run,
 # so a direct build after a kernel rebuild ships whatever $IN happened to hold last. That is the same
@@ -140,13 +161,16 @@ want=$(sed -n "s/^\([0-9a-f]\{64\}\) \*$TARBALL$/\1/p" "$SUMS/sha256sums")
 rm -rf "$SUMS"
 [ -n "$want" ] || { echo "$TARBALL is not in the signed sha256sums" >&2; exit 1; }
 if [ ! -f "openwrt/$TARBALL" ]; then
-    rm -f "openwrt/$TARBALL.part"
-    curl -fL -o "openwrt/$TARBALL.part" "$URL/$TARBALL" ||
-        { rm -f "openwrt/$TARBALL.part"; echo "download failed: $URL/$TARBALL" >&2; exit 1; }
-    have=$(shasum -a 256 "openwrt/$TARBALL.part" 2>/dev/null || sha256sum "openwrt/$TARBALL.part")
+    # Per-process .part name: two concurrent builds sharing one fixed
+    # .part path truncate and checksum each other.
+    PART="openwrt/$TARBALL.part.$$"
+    rm -f "$PART"
+    curl -fL -o "$PART" "$URL/$TARBALL" ||
+        { rm -f "$PART"; echo "download failed: $URL/$TARBALL" >&2; exit 1; }
+    have=$(shasum -a 256 "$PART" 2>/dev/null || sha256sum "$PART")
     [ "${have%% *}" = "$want" ] ||
-        { rm -f "openwrt/$TARBALL.part"; echo "checksum mismatch for downloaded $TARBALL (deleted, not cached)" >&2; exit 1; }
-    mv "openwrt/$TARBALL.part" "openwrt/$TARBALL"
+        { rm -f "$PART"; echo "checksum mismatch for downloaded $TARBALL (deleted, not cached)" >&2; exit 1; }
+    mv "$PART" "openwrt/$TARBALL"
 else
     have=$(shasum -a 256 "openwrt/$TARBALL" 2>/dev/null || sha256sum "openwrt/$TARBALL")
     # A cache entry that fails the signed checksum is deleted, not kept:
@@ -160,7 +184,6 @@ REGDB=$(mktemp -d)
 docker run --rm --platform linux/arm64 -v "$REGDB":/o ubuntu:26.04 sh -c \
   "apt-get update -qq >/dev/null && apt-get install -y -qq wireless-regdb >/dev/null && cp /usr/lib/firmware/regulatory.db /usr/lib/firmware/regulatory.db.p7s /o/"
 
-opt() { [ -e "$IN/$1" ] && echo "-v $IN/$1:/in/$2:ro" || true; }
 # Checkout-resident build outputs. install.sh stages device-pulled and generated inputs into $IN
 # (busybox, android-subset, firmware, modules, logdw, bt-init) but it never stages these three: they
 # are produced inside the checkout by our own build scripts. Resolving them against $IN therefore
@@ -168,7 +191,6 @@ opt() { [ -e "$IN/$1" ] && echo "-v $IN/$1:/in/$2:ro" || true; }
 # without the internal panel (out/display, the six modules from kernel/build-internal-display.sh),
 # without the screen tools (tools/screen/out: changxing60-screen, keyinject, wifimac) and without the
 # 6.18 out-of-tree modules (upstream/out/modules). Resolve them against $TOP instead.
-optt() { [ -e "$TOP/$1" ] && echo "-v $TOP/$1:/in/$2:ro" || true; }
 
 # Rootfs patches (mu300-linux openwrt/patches/, kept in the tree): fw4 flowtable
 # device collection (sipa into the table) and the 5.4 flowtable ordering, plus the
@@ -219,7 +241,7 @@ echo "device tools: screen keyinject wifimac modemd bt-init modem-ioctl built"
 # plus e_machine EM_AARCH64 (b7 00 at offset 18), same check package.sh
 # applies to its closure copies; no file(1) dependency on the host.
 arm64_elf() {
-    head -c 20 "$1" | od -An -tx1 | tr -d '\n' | grep -q '7f 45 4c 46 02 01.*b7 00'
+    head -c 20 "$1" | od -An -tx1 | tr -d ' \n' | grep -qE '^7f454c460201[0-9a-f]{24}b700$'
 }
 for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyinject" \
     "$TOP/tools/screen/out/wifimac" "$TOP/tools/modem/changxing60-modemd" \
@@ -242,10 +264,19 @@ echo "key binaries: ARM64 ELF verified (device tools, busybox, modem_control)"
 # mu300-linux adapters from this tree, staged here.
 UFI_REV=7f725a2e58d9e86c6fbb98b637b8cbbdf7b66eca
 UFI_DIR=$IN/ufi-tools
-if [ ! -d "$UFI_DIR/plugin" ]; then
+if [ ! -d "$UFI_DIR/plugin/.git" ]; then
     mkdir -p "$UFI_DIR"
     git clone -q https://github.com/kanoqwq/ufi_tools_openwrt_plugin "$UFI_DIR/plugin"
     git -C "$UFI_DIR/plugin" checkout -q "$UFI_REV"
+elif [ "$(git -C "$UFI_DIR/plugin" rev-parse HEAD 2>/dev/null)" != "$UFI_REV" ]; then
+    # Cached checkout (CI cache restore-keys can hand back an older
+    # rev): fetch and move to the pin instead of failing the HEAD
+    # check below. A dirty tree makes checkout refuse, which is the
+    # local-modifications error below, not a silent overwrite.
+    git -C "$UFI_DIR/plugin" fetch -q origin || {
+        echo "build-rootfs: cannot fetch ufi-tools plugin to reach $UFI_REV" >&2; exit 1; }
+    git -C "$UFI_DIR/plugin" checkout -q "$UFI_REV" || {
+        echo "build-rootfs: cannot check out ufi-tools plugin $UFI_REV (dirty cached checkout?)" >&2; exit 1; }
 fi
 [ "$(git -C "$UFI_DIR/plugin" rev-parse HEAD)" = "$UFI_REV" ] || {
     echo "build-rootfs: ufi-tools plugin checkout is not at $UFI_REV" >&2; exit 1; }
@@ -326,7 +357,23 @@ echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/
 OUTBASE=$(basename "$OUT")
 mkdir -p "$TOP/openwrt/.out"
 rm -f "$TOP/openwrt/.out/$OUTBASE" "$TOP/openwrt/.out/.$OUTBASE.part"
-# shellcheck disable=SC2046
+# Optional-input mounts accumulate in "$@" (quoted), never in a string
+# expanded unquoted: a checkout/input path containing spaces split into
+# bogus mounts. Absent optional inputs still expand to nothing, which is
+# why the required ones are hard-gated above.
+set --
+[ -e "$IN/out/modules.builtin" ] && set -- "$@" -v "$IN/out/modules.builtin:/in/modules.builtin:ro"
+[ -e "$IN/out/modules.builtin.modinfo" ] && set -- "$@" -v "$IN/out/modules.builtin.modinfo:/in/modules.builtin.modinfo:ro"
+[ -e "$IN/firmware" ] && set -- "$@" -v "$IN/firmware:/in/firmware:ro"
+[ -e "$IN/android-subset" ] && set -- "$@" -v "$IN/android-subset:/in/android-subset:ro"
+[ -e "$IN/android-gpu-subset" ] && set -- "$@" -v "$IN/android-gpu-subset:/in/android-gpu-subset:ro"
+[ -e "$IN/tools/logdw/logdw" ] && set -- "$@" -v "$IN/tools/logdw/logdw:/in/logdw:ro"
+[ -e "$IN/tools/bt-init/changxing60-bt-init" ] && set -- "$@" -v "$IN/tools/bt-init/changxing60-bt-init:/in/bt-init:ro"
+[ -e "$IN/tools/gpu/cltest" ] && set -- "$@" -v "$IN/tools/gpu/cltest:/in/cltest:ro"
+[ -e "$IN/busybox" ] && set -- "$@" -v "$IN/busybox:/in/busybox:ro"
+[ -e "$TOP/upstream/out/modules" ] && set -- "$@" -v "$TOP/upstream/out/modules:/in/mainline-modules:ro"
+[ -e "$TOP/out/display" ] && set -- "$@" -v "$TOP/out/display:/in/display:ro"
+[ -e "$TOP/tools/screen/out" ] && set -- "$@" -v "$TOP/tools/screen/out:/in/screen-tools:ro"
 docker run --rm --platform linux/arm64 \
   -v "$TOP/rootfs/overlay/opt/changxing60":/in/opt-changxing60:ro -v "$TOP/openwrt/overlay":/in/overlay:ro \
   -v "$TOP/tools":/in/tools:ro \
@@ -335,13 +382,9 @@ docker run --rm --platform linux/arm64 \
   -v "$TOP/openwrt/patches/wifi-scripts-no-dfs.patch":/in/wifi-scripts-no-dfs.patch:ro \
   -v "$TOP/openwrt/patches/wifi-scripts-wpa2-only.patch":/in/wifi-scripts-wpa2-only.patch:ro \
   -v "$TOP/boot/module-order.txt":/in/module-order.txt:ro -v "$IN/out/modules":/in/modules:ro \
-  $(opt out/modules.builtin modules.builtin) $(opt out/modules.builtin.modinfo modules.builtin.modinfo) \
-  $(opt firmware firmware) $(opt android-subset android-subset) $(opt android-gpu-subset android-gpu-subset) \
-  $(opt tools/logdw/logdw logdw) $(opt tools/bt-init/changxing60-bt-init bt-init) $(opt tools/gpu/cltest cltest) \
-  $(opt busybox busybox) $(optt upstream/out/modules mainline-modules) -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
-  $(optt out/display display) $(optt tools/screen/out screen-tools) \
+  "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
-  -e KREL=$KREL -e OUT="$OUTBASE" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
+  -e "KREL=$KREL" -e OUT="$OUTBASE" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
 # and the outer script stops parsing. That is not hypothetical: exactly that happened to a comment
@@ -522,14 +565,20 @@ mv $R/sbin/sysupgrade $R/sbin/sysupgrade.openwrt && mv $R/usr/libexec/changxing6
 M=$R/lib/modules/$KREL; mkdir -p $M
 cp /in/modules/*.ko $M/          # ubox kmodloader expects the modules flat in /lib/modules/<release>/
 for f in modules.builtin modules.builtin.modinfo; do [ -e /in/$f ] && cp /in/$f $M/; done
-mkdir -p $R/lib/firmware; cp -a /in/firmware/. $R/lib/firmware/
+mkdir -p $R/lib/firmware
+# Copy exactly the eleven gated files, not the whole staging dir: the
+# sha256 manifest, README and any stray file in $IN/firmware are build
+# inputs, not firmware, and must not ship in /lib/firmware.
+for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini audio_structure dsp_vbc cvs; do
+    cp /in/firmware/$f $R/lib/firmware/$f
+done
 cp /in/regdb/regulatory.db /in/regdb/regulatory.db.p7s $R/lib/firmware/
 # The host side gated these eleven in $IN/firmware; re-gate what actually
 # landed in the image, so a mount or copy that dropped one fails here
 # instead of shipping a /lib/firmware with only regulatory.db in it.
 fw_included=0
 for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini audio_structure dsp_vbc cvs; do
-    test -s $R/lib/firmware/$f || { echo "build-rootfs: vendor firmware missing or empty in image: lib/firmware/$f" >&2; exit 1; }
+    test -f $R/lib/firmware/$f && test -s $R/lib/firmware/$f || { echo "build-rootfs: vendor firmware missing, empty or not a regular file in image: lib/firmware/$f" >&2; exit 1; }
     fw_included=$((fw_included + 1))
 done
 echo "vendor firmware included: $fw_included/11 in /lib/firmware"
@@ -548,6 +597,15 @@ if [ -d /in/display ]; then
     cp /in/display/*.ko $M/
 fi
 [ -e /in/display ] && echo "display modules: $(ls /in/display/*.ko | wc -l)"
+# Hard gate, not optional: display-modules loads exactly these six at S95
+# and only logs MISSING per module, so an absent /in/display (or a short
+# set) shipped a dark panel with every job green. Four come from
+# build-internal-display.sh via /in/display; unisoc-iommu and
+# zte_lcdbl_vsp_vsn come with the boot module set -- gate the image.
+for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
+    test -f $M/$m.ko && test -s $M/$m.ko || { echo "build-rootfs: display module missing or empty in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
+done
+echo "display modules included: 6/6 in /lib/modules/$KREL"
 [ -d /in/screen-tools ] && for b in changxing60-screen keyinject wifimac; do
     [ -e /in/screen-tools/$b ] && { cp /in/screen-tools/$b $R/usr/bin/$b; chmod 755 $R/usr/bin/$b; }
 done
@@ -760,8 +818,7 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/changxing60-voice-audio opt/changxing60/bin/hotspot-start \
          opt/changxing60/bin/hotspot-stop opt/changxing60/bin/hotspot-verify \
          opt/changxing60/bin/lan-start opt/changxing60/bin/rootfs-fixups \
-         opt/changxing60/bin/sms opt/changxing60/bin/ueventd-perms.sh \
-         opt/changxing60/bin/changxing60-sms-job opt/changxing60/bin/changxing60-voice-job; do
+         opt/changxing60/bin/sms opt/changxing60/bin/ueventd-perms.sh; do
     # -x alone passes a directory (search permission) and an empty file;
     # both ship as a key binary that cannot run. Require a non-empty
     # regular file, executable, and not a symlink.
