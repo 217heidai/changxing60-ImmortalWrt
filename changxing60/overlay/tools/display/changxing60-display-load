@@ -5,10 +5,12 @@
 # no vpu power domain, no PWM backlight, no trusty-ipc symbols), and the
 # old loop reported FAIL in the log but still exited 0.
 exec > /var/log/changxing60-display-load.log 2>&1
+# A wedged modprobe must not hang the oneshot (and everything After= it).
+command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 rc=0; drm_loaded=
 for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
     echo "== $m"
-    if modprobe "$m"; then
+    if $TO modprobe "$m"; then
         echo ok
         [ "$m" = sprd-drm ] && drm_loaded=1
     else

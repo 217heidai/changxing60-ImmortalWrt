@@ -20,9 +20,15 @@ done
 if ! [ "$COOL" -lt "$HOT" ] || ! [ "$HOT" -lt "$CRIT" ]; then
     HOT=85000; COOL=75000; CRIT=105000
 fi
-# Singleton: a manual run beside the procd one double-caps.
-exec 9>>/run/changxing60-thermal-guard.lock
-flock -n 9 || exit 0
+# Singleton: a manual run beside the procd one double-caps. A missing
+# flock applet must not silently disable the guard (flock -n failed and
+# exit 0 looked like "another instance"): warn and run unlocked instead.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>/run/changxing60-thermal-guard.lock
+    flock -n 9 || exit 0
+else
+    logger -t thermal-guard "flock not found; running without singleton lock"
+fi
 
 zone_type() { cat "$1/type" 2>/dev/null; }
 is_cpu_zone() {
@@ -67,7 +73,7 @@ hottest() {
             if [ "$pass" = cpu ]; then is_cpu_zone "$z" || continue
             else
                 case $(zone_type "$z") in
-                    *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*) continue ;;
+                    *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) continue ;;
                 esac
             fi
             read -r t < "$z/temp" 2>/dev/null || continue
@@ -117,12 +123,35 @@ step() {
         [ -n "$ours" ] && [ "$cur" = "$ours" ] || return 0
     fi
     for f in $(tr ' ' '\n' < "$p/scaling_available_frequencies" 2>/dev/null | sort -n); do
+        case $f in ''|*[!0-9]*) continue ;; esac
         if [ "$dir" -lt 0 ]; then
             [ "$f" -lt "$cur" ] && next=$f
         elif [ -z "$next" ] && [ "$f" -gt "$cur" ]; then
             next=$f
         fi
     done
+    if [ -z "$next" ] && [ ! -r "$p/scaling_available_frequencies" ]; then
+        # No available_frequencies (some cpufreq drivers omit it): the old
+        # code silently never capped. Step by ratio within cpuinfo bounds.
+        local lo= hi=
+        read -r lo < "$p/cpuinfo_min_freq" 2>/dev/null || lo=
+        read -r hi < "$p/cpuinfo_max_freq" 2>/dev/null || hi=
+        case $lo in ''|*[!0-9]*) lo=0 ;; esac
+        case $hi in ''|*[!0-9]*) hi=0 ;; esac
+        if [ "$dir" -lt 0 ]; then
+            next=$((cur * 3 / 4))
+            [ "$next" -lt "$lo" ] && next=$lo
+            [ "$next" -lt "$cur" ] || next=
+        else
+            next=$((cur * 4 / 3))
+            [ "$hi" -gt 0 ] && [ "$next" -gt "$hi" ] && next=$hi
+            [ "$next" -gt "$cur" ] || next=
+        fi
+        eval "[ -n \"\${warned_$name:-}\" ]" || {
+            eval "warned_$name=1"
+            logger -t thermal-guard "$p has no scaling_available_frequencies; stepping by ratio within cpuinfo bounds"
+        }
+    fi
     [ -n "$next" ] || return 0
     # never raise past the limit that was there before we first lowered it
     if [ "$dir" -gt 0 ] && [ -n "$ceil" ] && [ "$next" -gt "$ceil" ]; then

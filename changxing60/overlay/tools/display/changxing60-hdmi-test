@@ -1,9 +1,17 @@
 #!/bin/sh
 # Show a test pattern on the USB-C DisplayPort/HDMI output (stop the desktop first: systemctl stop changxing60-desktop)
-st=$(cat /sys/class/drm/card0-DP-1/status)
-echo "DP-1: $st"
-[ "$st" = connected ] || { echo "no monitor detected on DP-1"; exit 1; }
+command -v modetest >/dev/null 2>&1 || { echo "modetest not installed"; exit 1; }
+st=
+for s in /sys/class/drm/card*-DP-*/status; do
+    [ -r "$s" ] || continue
+    st=$(cat "$s")
+    [ "$st" = connected ] && break
+done
+echo "DP: ${st:-unknown}"
+[ "$st" = connected ] || { echo "no monitor detected on DP"; exit 1; }
 id=$(modetest -M sprd -c | awk '/connected/ && /DP/ {print $1; exit}')
+[ -n "$id" ] || { echo "modetest lists no connected DP connector"; exit 1; }
 mode=$(modetest -M sprd -c | awk -v id="$id" '$1==id{f=1} f && /^  modes:/{m=1; next} m && /#/{print $2; exit}')
+[ -n "$mode" ] || { echo "modetest lists no mode for connector $id"; exit 1; }
 echo "connector $id, mode $mode (Ctrl+C to stop)"
 exec modetest -M sprd -s "$id:$mode"

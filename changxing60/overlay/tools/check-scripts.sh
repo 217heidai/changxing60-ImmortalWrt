@@ -76,7 +76,17 @@ check() {
     # with compile() rather than py_compile, which drops __pycache__ in
     # the tree being checked (and refuses cfile=/dev/null since 3.12).
     case $i in
-        sh|dash|ash)  out=$(sh -n "$f" 2>&1); st=$? ;;
+        sh|dash)      out=$(sh -n "$f" 2>&1); st=$? ;;
+        ash)
+            # ash is not host sh: busybox ash accepts/rejects a
+            # different dialect, so sh -n credited scripts the device
+            # shell cannot parse (and vice versa). No ash on the host
+            # means skipped, never passed.
+            if command -v ash >/dev/null 2>&1; then
+                out=$(ash -n "$f" 2>&1); st=$?
+            else
+                skipped=$((skipped + 1)); return 0
+            fi ;;
         bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
         python3|python3.[0-9]*|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
         node)
@@ -116,7 +126,7 @@ check() {
 # EXIT=0 -- a build that looked successful and produced nothing. Parsing cannot see either, so the
 # region is checked directly here. Use double quotes inside it.
 check_embedded() {
-    local f=$ROOT/openwrt/build-rootfs.sh open close bad st
+    local f=$ROOT/openwrt/build-rootfs.sh open close bad st out
     [ -f "$f" ] || return 0
     # Exact delimiters, exactly once each: the old substring search
     # took the first/last lookalike anywhere (a comment naming the
@@ -140,10 +150,24 @@ check_embedded() {
         rm -f "$region"; return
     fi
     bad=$(grep -c "'" "$region"); st=$?
-    rm -f "$region"
     if [ "$st" -gt 1 ]; then
         fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"
         echo "       grep failed scanning the embedded docker script"
+        rm -f "$region"; return
+    fi
+    # Parse the region too, not just count quotes: a syntax error with
+    # balanced quotes passed the count and failed only in the container,
+    # hours into the build. The container shell is ash; ash -n when the
+    # host has it, else sh -n (the quote count above is the ash-specific
+    # trap; the parse itself is dialect-close enough to catch breakage).
+    local shell=sh
+    command -v ash >/dev/null 2>&1 && shell=ash
+    out=$($shell -n "$region" 2>&1); st=$?
+    rm -f "$region"
+    if [ "$st" -ne 0 ] || [ -n "$out" ]; then
+        fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"
+        echo "       embedded docker script does not parse ($shell -n, lines $open-$close):"
+        printf '%s\n' "$out" | sed 's/^/       /'
         return
     fi
     if [ "$bad" -eq 0 ]; then

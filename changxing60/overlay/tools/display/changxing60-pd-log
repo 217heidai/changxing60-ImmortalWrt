@@ -2,6 +2,9 @@
 # temporary: keep the Type-C/PD/DP kernel log on disk while testing on a dock (the device may lose power)
 L=/var/log/changxing60-pd-dock.log
 echo "######## boot $(cat /proc/sys/kernel/random/boot_id) ########" >> $L
+# dmesg without -c: clearing the ring buffer destroyed the kernel log for
+# every other consumer. Track how many lines we have already copied.
+dmesg_lines=0
 for n in $(seq 1 72); do
     if [ "$n" = 12 ]; then
         for p in /sys/class/typec/port*; do
@@ -13,7 +16,10 @@ for n in $(seq 1 72); do
     { echo "== $(date +%T) up $(cut -d' ' -f1 /proc/uptime) DP-1: $(cat /sys/class/drm/card0-DP-1/status 2>/dev/null)"
       for s in /sys/class/power_supply/*; do echo "$(basename $s): $(grep -hE 'ONLINE|VOLTAGE_NOW|CURRENT_NOW|INPUT_CURRENT_LIMIT' $s/uevent 2>/dev/null | tr '\n' ' ')"; done
       for p in /sys/class/typec/port*; do [ -e "$p/data_role" ] && echo "$p: data $(cat $p/data_role) power $(cat $p/power_role)"; done
-      dmesg -c | grep -aiE "tcpm|sc27xx-pd|sprd_pd|changxing60|dptx|\[drm\]|displayport|altmode|typec"; } >> $L
+      _all=$(dmesg 2>/dev/null); _n=$(printf '%s\n' "$_all" | wc -l)
+      [ "$_n" -lt "$dmesg_lines" ] && dmesg_lines=0   # ring wrapped
+      printf '%s\n' "$_all" | tail -n +$((dmesg_lines + 1)) | grep -aiE "tcpm|sc27xx-pd|sprd_pd|changxing60|dptx|\[drm\]|displayport|altmode|typec"
+      dmesg_lines=$_n; } >> $L
     sync
     sleep 5
 done

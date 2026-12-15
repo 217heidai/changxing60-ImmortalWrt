@@ -12,20 +12,38 @@
 # No --ref on the list: entries saved from another ref (e.g. the
 # default branch) are invisible to a --ref-filtered list, so the
 # poisoned entry survived every drop attempt. --key is a prefix
-# match, so the --jq filter keeps only the exact key.
+# match, so the jq filter keeps only the exact key. The key reaches
+# jq via --arg, never interpolated into the filter: a key containing
+# a quote broke (or rewrote) the old --jq string.
 set -u
 
+# More than one argument is a caller bug, not a best-effort failure:
+# silently dropping only $1 hid it.
+if [ $# -gt 1 ]; then
+    echo "usage: drop-cache.sh [cache-key]" >&2
+    exit 2
+fi
 key=${1:-}
 [ -n "$key" ] || exit 0
+# ${...:-} throughout: under set -u an unset GITHUB_REPOSITORY killed
+# the script nonzero, breaking the best-effort contract above.
+repo=${GITHUB_REPOSITORY:-}
+if [ -z "$repo" ]; then
+    echo "::warning::GITHUB_REPOSITORY is empty; not dropping cache entry $key"
+    exit 0
+fi
 
-ids=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$key" --limit 100 \
-        --json id,key --jq ".[] | select(.key == \"$key\") | .id") || {
+list=$(gh cache list --repo "$repo" --key "$key" --limit 100 --json id,key) || {
     echo "::warning::failed to list cache entries for $key"
+    exit 0
+}
+ids=$(printf '%s' "$list" | jq -r --arg key "$key" '.[] | select(.key == $key) | .id') || {
+    echo "::warning::failed to parse cache list for $key"
     exit 0
 }
 
 for id in $ids; do
-    gh cache delete "$id" --repo "$GITHUB_REPOSITORY" ||
+    gh cache delete "$id" --repo "$repo" ||
         echo "::warning::failed to delete cache entry $id ($key)"
 done
 exit 0

@@ -7,9 +7,20 @@
 # be piped in; a timeout keeps a wedged download from leaving the button stuck forever.
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
+exec 9>/tmp/sc-refresh.lock
+flock -n 9 || { echo "changxing60-sc-refresh: already running" >&2; exit 1; }
 touch /tmp/sc-refreshing
+trap 'rm -f /tmp/sc-refreshing' EXIT INT TERM
+
 {
 	printf '6\n7\n1\n0\n0\n' | timeout 300 sh /etc/ShellCrash/menu.sh
-	/etc/init.d/shellcrash restart
 } >/tmp/sc-refresh.log 2>&1
-rm -f /tmp/sc-refreshing
+rc=$?
+if [ "$rc" -ne 0 ]; then
+	echo "changxing60-sc-refresh: menu refresh failed (rc=$rc), core not restarted" >>/tmp/sc-refresh.log
+	exit "$rc"
+fi
+if ! /etc/init.d/shellcrash restart >>/tmp/sc-refresh.log 2>&1; then
+	echo "changxing60-sc-refresh: shellcrash restart failed" >>/tmp/sc-refresh.log
+	exit 1
+fi

@@ -324,5 +324,11 @@ while :; do
         poll
         last=$(date +%s)
     fi
+    # Heartbeat: the panel treats a state file older than 30 s as a dead
+    # daemon's leftover, so touch it while alive (content unchanged).
+    if [ $((now - ${hb:-0})) -ge 10 ]; then
+        hb=$now
+        [ -f "$VSTATE" ] && touch "$VSTATE" 2>/dev/null
+    fi
     sleep 1
 done

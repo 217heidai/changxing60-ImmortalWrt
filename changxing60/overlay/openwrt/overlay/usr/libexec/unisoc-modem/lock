@@ -49,6 +49,27 @@ budget() {
     [ "$_left" -gt "$1" ] && _left=$1
     TO="timeout $_left"
 }
+# JSON-escape a string for embedding in an error object: backslash, quote
+# and every control character (a raw newline/tab in snap_err used to break
+# the plugin's JSON parse).
+json_escape() {
+    printf '%s' "$1" | tr '\001-\010\013\014\016-\037\177' ' ' |
+        awk 'BEGIN { ORS = "" } NR > 1 { print "\\n" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); print }'
+}
+# Strict shapes: extra arguments used to be silently ignored, so
+# "apply reset junk" reset and "status junk" answered as status.
+case "${1:-} ${2:-} $#" in
+    "apply reset 2"|"apply reset 3"|"apply vonr 2"|"apply volte 2"|\
+    "apply cell 3"|"apply band 3"|"apply mode 3"|"status  1"|"replay  1"|"replay late 2") ;;
+    *)
+        printf '{"ok":0,"error":"unsupported lock command: %s"}\n' "$(json_escape "$*")"
+        exit 1 ;;
+esac
+# "apply reset auto" is the plugin's spelling; anything else in $3 is junk.
+if [ "${1:-} ${2:-}" = "apply reset" ] && [ $# -eq 3 ] && [ "$3" != auto ]; then
+    printf '{"ok":0,"error":"unsupported lock command: %s"}\n' "$(json_escape "$*")"
+    exit 1
+fi
 case "${1:-} ${2:-}" in
     "apply reset") budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }; exec $TO /usr/libexec/unisoc-modem/lock.real reset ;;
     "apply vonr"|"apply volte")
@@ -72,7 +93,7 @@ case "${1:-} ${2:-}" in
             # instead of inventing a cell state.
             snap_err=$(printf '%s' "$snap" | jsonfilter -e '@.error' 2>/dev/null)
             if [ -n "$snap_err" ]; then
-                printf '{"ok":0,"error":"%s"}\n' "$(printf '%s' "$snap_err" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+                printf '{"ok":0,"error":"%s"}\n' "$(json_escape "$snap_err")"
                 exit 1
             fi
             if [ -z "$snap" ]; then
@@ -84,7 +105,7 @@ case "${1:-} ${2:-}" in
             # A null/absent serving cell extracts as empty; anything that is
             # not a plain non-negative integer (empty, null, junk) is refused
             # rather than handed to lock.real as a lock target.
-            last_out=; last_rc=1; tried=
+            last_out=; last_rc=1; tried=; cleared=
             for rat in nr lte; do
                 case $rat in
                     nr)  fr=$(printf '%s' "$snap" | jsonfilter -e '@.serving.nr.arfcn' 2>/dev/null)
@@ -146,6 +167,7 @@ case "${1:-} ${2:-}" in
                                 printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
                                 exit 1
                             fi
+                            cleared=1
                             ;;
                     esac
                 fi
@@ -155,6 +177,13 @@ case "${1:-} ${2:-}" in
                     printf '{"ok":0,"error":"cell lock timed out; do not retry immediately, the apply may still be queued"}\n'
                     exit 1
                 fi
+                if [ -n "$cleared" ]; then
+                    # Say it plainly: the cleanup reset already removed
+                    # the user's previous locks, and the LTE attempt then
+                    # failed -- the device is now unlocked.
+                    printf '{"ok":0,"error":"cell lock failed after cleanup reset; the previous locks were cleared and no new lock was applied"}\n'
+                    exit "$last_rc"
+                fi
                 [ -n "$last_out" ] && printf '%s\n' "$last_out"
                 exit "$last_rc"
             fi
@@ -163,9 +192,7 @@ case "${1:-} ${2:-}" in
         fi ;;
 esac
 # Band/mode (and explicit cell) applies take the same locks and can
-# hang the same way: bound them too. status/replay stay unbounded
-# here -- replay carries its own adapter timeout (90 s, bounded by
-# changxing60-ufi) and status is the plugin's read path.
+# hang the same way: bound them too.
 case "${1:-} ${2:-}" in
     "apply band"|"apply mode"|"apply cell")
         budget $TOTAL || { printf '{"ok":0,"error":"lock apply timed out before starting"}\n'; exit 1; }
@@ -177,4 +204,8 @@ case "${1:-} ${2:-}" in
         [ -n "$out" ] && printf '%s\n' "$out"
         exit "$rc" ;;
 esac
-exec /usr/libexec/unisoc-modem/lock.real "$@"
+# status bounded at 60 s, replay at its adapter's 90 s: an unbounded
+# passthrough hung the plugin call (and uhttpd's script slot) for ever.
+if [ "${1:-}" = replay ]; then _cap=90; else _cap=60; fi
+budget $_cap || { printf '{"ok":0,"error":"lock command timed out before starting"}\n'; exit 1; }
+exec $TO /usr/libexec/unisoc-modem/lock.real "$@"

@@ -9,7 +9,9 @@ USE_PROCD=1
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
-	/opt/changxing60/bin/display-modules >/tmp/changxing60-display-modules.log 2>&1
+	if ! /opt/changxing60/bin/display-modules >/tmp/changxing60-display-modules.log 2>&1; then
+		logger -t changxing60-screen "display-modules failed; panel may stay dark (see /tmp/changxing60-display-modules.log)"
+	fi
 
 	# uinput is compiled in (CONFIG_INPUT_UINPUT=y), so the driver is always registered -- but /dev
 	# on this rootfs is a tmpfs layered over devtmpfs and nothing ever creates its node, so
@@ -19,7 +21,7 @@ start_service() {
 	minor=$(awk '$2 == "uinput" { print $1 }' /proc/misc)
 	[ -n "$minor" ] && [ ! -e /dev/input/uinput ] && mknod /dev/input/uinput c 10 "$minor"
 
-	# The program itself opens /dev/dri/card0 and exits nonzero if the mode set fails; procd's
+	# The program itself scans /dev/dri/card* and exits nonzero if the mode set fails; procd's
 	# respawn (5 tries inside an hour) retries in case the DRM device shows up late.
 	procd_open_instance
 	procd_set_param command /usr/bin/changxing60-screen

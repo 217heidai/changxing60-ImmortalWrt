@@ -101,3 +101,26 @@ curl -o s.ppm http://192.168.77.1/s.ppm
   `ABS_MT_SLOT`，需要再补一条映射。
 - `--shot` 与常驻服务不能同时打开 DRM，抓图必须短暂停服务。
 - 页面状态不持久化，服务重启后回到「概览」。
+
+## 出货状态（review72 必修1）
+
+**本目录的新 UI 二进制尚未进镜像。** `build-rootfs.sh` 出货的
+`/usr/bin/changxing60-screen` 仍是 `tools/screen/` 的旧界面；本目录的
+`ui_portrait.inc` / `key_policy.inc` 只经 `patch.py` 组装、尚未接进
+build-rootfs（接进前需真机验证触摸与翻页，故不默认出货）。
+已随镜像出货（build-rootfs 硬门，缺件即构建失败）：
+
+- `/usr/bin/cxpick`、`/usr/bin/cxnow`（ShellCrash 辅助，旧界面不用，可手动跑）
+- `/usr/bin/changxing60-sc-pick`、`-sc-refresh`、`-sc-update`、`-sc-test`
+
+手动部署新 UI 的完整清单（缺一不可，路径均为设备上）：
+
+1. 主机组装并交叉编译：`python3 patch.py` 后用 aarch64 静态编译
+   `build/changxing60-screen.c` + `build/qr.c`（`-O2 -static -s -lm`，
+   或本目录 `build.sh` 的 zig 路线），产物覆盖 `/usr/bin/changxing60-screen`（755）。
+2. `/usr/bin/cxpick`、`/usr/bin/cxnow`（755，镜像已带，手动部署时确认存在）。
+3. `/usr/bin/changxing60-sc-pick`、`changxing60-sc-refresh`、
+   `changxing60-sc-update`、`changxing60-sc-test`（755，镜像已带）。
+4. 触摸需 `axs_ts` 驱动已加载（出厂默认关）；无触摸时只能用音量键翻页。
+5. 部署后重启服务：`/etc/init.d/changxing60-screen restart`，
+   并按上文 `--shot` 逐页（CX_PAGE 0–5）抓图确认。

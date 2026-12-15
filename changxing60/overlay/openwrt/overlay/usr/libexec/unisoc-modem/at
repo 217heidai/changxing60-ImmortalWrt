@@ -5,7 +5,9 @@
 # AT channel is owned by changxing60-atd (nr1, URCs on nr0); changxing60-at
 # is its client and takes the same -t signature, so this is a plain exec --
 # never open a raw /dev/stty_nr* here, a second reader splits every reply.
-# MU300_SIM_SLOT is set by the plugin per call; single-SIM here, ignore it.
+# MU300_SIM_SLOT is set by the plugin per call (0-based, as in mu300).
+# Single SIM here (slot 0): a request for any other slot is refused
+# rather than silently run against the wrong card.
 # Only run while changxing60-atd actually owns the channel: changxing60-at
 # falls back to opening the tty directly when the daemon is down, and that
 # second reader splits replies with the daemon when it comes back. Refuse
@@ -15,6 +17,10 @@ atd_alive() {
     [ -n "$owner" ] && [ -d "/proc/$owner" ] &&
         { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd
 }
+case ${MU300_SIM_SLOT:-0} in
+    0|'') ;;
+    *) echo "unisoc-modem/at: SIM slot ${MU300_SIM_SLOT} not present (single SIM, slot 0)" >&2; exit 1 ;;
+esac
 if [ "${1:-}" = --available ]; then
     [ -x /opt/changxing60/bin/changxing60-at ] && atd_alive
     exit $?

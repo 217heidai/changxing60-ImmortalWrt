@@ -6,6 +6,7 @@
  *
  * Writes /tmp/sc-now (name) and /tmp/sc-now-delay (ms, -1 when unknown) for the panel.
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,54 +15,150 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <strings.h>
+#include <sys/time.h>
 
 static int port = 9999;
 
+/* One HTTP exchange with 3 s socket timeouts, a checked 2xx status and
+ * truncation detection: a wedged controller used to hang the panel helper
+ * for ever, and a 404/500 body was parsed as if it were data. */
 static int http(const char *path, char *out, int outsz)
 {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
+	struct timeval tv = { 3, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
-	char req[256];
-	int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+
+	char req[1024];
+	int n = snprintf(req, sizeof req,
+		"GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+	if (n <= 0 || n >= (int)sizeof req) { close(fd); return -1; }
 	if (write(fd, req, n) != n) { close(fd); return -1; }
-	int total = 0;
+	int total = 0, truncated = 0;
 	for (;;) {
+		if (total >= outsz - 1) {
+			char extra;
+			if (read(fd, &extra, 1) > 0) truncated = 1;
+			break;
+		}
 		int r = read(fd, out + total, outsz - 1 - total);
-		if (r <= 0) break;
+		if (r < 0) { close(fd); return -1; }   /* timeout/error is not EOF */
+		if (r == 0) break;
 		total += r;
-		if (total >= outsz - 1) break;
 	}
 	out[total] = 0;
 	close(fd);
+	if (truncated) return -1;
+
+	int status = 0;
+	if (sscanf(out, "HTTP/%*d.%*d %d", &status) != 1 || status < 200 || status >= 300)
+		return -1;
 	char *b = strstr(out, "\r\n\r\n");
 	if (!b) return -1;
+	/* Content-Length, when sent, must match what arrived. */
+	char *cl = strcasestr(out, "\r\nContent-Length:");
+	long want = -1;
+	if (cl && cl < b) want = strtol(cl + 17, NULL, 10);
 	b += 4;
 	int blen = total - (int)(b - out);
+	if (want >= 0 && blen < want) return -1;
 	memmove(out, b, blen);
 	out[blen] = 0;
 	return blen;
 }
 
+/* Decode one JSON string body (p just past the opening quote) into out.
+ * Handles \" \\ \/ \b \f \n \r \t and \uXXXX (UTF-8 encoded, surrogate
+ * pairs included). Returns pointer past the closing quote, or NULL on
+ * malformed input or when the decoded value does not fit -- a truncated
+ * name must never be PUT back as if it were the node. */
+static char *json_decode(char *p, char *out, int n)
+{
+	int o = 0;
+	while (*p && *p != '"') {
+		unsigned cp;
+		if ((unsigned char)*p < 0x20) return NULL;
+		if (*p != '\\') {
+			if (o + 1 >= n) return NULL;
+			out[o++] = *p++;
+			continue;
+		}
+		p++;
+		switch (*p++) {
+		case '"': cp = '"'; break;
+		case '\\': cp = '\\'; break;
+		case '/': cp = '/'; break;
+		case 'b': cp = '\b'; break;
+		case 'f': cp = '\f'; break;
+		case 'n': cp = '\n'; break;
+		case 'r': cp = '\r'; break;
+		case 't': cp = '\t'; break;
+		case 'u': {
+			cp = 0;
+			for (int i = 0; i < 4; i++) {
+				char h = *p++;
+				cp <<= 4;
+				if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+				else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+				else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+				else return NULL;
+			}
+			if (cp >= 0xd800 && cp <= 0xdbff) {
+				unsigned lo = 0;
+				if (p[0] != '\\' || p[1] != 'u') return NULL;
+				p += 2;
+				for (int i = 0; i < 4; i++) {
+					char h = *p++;
+					lo <<= 4;
+					if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+					else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+					else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+					else return NULL;
+				}
+				if (lo < 0xdc00 || lo > 0xdfff) return NULL;
+				cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+			} else if (cp >= 0xdc00 && cp <= 0xdfff) return NULL;
+			break;
+		}
+		default: return NULL;
+		}
+		if (cp == 0) return NULL;
+		char enc[4];
+		int elen;
+		if (cp < 0x80) { enc[0] = (char)cp; elen = 1; }
+		else if (cp < 0x800) {
+			enc[0] = (char)(0xc0 | (cp >> 6)); enc[1] = (char)(0x80 | (cp & 0x3f)); elen = 2;
+		} else if (cp < 0x10000) {
+			enc[0] = (char)(0xe0 | (cp >> 12)); enc[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+			enc[2] = (char)(0x80 | (cp & 0x3f)); elen = 3;
+		} else {
+			enc[0] = (char)(0xf0 | (cp >> 18)); enc[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
+			enc[2] = (char)(0x80 | ((cp >> 6) & 0x3f)); enc[3] = (char)(0x80 | (cp & 0x3f)); elen = 4;
+		}
+		if (o + elen >= n) return NULL;
+		memcpy(out + o, enc, elen);
+		o += elen;
+	}
+	if (*p != '"') return NULL;
+	out[o] = 0;
+	return p + 1;
+}
+
+/* read the JSON string value of "key":"..." starting at p; NULL if absent/malformed/too long */
 static char *strval(char *p, const char *key, char *out, int n)
 {
 	char pat[64];
 	snprintf(pat, sizeof pat, "\"%s\":\"", key);
 	p = strstr(p, pat);
 	if (!p) return NULL;
-	p += strlen(pat);
-	int o = 0;
-	while (*p && *p != '"' && o < n - 1) {
-		if (*p == '\\' && p[1]) p++;
-		out[o++] = *p++;
-	}
-	out[o] = 0;
-	return p;
+	return json_decode(p + strlen(pat), out, n);
 }
 
 /* Ranking for the selector to start from: 3 = the config's main selector, 0 = mihomo's built-in
@@ -76,8 +173,9 @@ static int group_rank(const char *n)
 
 static int is_group(const char *t)
 {
-	static const char *g[] = { "Selector", "URLTest", "Fallback", "LoadBalance", "Relay",
-	                           "Direct", "Reject", "RejectDrop", "Compatible", "Pass" };
+	/* Groups only: Direct/Reject/Compatible/Pass are built-in outbound
+	 * leaves, and walking into one made it the "group" to test/PUT. */
+	static const char *g[] = { "Selector", "URLTest", "Fallback", "LoadBalance", "Relay" };
 	for (unsigned i = 0; i < sizeof g / sizeof g[0]; i++)
 		if (strcmp(t, g[i]) == 0) return 1;
 	return 0;
@@ -87,8 +185,16 @@ static int is_group(const char *t)
  * panel only needs a best-effort label and every stock config keeps names plain. */
 static char *find_obj(char *buf, const char *name)
 {
-	char pat[300];
-	snprintf(pat, sizeof pat, "\"%s\":{", name);
+	/* name is decoded; the document carries it JSON-escaped */
+	char pat[560];
+	int o = snprintf(pat, sizeof pat, "\"");
+	for (const char *s = name; *s && o < (int)sizeof pat - 8; s++) {
+		unsigned char c = (unsigned char)*s;
+		if (c == '"' || c == '\\') { pat[o++] = '\\'; pat[o++] = *s; }
+		else if (c < 0x20) o += snprintf(pat + o, sizeof pat - o, "\\u%04x", c);
+		else pat[o++] = *s;
+	}
+	snprintf(pat + o, sizeof pat - o, "\":{");
 	return strstr(buf, pat);
 }
 

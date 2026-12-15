@@ -43,14 +43,40 @@ function counters(dev) {
 	return { rx: int(trim(rx)), tx: int(trim(tx)) };
 }
 
+// Shape validation: a torn/hand-edited state with days as an array or
+// rx as a string used to poison every later round (NaN deltas, crashes
+// in sort/keys). Keep only well-formed entries.
+function valid_bucket(b) {
+	return type(b) == 'object' && type(b.rx) == 'int' && type(b.tx) == 'int' &&
+	       b.rx >= 0 && b.tx >= 0;
+}
 function load_state() {
 	let st = read_json(RUN_STATE) || read_json(ETC_STATE);
-	if (!st || type(st) != 'object')
+	if (!st || type(st) != 'object' || type(st) == 'array')
 		st = {};
-	st.days = st.days || {};
-	st.months = st.months || {};
-	st.config = st.config || {};
+	let days = {}, months = {};
+	if (type(st.days) == 'object')
+		for (let k in st.days)
+			if (match(k, /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) && valid_bucket(st.days[k]))
+				days[k] = { rx: st.days[k].rx, tx: st.days[k].tx };
+	if (type(st.months) == 'object')
+		for (let k in st.months)
+			if (match(k, /^[0-9]{4}-[0-9]{2}$/) && valid_bucket(st.months[k]))
+				months[k] = { rx: st.months[k].rx, tx: st.months[k].tx };
+	st.days = days;
+	st.months = months;
+	if (type(st.config) != 'object' || type(st.config) == 'array')
+		st.config = {};
+	if (type(st.last) != 'object' || type(st.last.dev) != 'string' ||
+	    type(st.last.rx) != 'int' || type(st.last.tx) != 'int' ||
+	    st.last.rx < 0 || st.last.tx < 0)
+		delete st.last;
 	return st;
+}
+
+function uptime_s() {
+	let raw = fs.readfile('/proc/uptime');
+	return raw ? int(split(trim(raw), ' ')[0]) : 0;
 }
 
 // Atomic replace: a crash or power cut mid-write must not leave a torn
@@ -85,6 +111,12 @@ function write_atomic(path, data) {
 		return false;
 	}
 	fs.rmdir(dir);
+	// fsync the containing directory too, or a power cut can lose the
+	// rename itself even though the file contents landed.
+	try {
+		let df = fs.open(fs.dirname(path), 'r');
+		if (df) { if (df.sync) df.sync(); df.close(); }
+	} catch (e) {}
 	return true;
 }
 
@@ -143,10 +175,21 @@ function lock_acquire() {
 				fs.rmdir(LOCKDIR);
 				return false;
 			}
+			// Uptime stamp for staleness: wall-clock mtime jumps with
+			// NTP, which made a fresh lock look stale (or immortal).
+			fs.writefile(LOCKDIR + '/since', sprintf('%d', uptime_s()));
 			return true;
 		}
-		let st = fs.stat(LOCKDIR);
-		if (st && time() - st.mtime > 10) {
+		let since = fs.readfile(LOCKDIR + '/since');
+		let stale = false;
+		if (since != null && match(trim(since), /^[0-9]+$/))
+			stale = uptime_s() - int(trim(since)) > 10;
+		else {
+			let st = fs.stat(LOCKDIR);
+			stale = st && time() - st.mtime > 10 && st.mtime <= time();
+		}
+		if (stale) {
+			fs.unlink(LOCKDIR + '/since');
 			fs.unlink(LOCKDIR + '/token');
 			fs.rmdir(LOCKDIR);
 			continue;
@@ -159,6 +202,7 @@ function lock_acquire() {
 function lock_release() {
 	if (lock_token == null || fs.readfile(LOCKDIR + '/token') != lock_token)
 		return;
+	fs.unlink(LOCKDIR + '/since');
 	fs.unlink(LOCKDIR + '/token');
 	fs.rmdir(LOCKDIR);
 	lock_token = null;
@@ -185,7 +229,12 @@ function sample_locked(may_save) {
 	let now = localtime(time());
 	let day = sprintf('%04d-%02d-%02d', now.year, now.mon, now.mday);
 	let mon = sprintf('%04d-%02d', now.year, now.mon);
-	if (cur) {
+	// Pre-NTP clock (1970): answer with what is stored, record nothing --
+	// booking deltas under 1970 dates corrupts the ledger for good. The
+	// delta is not lost: st.last stays put, so the first post-NTP round
+	// counts those bytes under the right day.
+	let clock_ok = now.year >= 2020;
+	if (cur && clock_ok) {
 		let last = st.last || {};
 		// A counter that went backwards is a device reset/re-dial: the
 		// bytes since the reset are the counter itself, never negative.
@@ -200,6 +249,14 @@ function sample_locked(may_save) {
 			st.months[mon].tx += dtx;
 		}
 		st.last = { dev, rx: cur.rx, tx: cur.tx };
+		// Keep 400 days of daily buckets (months: the same horizon).
+		let cutoff = localtime(time() - 400 * 86400);
+		let cut_day = sprintf('%04d-%02d-%02d', cutoff.year, cutoff.mon, cutoff.mday);
+		let cut_mon = sprintf('%04d-%02d', cutoff.year, cutoff.mon);
+		for (let k in st.days)
+			if (k < cut_day) delete st.days[k];
+		for (let k in st.months)
+			if (k < cut_mon) delete st.months[k];
 		if (may_save)
 			save_state(st, false);
 	}

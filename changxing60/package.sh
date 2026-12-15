@@ -58,8 +58,8 @@ need_exec() { [ -x "$1" ] || die "not executable: $1"; }
 # Revision stamps, located from this script (changxing60/package.sh in the
 # repo), never from the cwd: a cwd guess silently stamped "unknown" when
 # the packager ran from anywhere but the repo root. They are read after
-# argument parsing below, once a stale BUILD-RUN stamp is deleted, so a
-# bad rev file cannot leave a previous run's verified stamp standing.
+# argument parsing below, as part of the cheap validation that runs
+# before the output lock deletes the previous package.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$SCRIPT_DIR/.." && pwd)
 
@@ -71,7 +71,10 @@ MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
 # actually built and the version stamped on the package cannot drift.
 WRT_VER=${MU300_WRT_VER:-25.12.2}
 KERNEL_VER=${CHANGXING60_KERNEL_VER:-5.4.254}
-case "$WRT_VER" in ''|*[!A-Za-z0-9._-]*) die "bad MU300_WRT_VER: $WRT_VER";; esac
+case "$WRT_VER" in
+    25.12.[0-9]*) case ${WRT_VER#25.12.} in *[!0-9]*) die "bad MU300_WRT_VER: $WRT_VER (want 25.12.<digits>)";; esac ;;
+    *) die "bad MU300_WRT_VER: $WRT_VER (want 25.12.<digits>)" ;;
+esac
 case "$KERNEL_VER" in ''|*[!A-Za-z0-9._-]*) die "bad CHANGXING60_KERNEL_VER: $KERNEL_VER";; esac
 # Build epoch, honouring SOURCE_DATE_EPOCH: timestamps stamped into
 # the package (zip/tar entries, RELEASE/BUILD) derive from it. This
@@ -127,18 +130,18 @@ case "$ROOTFS_SIZE" in
 esac
 case "$ROOTFS_SIZE" in *[KMG][0-9]*|*[KMG][KMG]*|0|0[KMG]|00*) die "bad --rootfs-size: $ROOTFS_SIZE";; esac
 
-# A previous run's package must not survive this run: as soon as the
-# version is known -- before any check below can fail -- take the
-# exclusive OUTDIR lock and delete the old trio and verified stamp, so
-# no failure leaves BUILD-RUN.json claiming state=verified (or a zip
-# an upload step picks up) for a package this run never produced. An
-# explicit --version (the CI path) needs nothing else to locate it;
-# the default version derives from the mu300 rev, so that path locks
-# and deletes right after the rev is read. The lock is held to exit
-# (fd 9): a second run on the same OUTDIR dies here instead of the
-# two deleting and rewriting each other's outputs. Stale .part files
-# from a killed run are dropped under the lock, where no live run
-# can own them. The new stamp is written last, after validation.
+# A previous run's package must not survive this run: once the cheap
+# input validation below has passed, take the exclusive OUTDIR lock
+# and delete the old trio and verified stamp, so no later failure
+# leaves BUILD-RUN.json claiming state=verified (or a zip an upload
+# step picks up) for a package this run never produced. The cheap
+# checks run BEFORE the lock on purpose: a typo'd input path used to
+# delete the previous good package and only then fail. The lock is
+# held to exit (fd 9): a second run on the same OUTDIR dies there
+# instead of the two deleting and rewriting each other's outputs.
+# Stale .part files from a killed run are dropped under the lock,
+# where no live run can own them. The new stamp is written last,
+# after validation.
 lock_outdir() {
     # Canonicalise before judging: --out as a symlink (or ./, ../, a
     # symlinked parent) to / or $HOME bypassed the old string match
@@ -175,12 +178,6 @@ lock_outdir() {
             "$d"BUILD-RUN.json
     done
 }
-if [ -n "$VERSION" ]; then
-    # Dot-leading (., .., .hidden) rejected too: the version becomes a
-    # directory under --out, and .. would escape it.
-    case "$VERSION" in .*|*[!A-Za-z0-9._-]*) die "bad --version: $VERSION";; esac
-    lock_outdir
-fi
 MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
 # Exactly one full commit id: a short rev, a branch name or trailing
 # junk would stamp a package that does not identify its mu300 source,
@@ -193,9 +190,10 @@ case "$E5_REV" in *[!0-9a-f]*|'') die "bad e5-rev.txt (want 40 lowercase hex): $
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
     VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
-    case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
-    lock_outdir
 fi
+# Dot-leading (., .., .hidden) rejected too: the version becomes a
+# directory under --out, and .. would escape it.
+case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
 # A quoted rootfs glob must resolve to exactly one tarball here, not
 # pick the first of several stale ones (or die later as a missing file
 # named with a literal *): the workflow gates its glob the same way.
@@ -221,7 +219,7 @@ MU300_HEAD=$(git -C "$MU300_TREE" rev-parse HEAD 2>/dev/null) || \
 
 # Host tools first: file/od below are used by the architecture gates,
 # and a missing one used to surface as a misleading gate failure.
-for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od flock; do
+for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od flock git sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
 need_file "$KERNEL"
@@ -262,8 +260,11 @@ need_file "$DUMPS/misc-head.bin"
 need_file "$PROFILE"
 # Full profile validation here, not only at staging time below: the
 # weak check let a bad profile (or another device's) through the
-# rootfs extraction and boot build before failing.
-python3 - "$PROFILE" <<'PYEOF' || die "invalid device profile (need profile=changxing60 + non-empty android_models): $PROFILE"
+# rootfs extraction and boot build before failing. The normalised
+# minimal profile (exactly what the installer reads) is captured
+# here and written verbatim at staging time -- one validation, not
+# two copies that can drift.
+PROFILE_JSON=$(python3 - "$PROFILE" <<'PYEOF'
 import json, re, sys
 src = json.load(open(sys.argv[1]))
 profile, models = src.get('profile'), src.get('android_models', [])
@@ -271,7 +272,9 @@ assert isinstance(profile, str) and re.fullmatch(r'[A-Za-z0-9_-]+', profile)
 assert profile == 'changxing60'
 assert isinstance(models, list) and models
 assert all(isinstance(m, str) and m.strip() for m in models)
+print(json.dumps({'profile': profile, 'android_models': models}, indent=2))
 PYEOF
+) || die "invalid device profile (need profile=changxing60 + non-empty android_models): $PROFILE"
 need_dir "$INSTALLER_BUNDLE"
 BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
 need_file "$BOOT_BUILD"
@@ -321,6 +324,19 @@ done
 # tree, and the tree must be owned by root:root inside the image.
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
+# logdw inputs are cheap to check too; compiling waits for $WORK below.
+if [ -n "$LOGDW" ]; then
+    need_file "$LOGDW"; need_exec "$LOGDW"
+else
+    need_file "$MU300_TREE/tools/logdw/logdw.c"
+    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || \
+        die "missing aarch64-linux-gnu-gcc (install gcc-aarch64-linux-gnu, or pass --logdw)"
+fi
+
+# Cheap validation passed: now lock --out and delete the previous
+# package (see lock_outdir above), so a failure from here on cannot
+# leave a stale verified stamp or zip behind.
+lock_outdir
 
 WORK=$(mktemp -d)
 ARCHIVE_TMP=
@@ -372,8 +388,8 @@ keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extra
 # without the changxing60 services. build-rootfs.sh gates the marker in
 # the image it builds; re-check the extracted tree that actually ships.
 { [ -f "$ROOT/etc/changxing60/overlay-marker" ] && [ ! -L "$ROOT/etc/changxing60/overlay-marker" ] &&
-  grep -qx "changxing60-overlay v1 $MU300_REV" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
-    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision"
+  grep -qx "changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
+    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version than the RELEASE.json stamp"
 # Re-gate what actually ships in the image, not what build-rootfs.sh
 # claimed: the tarball is an input here. The eleven vendor firmware
 # files with a zeroed pskey device_addr (leading whitespace counts,
@@ -392,6 +408,8 @@ def no_link_components(rel):
         p = p / part
         if p.is_symlink():
             sys.exit('rootfs path component is a symlink: ' + str(p.relative_to(root)))
+# Same eleven as FW_FILES in openwrt/build-rootfs.sh (the definition
+# there is the single source; keep this copy in sync with it).
 fw = ('wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini '
       'wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini '
       'bt_configure_rf.ini audio_structure dsp_vbc cvs').split()
@@ -462,9 +480,16 @@ for dirpath, dirnames, filenames in os.walk(root):
                         bad_interp.append(str(p.relative_to(root)) + ' (' + interp + ')')
         except Exception:
             bad.append(str(p.relative_to(root)) + ' (unparseable program headers)')
-kos = list((root / 'lib/modules').glob('*/*.ko'))
+kos = sorted((root / 'lib/modules').rglob('*.ko'))
 if any(p.is_symlink() for p in kos):
     sys.exit('rootfs lib/modules contains a symlinked .ko')
+# Exactly lib/modules/<release>/<name>.ko: a deeper (or shallower) .ko
+# escaped the one-layer glob this replaced, and kmodloader never sees
+# it -- or sees a set the vermagic gate below never checked.
+for p in kos:
+    if len(p.relative_to(root / 'lib/modules').parts) != 2:
+        sys.exit('rootfs .ko not directly under lib/modules/<release>/: ' +
+                 str(p.relative_to(root)))
 if not kos:
     sys.exit('rootfs has no lib/modules/*/*.ko modules')
 if bad:
@@ -719,21 +744,10 @@ for f in kernel.config modules.in-tree; do
         if [ -f "$d/$f" ]; then cp "$d/$f" "$STAGE/files/$f"; break; fi
     done
 done
-# device-profile.json: minimal, exactly what the installer reads
-# (profile + android_models). The full hardware fingerprint profile lives
-# in the overlay (kernel fragment, device configs), not in the package.
-python3 - "$PROFILE" "$STAGE/files/device-profile.json" <<'PYEOF'
-import json, re, sys
-src = json.load(open(sys.argv[1]))
-profile, models = src.get('profile'), src.get('android_models', [])
-if (not isinstance(profile, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', profile)
-        or not isinstance(models, list)
-        or not all(isinstance(m, str) and m.strip() for m in models)):
-    sys.exit('invalid device profile: need profile + android_models')
-json.dump({'profile': profile, 'android_models': models},
-          open(sys.argv[2], 'w'), indent=2)
-open(sys.argv[2], 'a').write('\n')
-PYEOF
+# device-profile.json: the normalised profile validated and captured
+# before the output lock (see PROFILE_JSON above). The full hardware
+# fingerprint profile lives in the overlay, not in the package.
+printf '%s\n' "$PROFILE_JSON" > "$STAGE/files/device-profile.json"
 
 # --- RELEASE.json + BUILD.json + VERSION ---
 python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" <<'PYEOF'

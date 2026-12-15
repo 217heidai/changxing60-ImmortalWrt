@@ -41,8 +41,9 @@ static long long rate_last_t = 0;
 static double rate_rx_bps = 0, rate_tx_bps = 0;
 
 /* ---- touch buttons on the current page ---- */
-enum { A_NONE = 0, A_BRIGHT, A_REBOOT, A_ANDROID, A_SCUPD, A_SCRF, A_SCTEST, A_ANDROID_OK, A_CANCEL };
+enum { A_NONE = 0, A_BRIGHT, A_REBOOT, A_ANDROID, A_SCUPD, A_SCRF, A_SCTEST, A_ANDROID_OK, A_CANCEL, A_REBOOT_OK };
 static int confirm_android = 0;
+static int confirm_reboot = 0;
 static int ov_yes[4], ov_no[4];
 static void confirm_overlay(int P, int CW);
 struct btn { int x, y, w, h; const char *cn; int action; };
@@ -242,11 +243,11 @@ static long clash_cpu_ticks(void)
 	return ut + st;
 }
 
-static void clash_refresh(int force)
+static void clash_refresh(void)
 {
 	static time_t last = 0;
 	time_t now = time(NULL);
-	if (!force && now - last < 5) return;
+	if (now - last < 5) return;
 	last = now;
 
 	char buf[24576];
@@ -259,8 +260,10 @@ static void clash_refresh(int force)
 		clash_up = run_cmd("pidof CrashCore", buf, sizeof buf) == 1;
 	clash_pid[0] = 0;
 	if (clash_up) {
-		char *nl = strchr(buf, '\n');
-		if (nl) *nl = 0;
+		/* pidof can print several pids; /proc/<pid>/ needs exactly one */
+		char *sp = buf;
+		while (*sp && *sp != ' ' && *sp != '\n' && *sp != '\t') sp++;
+		*sp = 0;
 		snprintf(clash_pid, sizeof clash_pid, "%s", buf);
 	}
 	/* ShellCrash's own version is independent of the core, so keep showing it while the core is
@@ -310,6 +313,7 @@ static void clash_refresh(int force)
 			if (hz <= 0) hz = 100;
 			double pct = (double)(ticks - prev) * 100.0 / ((double)hz * (double)(now - prev_t));
 			clash_cpu = (int)(pct + 0.5);
+			if (clash_cpu < 0) clash_cpu = 0;   /* core restarted: ticks went backwards */
 			if (clash_cpu > 999) clash_cpu = 999;
 		}
 		prev = ticks;
@@ -329,6 +333,8 @@ static void clash_refresh(int force)
 
 	if (clash_get(clash_port, "/version", buf, sizeof buf))
 		json_str_in(buf, NULL, "version", clash_ver, sizeof clash_ver);
+	else
+		clash_port = 0;   /* controller moved: reprobe next refresh, do not pin a dead port */
 
 	clash_tun = 0;
 	if (clash_get(clash_port, "/configs", buf, sizeof buf)) {
@@ -623,7 +629,7 @@ static int sig_fetch_poll(void)
 	return sig_alen > 0;
 }
 
-static void sig_refresh(int force)
+static void sig_refresh(void)
 {
 	static time_t last = 0;
 	time_t now = time(NULL);
@@ -631,16 +637,16 @@ static void sig_refresh(int force)
 		if (sig_fetch_poll()) { sig_parse(sig_abuf); last = now; }
 		return;
 	}
-	if (!force && now - last < 10) return;
+	if (now - last < 10) return;
 	last = now;
 	sig_fetch_start();
 }
 
-static void clients_refresh(int force)
+static void clients_refresh(void)
 {
 	static time_t last = 0;
 	time_t now = time(NULL);
-	if (!force && now - last < 10) return;
+	if (now - last < 10) return;
 	last = now;
 
 	char buf[8192];
@@ -682,28 +688,32 @@ static void sms_sanitize(const char *in, char *out, size_t n)
 
 static void sms_pick_code(const char *s, char *out, size_t n)
 {
+	/* Judge a digit run only when it ends: a 9-digit number (order id,
+	 * phone tail) used to yield its first 8 digits as a "code". Only a
+	 * whole run of 4-8 digits counts. */
 	size_t best = 0, bestpos = 0, run = 0, pos = 0;
-	for (size_t i = 0; s[i]; i++) {
+	for (size_t i = 0;; i++) {
 		if (s[i] >= '0' && s[i] <= '9') {
 			if (run == 0) pos = i;
 			run++;
-			if (run > best && run >= 4 && run <= 8) { best = run; bestpos = pos; }
 		} else {
+			if (run >= 4 && run <= 8 && run > best) { best = run; bestpos = pos; }
 			run = 0;
+			if (!s[i]) break;
 		}
 	}
 	if (best >= 4) snprintf(out, n, "%.*s", (int)best, s + bestpos);
 	else out[0] = 0;
 }
 
-static void sms_refresh(int force)
+static void sms_refresh(void)
 {
 	static time_t last = 0;
 	time_t now = time(NULL);
 	int on_page = (cur_page == 3);
 	/* Off the SMS page only the unread badge is needed: one list every 30 s is enough, and
 	 * skipping show saves a process spawn. On the page keep 10 s so a code appears quickly. */
-	if (!force && now - last < (on_page ? 10 : 30)) return;
+	if (now - last < (on_page ? 10 : 30)) return;
 	last = now;
 
 	char buf[4096];
@@ -721,13 +731,14 @@ static void sms_refresh(int force)
 	char *line = strchr(buf, '\n');
 	if (!line) return;
 	line++;
-	if (sscanf(line, "%15s", sms_id) != 1 || sms_id[0] < '0' || sms_id[0] > '9') {
+	if (sscanf(line, "%15s", sms_id) != 1 || !sms_id[0] ||
+	    strspn(sms_id, "0123456789") != strlen(sms_id)) {
+		/* all digits, not just the first: sms_id is spliced into a shell
+		 * command below, so "1;reboot" must never reach it */
 		sms_id[0] = 0;
 		return;
 	}
 
-	if (!on_page)
-		return;                 /* counts are enough for the badge */
 	if (!on_page)
 		return;                 /* counts are enough for the badge */
 	char cmd[128];
@@ -834,8 +845,11 @@ static void do_action(int action)
 		time_t now = time(NULL);
 		if (now - last_btn < 2) return;
 		last_btn = now;
-		bl_index = (bl_index + 1) % 4;      /* 100/75/50/25; never 0 from the button */
+		/* 100/75/50/25 then back to 100; from the key's 0% step too
+		 * ((4+1)%4 landed on 75, skipping full). Never 0 from the button. */
+		bl_index = bl_index >= 3 ? 0 : bl_index + 1;
 		backlight_apply();
+		backlight_save();
 		render();
 	} else if (action == A_SCTEST) {
 		system("/usr/bin/changxing60-sc-pick >/dev/null 2>&1 &");
@@ -846,12 +860,17 @@ static void do_action(int action)
 	} else if (action == A_SCUPD) {
 		system("/usr/bin/changxing60-sc-update >/dev/null 2>&1 &");
 	} else if (action == A_REBOOT) {
+		confirm_reboot = 1;   /* same overlay as the Android switch: no one-tap reboot */
+		render();
+	} else if (action == A_REBOOT_OK) {
+		confirm_reboot = 0;
 		system("sync; reboot");
 	} else if (action == A_ANDROID) {
 		confirm_android = 1;
 		render();
 	} else if (action == A_CANCEL) {
 		confirm_android = 0;
+		confirm_reboot = 0;
 		render();
 	} else if (action == A_ANDROID_OK) {
 		confirm_android = 0;
@@ -931,7 +950,9 @@ static void cpu_refresh(void)
 	} else if (total > cpu_prev_total) {
 		unsigned long long dt = total - cpu_prev_total;
 		unsigned long long di = idle - cpu_prev_idle;
+		if (di > dt) di = dt;   /* unsigned underflow gave a huge/negative pct */
 		cpu_pct = (int)((dt - di) * 100 / dt);
+		if (cpu_pct < 0) cpu_pct = 0;
 		if (cpu_pct > 100) cpu_pct = 100;
 	}
 	cpu_prev_total = total;
@@ -988,7 +1009,13 @@ static void batt_eta_refresh(void)
 			batt_eta_min = -1;
 		}
 	}
-	{ FILE *df = fopen("/tmp/batt-off", "w"); if (df) { fprintf(df, "%lld\n", batt_off_ua); fclose(df); } }
+	{
+		static long long batt_off_written = -1;
+		if (batt_off_ua != batt_off_written) {
+			FILE *df = fopen("/tmp/batt-off", "w");
+			if (df) { fprintf(df, "%lld\n", batt_off_ua); fclose(df); batt_off_written = batt_off_ua; }
+		}
+	}
 }
 
 /* 1.5x text: nearest-neighbour rescale, i.e. half a step between draw_text scale 1 and 2 */
@@ -1586,9 +1613,15 @@ static void confirm_overlay(int P, int CW)
 
 	fill_rect(0, 0, fb_w, fb_h, 0x00000000);
 	card(P, 250, CW, 300);
-	draw_cn(P + 18, 274, 1, "切安卓", TXT);
-	draw_text(P + 18, 304, 1, DIM, "switch to Android?");
-	draw_text(P + 18, 326, 1, DIM, "the panel reboots into slot a");
+	if (confirm_reboot) {
+		draw_cn(P + 18, 274, 1, "重启", TXT);
+		draw_text(P + 18, 304, 1, DIM, "reboot now?");
+		draw_text(P + 18, 326, 1, DIM, "the hotspot drops until it is back");
+	} else {
+		draw_cn(P + 18, 274, 1, "切安卓", TXT);
+		draw_text(P + 18, 304, 1, DIM, "switch to Android?");
+		draw_text(P + 18, 326, 1, DIM, "the panel reboots into slot a");
+	}
 
 	ov_yes[0] = P + 10; ov_yes[1] = by; ov_yes[2] = bw; ov_yes[3] = bh;
 	ov_no[0] = P + CW - bw - 10; ov_no[1] = by; ov_no[2] = bw; ov_no[3] = bh;
@@ -1607,7 +1640,7 @@ static void render_portrait(void)
 	const int W = fb_w, P = 14, CW = W - 2 * P;
 	if (getenv("CX_CONFIRM")) confirm_android = 1;   /* screenshot/debug hook */
 	const u32 TXT = 0x00FFFFFF, DIM = 0x008E8E93, OK = 0x0030D158, WARN = 0x00FF9F0A, BAD = 0x00FF453A;
-	const char *titles[] = { "概览", "信号", "流量", "短信", "设置" };
+	const char *titles[] = { "概览", "信号", "流量", "短信", "设置", "客户端" };
 	char b[64];
 	time_t now = time(NULL);
 	struct tm tmv;
@@ -1629,11 +1662,11 @@ static void render_portrait(void)
 	if (!render_skip_refresh) {
 		wan6_refresh();
 		rate_refresh();
-		clash_refresh(0);
-		if (cur_page == 1) { sig_refresh(0); clients_refresh(0); }
+		clash_refresh();
+		if (cur_page == 1) { sig_refresh(); clients_refresh(); }
 		cpu_refresh();
 		batt_eta_refresh();
-		sms_refresh(0);
+		sms_refresh();
 		if (cur_page == 2) usage_refresh();
 	} else {
 		render_skip_refresh = 0;
@@ -1658,8 +1691,24 @@ static void render_portrait(void)
 		draw_text(bx + 32, 15, 1, cap <= 15 ? BAD : TXT, b);
 	}
 
-	draw_cn_big(P, 58, titles[cur_page], TXT);
-	draw_text(W - P - text_w(1, "OpenWrt 25.12.5"), 64, 1, 0x008E8E93, "OpenWrt 25.12.5");
+	draw_cn_big(P, 58, titles[clamp_i(cur_page, 0, 5)], TXT);
+	{
+		static char rel[48] = "";
+		if (!rel[0]) {
+			snprintf(rel, sizeof rel, "OpenWrt");
+			char rb[256];
+			if (read_file_all("/etc/openwrt_release", rb, sizeof rb) > 0) {
+				char *p = strstr(rb, "DISTRIB_RELEASE='");
+				if (p) {
+					p += 17;
+					char *e2 = strchr(p, '\'');
+					if (e2 && e2 > p && e2 - p < 32)
+						snprintf(rel, sizeof rel, "OpenWrt %.*s", (int)(e2 - p), p);
+				}
+			}
+		}
+		draw_text(W - P - text_w(1, rel), 64, 1, 0x008E8E93, rel);
+	}
 
 	switch (cur_page) {
 	case 1: page_signal(P, CW); break;
@@ -1671,24 +1720,37 @@ static void render_portrait(void)
 	}
 
 	nav_bar();
-	if (confirm_android) confirm_overlay(P, CW);
+	if (confirm_android || confirm_reboot) confirm_overlay(P, CW);
 }
 
 /* Finger down: light up the button under it right away, before the action runs on lift. Coordinates
  * arrive as raw panel units; map them the same way touch_tap() does. */
+static int press_page = -1;   /* nav segment armed on finger-down, -1 = none */
+
 static void touch_press(void)
 {
-	if (bl_idle_dark || !screen_on || confirm_android)
+	if (bl_idle_dark || !screen_on || confirm_android || confirm_reboot)
 		return;
 	int x = touch_x, y = touch_y;
 	if (touch_max_x > 0) x = touch_x * fb_w / touch_max_x;
 	if (touch_max_y > 0) y = touch_y * fb_h / touch_max_y;
-	if (x < 0 || y < 0 || y >= fb_h - NAV_H)
+	if (x < 0 || y < 0)
+		return;
+	if (y >= fb_h - NAV_H) {
+		/* Arm the nav segment under the finger; lift elsewhere must not
+		 * switch to the lift segment instead. */
+		int p = x / (fb_w / 5);
+		if (press_page < 0 && p >= 0 && p < 5) press_page = p;
+		return;
+	}
+	/* The first button touched is the armed action for this press: sliding
+	 * onto another button (e.g. reboot) must not re-arm it. */
+	if (press_action != A_NONE)
 		return;
 	int i = hit_btn(x, y);
 	int action = i >= 0 ? btns[i].action : A_NONE;
 	if (action == press_action)
-		return;              /* moved inside the same button: already drawn */
+		return;
 	press_action = action;
 	if (action != A_NONE)
 		bl_idle_seen = time(NULL);
@@ -1698,7 +1760,9 @@ static void touch_press(void)
 static void touch_tap(void)
 {
 	int armed = press_action;
+	int armed_page = press_page;
 	press_action = A_NONE;
+	press_page = -1;
 	/* Tap-to-wake is deliberately gone: a dark panel ignores touch entirely and only a double
 	 * press of the power key lights it again (handle_key). */
 	if (bl_idle_dark || !screen_on)
@@ -1707,14 +1771,14 @@ static void touch_tap(void)
 	if (touch_max_x > 0) x = touch_x * fb_w / touch_max_x;
 	if (touch_max_y > 0) y = touch_y * fb_h / touch_max_y;
 	if (x < 0 || y < 0) return;
-	if (confirm_android) {
-		if (hit_rect(x, y, ov_yes)) do_action(A_ANDROID_OK);
+	if (confirm_android || confirm_reboot) {
+		if (hit_rect(x, y, ov_yes)) do_action(confirm_reboot ? A_REBOOT_OK : A_ANDROID_OK);
 		else if (hit_rect(x, y, ov_no)) do_action(A_CANCEL);
 		return;
 	}
 	if (y >= fb_h - NAV_H) {
 		int p = x / (fb_w / 5);
-		if (p >= 0 && p < 5) {
+		if (p >= 0 && p < 5 && p == armed_page) {
 			cur_page = p;
 			bl_idle_seen = time(NULL);
 			render_skip_refresh = 1;   /* instant page switch; probes run on the next 2 s tick */
@@ -1722,10 +1786,13 @@ static void touch_tap(void)
 		}
 		return;
 	}
+	/* Execute the armed action only if the finger lifts on that same
+	 * button; lifting elsewhere cancels instead of firing whatever is
+	 * under the lift point. */
 	int i = hit_btn(x, y);
-	if (i >= 0) {
+	if (armed != A_NONE && i >= 0 && btns[i].action == armed) {
 		bl_idle_seen = time(NULL);
-		do_action(btns[i].action);
+		do_action(armed);
 	} else if (armed) {
 		render();   /* finger slid off the button: drop the highlight */
 	}

@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <linux/input.h>
 #include "drm_min.h"
@@ -116,28 +117,100 @@ static long long read_file_ll(const char *path)
 	return atoll(b);
 }
 
+/* Monotonic milliseconds: debounce/throttle must not follow wall-clock steps. */
+static long mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Run a command capturing output, with a hard total deadline: popen()+fgets
+ * had none, so one wedged ubus/ip froze the panel for good. On timeout the
+ * child's whole process group is killed and the caller keeps its old data
+ * (return 0). Success also requires exit status 0 -- output from a failed
+ * command is not data. first_line: stop after the first newline. */
+static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
+{
+	out[0] = 0;
+	if (n < 2) return 0;
+	int fds[2];
+	if (pipe(fds) != 0) return 0;
+	pid_t pid = fork();
+	if (pid < 0) { close(fds[0]); close(fds[1]); return 0; }
+	if (pid == 0) {
+		setsid();
+		dup2(fds[1], 1);
+		int dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); }
+		close(fds[0]); close(fds[1]);
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	fcntl(fds[0], F_SETFL, O_NONBLOCK);
+	size_t len = 0;
+	long deadline = mono_ms() + 3000;
+	int eof = 0, timed_out = 0;
+	while (!eof) {
+		if (first_line && memchr(out, '\n', len)) break;
+		if (len + 1 >= n) break;
+		long left = deadline - mono_ms();
+		if (left <= 0) { timed_out = 1; break; }
+		fd_set rf;
+		FD_ZERO(&rf); FD_SET(fds[0], &rf);
+		struct timeval tv = { left / 1000, (left % 1000) * 1000 };
+		int r = select(fds[0] + 1, &rf, NULL, NULL, &tv);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) { timed_out = 1; break; }
+		ssize_t got = read(fds[0], out + len, n - 1 - len);
+		if (got > 0) len += (size_t)got;
+		else if (got == 0) eof = 1;
+		else if (errno != EINTR && errno != EAGAIN) eof = 1;
+	}
+	out[len] = 0;
+	close(fds[0]);
+	/* Reap, bounded by the same deadline; kill the group past it (or when we
+	 * stopped reading early and the child may block on a full pipe). */
+	int status = 0, reaped = 0;
+	/* Already have what we came for (first line / full buffer): only a
+	 * short grace for a clean exit, then kill -- waiting out the whole
+	 * deadline would stall the panel on a command that already answered. */
+	if ((first_line && memchr(out, '\n', len)) || len + 1 >= n) {
+		long grace = mono_ms() + 100;
+		if (grace < deadline) deadline = grace;
+	}
+	while (mono_ms() < deadline) {
+		pid_t w = waitpid(pid, &status, WNOHANG);
+		if (w == pid) { reaped = 1; break; }
+		if (w < 0 && errno != EINTR) break;
+		usleep(5000);
+	}
+	if (!reaped) {
+		kill(-pid, SIGKILL);
+		kill(pid, SIGKILL);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+		if (!eof && !(first_line && memchr(out, '\n', len))) timed_out = 1;
+	}
+	if (timed_out) { out[0] = 0; return 0; }
+	if (first_line) {
+		char *nl = strchr(out, '\n');
+		if (nl) *nl = 0;
+	}
+	return out[0] != 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 /* run a command, capture first line; returns 1 on success */
 static int run_cmd(const char *cmd, char *out, size_t n)
 {
-	FILE *p = popen(cmd, "r");
-	if (!p) return 0;
-	if (!fgets(out, n, p)) out[0] = 0;
-	pclose(p);
-	return out[0] != 0;
+	return run_cmd_t(cmd, out, n, 1);
 }
 
 /* Same, but the whole output rather than just its first line. ubus pretty-prints its JSON one
  * field per line, so a single fgets would hand back nothing but "{" from any of its calls. */
 static int run_cmd_all(const char *cmd, char *out, size_t n)
 {
-	FILE *p = popen(cmd, "r");
-	size_t len = 0;
-	out[0] = 0;
-	if (!p) return 0;
-	while (len + 1 < n && fgets(out + len, (int)(n - len), p))
-		len += strlen(out + len);
-	pclose(p);
-	return len != 0;
+	return run_cmd_t(cmd, out, n, 0);
 }
 
 /* ---------- DRM ---------- */
@@ -181,6 +254,12 @@ static int drm_init(void)
 		fprintf(stderr, "changxing60-screen: GETRESOURCES(2): %s\n", strerror(errno));
 		return -1;
 	}
+	/* The second ioctl rewrites the counts to the kernel's totals, which
+	 * can exceed the 16-entry arrays actually filled: clamp back, or the
+	 * connector loop reads past connectors[] on a many-connector card. */
+	if (res.count_connectors > (u32)ncon) res.count_connectors = ncon;
+	if (res.count_crtcs > (u32)ncrt) res.count_crtcs = ncrt;
+	if (res.count_encoders > (u32)nenc) res.count_encoders = nenc;
 	if (res.count_crtcs == 0 || res.count_connectors == 0) {
 		fprintf(stderr, "changxing60-screen: no crtc/connector yet\n");
 		return -1;
@@ -206,6 +285,7 @@ static int drm_init(void)
 		c.modes_ptr = (u64)(uintptr_t)modes;
 		c.count_modes = 32;
 		if (ioctl(drm_fd, DRM_IOCTL_MODE_GETCONNECTOR, &c) < 0) continue;
+		if (c.count_modes > 32) c.count_modes = 32;   /* modes[] capacity, same clamp */
 		if (c.connection != DRM_MODE_CONNECTED || c.count_modes == 0) continue;
 		if (c.encoder_id) {
 			struct drm_mode_get_encoder e;
@@ -331,18 +411,40 @@ static int flip_wait(int ms)
 	return -1;
 }
 
+static int flip_pending = 0;       /* a flip ioctl succeeded but its event has not landed yet */
+
+/* Drain a pending flip. Returns 1 when no flip is outstanding (scan_buf/fb
+ * are then consistent again), 0 when it is still in flight -- the caller
+ * must not draw into fb (the flip's target) or memcpy over scan_buf then:
+ * the late completion would swap scanout to a half-drawn buffer. */
+static int flip_drain(int ms)
+{
+	if (!flip_pending) return 1;
+	if (flip_wait(ms) != 0) return 0;
+	flip_pending = 0;
+	scan_buf ^= 1;
+	fb = fb_buf[scan_buf ^ 1];
+	return 1;
+}
+
 static void present(void)
 {
 	if (drm_fd < 0 || !present_enabled) return;
+	if (flip_pending) {
+		/* The frame just drawn went into the pending flip's target; when
+		 * the flip lands it is what shows. Never memcpy over it. */
+		flip_drain(500);
+		return;
+	}
 	if (flip_mode) {
 		struct drm_mode_crtc_page_flip pf;
 		memset(&pf, 0, sizeof pf);
 		pf.crtc_id = crtc_saved;
 		pf.fb_id = fb_id_buf[scan_buf ^ 1];
 		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
-		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0 && flip_wait(500) == 0) {
-			scan_buf ^= 1;
-			fb = fb_buf[scan_buf ^ 1];
+		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+			flip_pending = 1;
+			flip_drain(500);   /* usually completes at the next vblank */
 			return;
 		}
 		flip_mode = 0;
@@ -465,7 +567,14 @@ static void idle_config(void)
 {
 	const char *e = getenv("CHANGXING60_PANEL_IDLE");
 	int v = -1;
-	if (e) v = atoi(e);
+	if (e && *e) {
+		/* Strict: atoi("abc") == 0 read as an authoritative "off" and
+		 * silently disabled a file-configured blank. Junk = unset. */
+		char *end = NULL;
+		long lv = strtol(e, &end, 10);
+		if (end && *end == 0 && lv >= 0 && lv <= 86400) v = (int)lv;
+		else fprintf(stderr, "changxing60-screen: ignoring non-numeric CHANGXING60_PANEL_IDLE=%s\n", e);
+	}
 	if (v < 0) {
 		FILE *f = fopen("/etc/changxing60/panel-idle", "r");
 		if (f) {
@@ -575,7 +684,11 @@ static void state_field(const char *text, const char *key, char *out, size_t n)
 static void read_voice(void)
 {
 	char buf[512], tmp[32];
-	if (read_file_all(vc_state_file, buf, sizeof buf) < 0) {
+	struct stat vst;
+	/* Freshness: voiced heartbeats the file while alive; a state older
+	 * than 30 s is a dead daemon's leftover, not a call still up. */
+	if (stat(vc_state_file, &vst) != 0 || time(NULL) - vst.st_mtime > 30 ||
+	    read_file_all(vc_state_file, buf, sizeof buf) < 0) {
 		snprintf(vc_state, sizeof vc_state, "idle");
 		vc_dir[0] = vc_number[0] = vc_name[0] = 0;
 		vc_since = vc_talk = 0;
@@ -1031,13 +1144,14 @@ static void read_wan(void)
 		long long at = 0;
 		if (sscanf(b, "%7s %lld", verdict, &at) == 2 && strcmp(verdict, "dead") == 0) {
 			long long up = read_file_ll("/proc/uptime");
-			if (up > 0 && at > 0 && up - at < 900)
+			if (up > 0 && at > 0 && at <= up && up - at < 900)
 				snprintf(wan_state, sizeof wan_state, "no net");
 		}
 	}
-	wan_ip[0] = '-'; wan_ip[1] = 0;
 	snprintf(p, sizeof p, "ip -4 -o addr show dev %s 2>/dev/null", wan_if);
-	if (run_cmd(p, b, sizeof b)) {
+	if (!run_cmd(p, b, sizeof b)) {
+		/* timed out / failed: keep the previous address, do not blank it */
+	} else {
 		char *inet = strstr(b, "inet ");
 		if (inet) {
 			char cidr[40];
@@ -1045,8 +1159,8 @@ static void read_wan(void)
 				char *slash = strchr(cidr, '/');
 				if (slash) { snprintf(wan_mask, sizeof wan_mask, "%.4s", slash + 1); *slash = 0; }
 				snprintf(wan_ip, sizeof wan_ip, "%.39s", cidr);
-			}
-		}
+			} else { wan_ip[0] = '-'; wan_ip[1] = 0; }
+		} else { wan_ip[0] = '-'; wan_ip[1] = 0; }
 	}
 	/* Address for the URL on the panel: the management address the owner actually opens, which is
 	 * br-lan's 192.168.77.1. Ask br-lan first. This REVERSES the 2026-10-14 change, which put
@@ -1087,7 +1201,11 @@ static void read_wifi(void)
 		while ((q = strstr(q, "\": {"))) {
 			char *key = q;
 			while (key > b && key[-1] != '"') key--;
-			if (q - key == 17 && key[2] == ':' && strstr(q, "\"assoc\": true")) {
+			/* assoc must be in THIS client's object: an unbounded strstr
+			 * borrowed the next client's "assoc": true. */
+			char *obj_end = strstr(q + 4, "\": {");
+			char *assoc = strstr(q, "\"assoc\": true");
+			if (q - key == 17 && key[2] == ':' && assoc && (!obj_end || assoc < obj_end)) {
 				wifi_clients++;
 				if (sta_n < 16) {
 					struct wifi_sta *s = &sta[sta_n++];
@@ -1215,6 +1333,7 @@ static void draw_batt_bar(int y, int sc, int limit, int pct, const char *text)
 
 static void render(void)
 {
+	if (!flip_drain(100)) return;   /* flip still in flight: fb is its target, do not draw */
 	fill_rect(0, 0, fb_w, fb_h, FB_BG);
 	int sc = (int)px_scale;
 	int row_h = 16 * sc + 4 * sc;
@@ -1234,7 +1353,23 @@ static void render(void)
 	/* --- header --- */
 	fill_rect(0, 0, fb_w, 20 * sc, FB_PANEL);
 	draw_text(8, 4 * sc, sc, FB_ACCENT, "changxing60");
-	snprintf(line, sizeof line, "OpenWrt 25.12.5");
+	{
+		static char rel[48] = "";
+		if (!rel[0]) {
+			snprintf(rel, sizeof rel, "OpenWrt");
+			char rb[256];
+			if (read_file_all("/etc/openwrt_release", rb, sizeof rb) > 0) {
+				char *p = strstr(rb, "DISTRIB_RELEASE='");
+				if (p) {
+					p += 17;
+					char *e2 = strchr(p, '\'');
+					if (e2 && e2 > p && e2 - p < 32)
+						snprintf(rel, sizeof rel, "OpenWrt %.*s", (int)(e2 - p), p);
+				}
+			}
+		}
+		snprintf(line, sizeof line, "%s", rel);
+	}
 	draw_text(fb_w - 8 - text_w(sc, line), 4 * sc, sc, FB_DIM, line);
 
 	/* --- QR of the LuCI URL, and the key-hint row ---
@@ -1404,11 +1539,11 @@ static void render(void)
  * that appears a moment after we start would otherwise be missed forever. That is not hypothetical:
  * it is exactly what happens to the synthetic key injector (keyinject), whose uinput device only
  * exists once it has been started. */
-#define MAX_IN 8
+#define MAX_IN 32
 static int in_fd[MAX_IN];
 static int in_ev[MAX_IN];                /* the event<N> each in_fd[] came from, so it can be dropped */
 static int in_n = 0;
-static unsigned in_mask = 0;             /* bit i set = /dev/input/event<i> is open */
+static unsigned in_mask = 0;             /* bit i set = /dev/input/event<i> is open (i < 32) */
 
 /* input_drop: forget a device that has gone away. A node removed and made again -- the synthetic
  * key injector (keyinject) does exactly that, and so does any driver that rebinds -- comes back as
@@ -1426,12 +1561,37 @@ static void input_drop(int i)
 	in_n--;
 }
 
-/* Opens every event device not open yet; returns how many were added. */
+/* Opens every event device not open yet; returns how many were added.
+ * Scans /dev/input rather than probing event0..7: with touch, uinput and
+ * gpio-keys the key device can sit past event7, and probing only 0..7
+ * silently lost it. */
 static int input_scan(void)
 {
 	char p[40];
 	int added = 0;
-	for (int i = 0; i < MAX_IN && in_n < MAX_IN; i++) {
+	int nums[MAX_IN], nnums = 0;
+	DIR *d = opendir("/dev/input");
+	if (d) {
+		struct dirent *e;
+		while ((e = readdir(d))) {
+			if (strncmp(e->d_name, "event", 5) != 0) continue;
+			char *end = NULL;
+			long v = strtol(e->d_name + 5, &end, 10);
+			if (!end || *end || v < 0 || v >= 32) continue;
+			int i = 0;
+			while (i < nnums && nums[i] < v) i++;
+			if (nnums < MAX_IN) {
+				memmove(nums + i + 1, nums + i, (nnums - i) * sizeof nums[0]);
+				nums[i] = (int)v;
+				nnums++;
+			}
+		}
+		closedir(d);
+	} else {
+		for (int i = 0; i < 8; i++) nums[nnums++] = i;
+	}
+	for (int k = 0; k < nnums && in_n < MAX_IN; k++) {
+		int i = nums[k];
 		if (in_mask & (1u << i)) continue;
 		snprintf(p, sizeof p, "/dev/input/event%d", i);
 		int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -1625,7 +1785,7 @@ int main(int argc, char **argv)
 	if (shot) return dump_ppm(shot) == 0 ? 0 : 1;
 	if (once) return 0;
 
-	struct timeval tv_last = { 0, 0 };
+	long tv_last_ms = 0;
 	while (!stop_flag) {
 		fd_set rfds;
 		struct timeval tv = { 2, 0 };
@@ -1642,11 +1802,12 @@ int main(int argc, char **argv)
 			struct input_event ev;
 			ssize_t got;
 			while ((got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev) {
-				if (ev.type == EV_KEY) {
-					struct timeval now;
-					gettimeofday(&now, NULL);
-					long ms = (now.tv_sec - tv_last.tv_sec) * 1000 + (now.tv_usec - tv_last.tv_usec) / 1000;
-					if (ms >= 150) { tv_last = now; handle_key(ev.code, ev.value); }
+				if (ev.type == EV_KEY && ev.value == 1) {
+					/* Press only, monotonic: releases used to eat the
+					 * debounce window and swallow the next press, and a
+					 * wall-clock step could stretch or erase it. */
+					long now_ms = mono_ms();
+					if (now_ms - tv_last_ms >= 150) { tv_last_ms = now_ms; handle_key(ev.code, ev.value); }
 				}
 			}
 			/* ENODEV is a device that has been removed (a driver unbound, the injector gone).
@@ -1672,11 +1833,18 @@ int main(int argc, char **argv)
 		}
 		idle_tick();                                    /* darken once the panel has been idle */
 		if (!screen_on || bl_idle_dark) continue;       /* nothing to repaint while dark */
+		/* Touch/key events wake select() at once; without a throttle each
+		 * one ran read_wan()'s popens + a repaint (popen storm). Data and
+		 * repaint at most every 500 ms, read_wan every 4 s. */
+		static long last_refresh_ms = 0, last_wan_ms = 0;
+		long now_ms = mono_ms();
+		if (now_ms - last_refresh_ms < 500) continue;
+		last_refresh_ms = now_ms;
 		tz++;
 		read_system();
-		read_wan();
+		if (now_ms - last_wan_ms >= 4000) { last_wan_ms = now_ms; read_wan(); }
 		read_counters();
-		if (tz % 2 == 0) {
+		if (tz % 8 == 0) {
 			char was_ssid[sizeof ssid], was_psk[sizeof psk];
 			snprintf(was_ssid, sizeof was_ssid, "%s", ssid);
 			snprintf(was_psk, sizeof was_psk, "%s", psk);

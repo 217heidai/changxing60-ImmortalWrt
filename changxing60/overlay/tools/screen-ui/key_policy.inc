@@ -1,10 +1,3 @@
-static long cx_ms(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* Timestamp of the previous power-key press while the panel is dark, for the double-press wake. */
 static long cx_power_ms = 0;
 
@@ -41,8 +34,15 @@ static void handle_key(__u16 code, __s32 value)
 	 * light up the only display the device has. */
 	if (bl_idle_dark || !screen_on) {
 		if (code != KEY_POWER) return;
-		cx_power_ms = 0;
-		panel_wake();
+		/* Double press within 600 ms wakes (as the comments always
+		 * promised); a single pocket press only arms it. */
+		long now_ms = mono_ms();
+		if (cx_power_ms && now_ms - cx_power_ms <= 600) {
+			cx_power_ms = 0;
+			panel_wake();
+		} else {
+			cx_power_ms = now_ms;
+		}
 		return;
 	}
 

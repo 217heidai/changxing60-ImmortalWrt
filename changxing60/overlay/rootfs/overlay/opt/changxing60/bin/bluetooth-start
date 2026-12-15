@@ -62,7 +62,15 @@ if [ -e "$CONF" ] && [ ! -r "$CONF" ]; then
     echo "bluetooth-start: $CONF exists but is not readable; ignoring configured BDADDR" >&2
 fi
 if [ -e "$STATE" ] && [ ! -f "$STATE" ]; then
-    echo "bluetooth-start: $STATE is not a regular file" >&2; exit 1
+    # A directory (or fifo) squatting on the state path must not kill
+    # Bluetooth outright: fall back to an ephemeral state file.
+    echo "bluetooth-start: $STATE is not a regular file; using /run/changxing60-bdaddr" >&2
+    STATE=/run/changxing60-bdaddr
+fi
+if ! fw_ok "$FW"; then
+    echo "bluetooth-start: bt_configure_pskey.ini/bt_configure_rf.ini missing or empty in /lib/firmware and /usr/lib/firmware" >&2
+    logger -t bluetooth-start "BT firmware ini missing/empty in /lib/firmware and /usr/lib/firmware" 2>/dev/null || true
+    exit 1
 fi
 set -f
 _old_ifs=$IFS; IFS='
@@ -92,9 +100,10 @@ if [ -z "$BDADDR" ]; then
 fi
 
 # power-cycle the BT function of the combo chip so the controller starts from its ROM defaults
-rfkill block bluetooth || true
+rfkill block bluetooth || echo "bluetooth-start: rfkill block failed (continuing)" >&2
 sleep 1
-rfkill unblock bluetooth
+# set -e must not turn an rfkill hiccup into a dead Bluetooth service
+rfkill unblock bluetooth || echo "bluetooth-start: rfkill unblock failed (continuing)" >&2
 sleep 2
-/opt/changxing60/bin/changxing60-bt-init -d /dev/ttyBT0 -p "$FW/bt_configure_pskey.ini" -r "$FW/bt_configure_rf.ini" -a "$BDADDR"
+$TO /opt/changxing60/bin/changxing60-bt-init -d /dev/ttyBT0 -p "$FW/bt_configure_pskey.ini" -r "$FW/bt_configure_rf.ini" -a "$BDADDR"
 exec btattach -B /dev/ttyBT0 -P h4

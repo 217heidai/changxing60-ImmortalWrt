@@ -48,7 +48,9 @@ start() {
                 # timeout applet must not skip the replay.
                 command -v timeout >/dev/null 2>&1 && TO="timeout 90" || TO=
                 $TO /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
-                exit 0
+                rc=$?
+                [ "$rc" -eq 0 ] || logger -t changxing60-ufi "lock replay failed (rc=$rc); saved locks not applied"
+                exit "$rc"
             fi
             left=$((deadline - $(uptime_s)))
             [ "$left" -gt 0 ] || break

@@ -11,6 +11,17 @@ TOP=$(cd "$(dirname "$0")/.." && pwd)
 OVL=$TOP/changxing60
 WORK=$TOP/mu300
 [ -d "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
+# Pinned revision first, before the lock/manifest/copy touch the tree:
+# overlaying any other mu300 HEAD silently ships unpinned upstream code
+# under the pinned rev stamps (fetch-mu300.sh normally guarantees this,
+# but a manual checkout or a stale tree bypassed it).
+PINNED_REV=$(cat "$TOP/mu300-rev.txt") || { echo "cannot read $TOP/mu300-rev.txt" >&2; exit 1; }
+case "$PINNED_REV" in *[!0-9a-f]*|'') echo "bad mu300-rev.txt (want 40 lowercase hex): $PINNED_REV" >&2; exit 1 ;; esac
+[ "${#PINNED_REV}" -eq 40 ] || { echo "bad mu300-rev.txt (want 40 lowercase hex): $PINNED_REV" >&2; exit 1; }
+WORK_HEAD=$(git -C "$WORK" rev-parse HEAD 2>/dev/null) || { echo "cannot read HEAD of $WORK" >&2; exit 1; }
+[ "$WORK_HEAD" = "$PINNED_REV" ] || {
+  echo "OVERLAY REJECTED: mu300 HEAD $WORK_HEAD is not the pinned mu300-rev.txt $PINNED_REV" >&2
+  echo "Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
 # One run at a time: two concurrent runs race the manifest, the copy
 # and the delete list, and each can delete what the other just copied.
 command -v flock >/dev/null 2>&1 || { echo "missing host tool: flock" >&2; exit 1; }
@@ -68,6 +79,23 @@ if grep -qE '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..
   echo "OVERLAY LIST REJECTED: reserved or #-leading root name:" >&2
   grep -E '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..*)?|#)' "$new_list" >&2; exit 1
 fi
+# Overlay/delete-list overlap: a path the overlay copies and the delete
+# list then removes shipped silently missing (copy, chmod, delete, all
+# green). Reject before anything is copied or cleaned up. An entry
+# overlaps when it equals an overlay path, is a parent directory of one,
+# or sits under an overlay file.
+while IFS= read -r d || [ -n "$d" ]; do
+  case "$d" in ''|'#'*) continue ;; esac
+  d=${d%/}
+  while IFS= read -r f; do
+    case "$f" in
+      "$d"|"$d"/*) echo "OVERLAY/DELETE-LIST OVERLAP: overlay $f is deleted by delete-list entry $d" >&2; exit 1 ;;
+    esac
+    case "$d" in
+      "$f"/*) echo "OVERLAY/DELETE-LIST OVERLAP: delete-list entry $d is under overlay file $f" >&2; exit 1 ;;
+    esac
+  done < "$new_list"
+done < "$OVL/delete-list.txt"
 if [ -f "$MANIFEST" ]; then
   # Two passes: validate every entry before deleting any. One pass
   # deleted the entries above a bad one, then died -- a half-cleaned
@@ -135,11 +163,12 @@ cp -a --remove-destination --no-preserve=ownership "$OVL/overlay/." "$WORK/"
 # with a non-executable one and direct invocation fails (run #19:
 # openwrt/build-rootfs.sh Permission denied). Restore +x on overlay scripts.
 # Only overlay scripts: chmodding every .sh in the whole mu300 tree
-# also flipped upstream/data scripts the overlay never touched.
+# also flipped upstream/data scripts the overlay never touched. Any
+# shebang file, not just *.sh: extensionless and .py helpers invoked by
+# path lost their bit the same way.
 while IFS= read -r f; do
-  case "$f" in
-    *.sh) if [ -f "$WORK/$f" ] && [ ! -L "$WORK/$f" ]; then chmod +x "$WORK/$f"; fi ;;
-  esac
+  if [ -f "$WORK/$f" ] && [ ! -L "$WORK/$f" ] &&
+     [ "$(head -c 2 "$WORK/$f" 2>/dev/null)" = '#!' ]; then chmod +x "$WORK/$f"; fi
 done < "$new_list"
 
 # 2. Apply unified-diff patches. A patch that does not apply cleanly stops the

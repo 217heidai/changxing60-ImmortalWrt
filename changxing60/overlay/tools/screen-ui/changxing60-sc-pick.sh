@@ -6,9 +6,14 @@ export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 touch /tmp/sc-testing
 trap 'rm -f /tmp/sc-testing' EXIT INT TERM
-rm -f /tmp/sc-delay /tmp/sc-speed /tmp/sc-picked
+# /tmp/sc-pick too: a stale result from an earlier run must not dress a
+# failed cxpick up as success.
+rm -f /tmp/sc-delay /tmp/sc-speed /tmp/sc-picked /tmp/sc-pick
 
-/usr/bin/cxpick >/tmp/cxpick.log 2>&1
+if ! /usr/bin/cxpick >/tmp/cxpick.log 2>&1; then
+	echo fail > /tmp/sc-delay
+	exit 1
+fi
 if [ -s /tmp/sc-pick ]; then
 	cp /tmp/sc-pick /tmp/sc-delay
 else
@@ -17,4 +22,4 @@ else
 fi
 
 # Refresh the panel's "current node" line now instead of waiting for its 10 s poll.
-/usr/bin/cxnow >/dev/null 2>&1
+/usr/bin/cxnow >/dev/null 2>&1 || echo "changxing60-sc-pick: cxnow refresh failed" >&2

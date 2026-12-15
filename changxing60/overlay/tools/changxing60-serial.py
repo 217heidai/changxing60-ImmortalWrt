@@ -27,17 +27,25 @@ def open_port(want):
     if not os.isatty(fd):
         os.close(fd)
         sys.exit(f'{port} is not a tty (serial port expected)')
-    attrs = termios.tcgetattr(fd)
+    saved = termios.tcgetattr(fd)
     tty.setraw(fd)
     attrs = termios.tcgetattr(fd)
     attrs[4] = attrs[5] = termios.B115200
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    return fd
+    return fd, saved
 
-def read_until(fd, needles, timeout):
+# Prompts are matched anchored at a line start and at the end of what has
+# arrived: a bare b'$ ' anywhere in banner/output text used to read as a
+# shell prompt and the command was typed into whatever was actually there.
+LOGIN_RE = re.compile(rb'(?m)(?:^|\n)[^\n]*login: \Z')
+PASS_RE = re.compile(rb'(?m)(?:^|\n)[^\n]*[Pp]assword: \Z')
+SHELL_RE = re.compile(rb'(?m)(?:^|\n)[^\n]*[$#] \Z')
+MAX_BUF = 1 << 20
+
+def read_until(fd, patterns, timeout):
     buf = b''
-    end = time.time() + timeout
-    while time.time() < end:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
         r, _, _ = select.select([fd], [], [], 0.2)
         if r:
             try:
@@ -47,7 +55,11 @@ def read_until(fd, needles, timeout):
             if not chunk:
                 break  # EOF: USB unplugged; spinning to timeout burns CPU
             buf += chunk
-            if any(n in buf for n in needles):
+            if len(buf) > MAX_BUF:
+                # Bounded: keep the tail (prompts/markers live there), a
+                # spewing console must not grow this without limit.
+                buf = buf[-MAX_BUF // 2:]
+            if any(p.search(buf) for p in patterns):
                 return buf
     return buf
 
@@ -62,21 +74,32 @@ def main():
     if not math.isfinite(a.timeout) or a.timeout <= 0:
         ap.error('--timeout must be a positive number of seconds')
     password = os.environ.get('CHANGXING60_PASS')
-    fd = open_port(a.port)
+    fd, saved = open_port(a.port)
+    try:
+        return run(fd, a, password)
+    finally:
+        # Restore the local tty settings we raw-ified, whatever happened.
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+        except OSError:
+            pass
+        os.close(fd)
+
+def run(fd, a, password):
     os.write(fd, b'\r')
-    out = read_until(fd, [b'login:', b'$ ', b'# '], 10)
-    if b'login:' in out:
+    out = read_until(fd, [LOGIN_RE, SHELL_RE], 10)
+    if LOGIN_RE.search(out):
         if not password:
             sys.exit('login required: set CHANGXING60_PASS (no default password)')
         os.write(fd, a.user.encode() + b'\r')
-        out = read_until(fd, [b'assword:'], 10)
-        if b'assword:' not in out:
+        out = read_until(fd, [PASS_RE], 10)
+        if not PASS_RE.search(out):
             sys.exit('login failed: no password prompt after the user name')
         os.write(fd, password.encode() + b'\r')
-        out = read_until(fd, [b'$ ', b'# ', b'login:'], 20)
-        if b'$ ' not in out and b'# ' not in out:
+        out = read_until(fd, [SHELL_RE, LOGIN_RE], 20)
+        if not SHELL_RE.search(out):
             sys.exit('login failed: no shell prompt (wrong user/password?)')
-    elif b'$ ' not in out and b'# ' not in out:
+    elif not SHELL_RE.search(out):
         sys.exit('no login or shell prompt on the serial port within 10s')
     # The marker carries the remote command's exit status ($? of the
     # last command in the string): without it a failed remote command
@@ -85,16 +108,14 @@ def main():
     # containing the bare marker text cannot fake completion.
     nonce = secrets.token_hex(8).encode()
     marker = b'__CHANGXING60_DONE_' + nonce + b'__'
-    os.write(fd, b"stty -echo; " + a.command.encode() +
-             b"; echo " + marker + b":$?\r")
-    out = read_until(fd, [marker + b':'], a.timeout)
-    # read_until stops at the colon; the digits and newline may still
-    # be in flight, so read a little more for the whole line.
-    pat = re.escape(marker) + rb':\d+\r?\n'
-    if marker + b':' in out and not re.search(pat, out):
-        out += read_until(fd, [b'\n'], 2)
+    # stty echo is restored on the device too, and the marker is printed
+    # at a line start so output text cannot fake it mid-line.
+    os.write(fd, b"stty -echo; { " + a.command.encode() +
+             b"; }; __rc=$?; stty echo; echo " + marker + b":$__rc\r")
+    pat = re.compile(rb'(?m)^' + re.escape(marker) + rb':\d+\r?\n')
+    out = read_until(fd, [pat], a.timeout)
     text = out.decode(errors='replace').replace('\r', '')
-    m = re.search(re.escape(marker.decode()) + r':(\d+)\n', text)
+    m = re.search(r'(?m)^' + re.escape(marker.decode()) + r':(\d+)\n', text)
     sys.stdout.write(text[:m.start()] if m else text.split(marker.decode())[0])
     if not m:
         sys.exit(f'command did not finish within {a.timeout:g}s (output above is partial)')

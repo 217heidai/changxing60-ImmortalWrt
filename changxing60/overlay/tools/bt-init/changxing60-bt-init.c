@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,12 +106,22 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 			fprintf(stderr, "%s: line too long (truncated ini?)\n", path);
 			fclose(fp); return -1;
 		}
-		if (line[0] == '#' || !(eq = strchr(line, '='))) continue;
+		{
+			char *p = line;
+			while (*p == ' ' || *p == '\t') p++;
+			if (*p == '#' || *p == '\n' || *p == '\r' || *p == 0) continue;
+			if (!(eq = strchr(line, '='))) {
+				fprintf(stderr, "%s: unrecognised line: %s", path, line);
+				fclose(fp); return -1;
+			}
+		}
 		*eq = 0;
 		for (name = line; *name == ' ' || *name == '\t'; name++);
 		for (end = eq; end > name && (end[-1] == ' ' || end[-1] == '\t'); *--end = 0);
+		int matched = 0;
 		for (int i = 0; f[i].name; i++) {
 			if (strcmp(f[i].name, name)) continue;
+			matched = 1;
 			if (seen_field[i]) {
 				fprintf(stderr, "%s: duplicate field %s\n", path, name);
 				fclose(fp); return -1;
@@ -132,7 +143,9 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 					fclose(fp); return -1;
 				}
 				errno = 0;
-				unsigned long v = strtoul(tok, &endp, 0);
+				/* Decimal or 0x hex only: base 0 read "010" as octal 8. */
+				int base = (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) ? 16 : 10;
+				unsigned long v = strtoul(tok, &endp, base);
 				unsigned long max = f[i].size >= 4 ? 0xffffffffUL : (1UL << (8 * f[i].size)) - 1;
 				if (errno || endp == tok || *endp || tok[0] == '-' || tok[0] == '+' || v > max) {
 					fprintf(stderr, "%s: %s: bad value '%s'\n", path, name, tok);
@@ -141,6 +154,12 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 				vals[i][n++] = v;
 				seen++;
 			}
+		}
+		if (!matched) {
+			/* An unknown field is a different ini than the table knows:
+			 * uploading the rest with zeros there is a silent misconfig. */
+			fprintf(stderr, "%s: unknown field %s\n", path, name);
+			fclose(fp); return -1;
 		}
 	}
 	if (ferror(fp)) { fprintf(stderr, "%s: read error\n", path); fclose(fp); return -1; }
@@ -197,12 +216,25 @@ static void hexdump(const char *pfx, const uint8_t *b, int n)
 	fprintf(stderr, "\n");
 }
 
-static int read_full(int fd, uint8_t *b, int n, int timeout_ms)
+static long bt_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Total deadline, not per-byte: a controller trickling one byte just
+ * inside each poll timeout used to hold this (and bluetooth-start) for
+ * minutes. deadline_ms is absolute (bt_ms clock). */
+static int read_full(int fd, uint8_t *b, int n, long deadline_ms)
 {
 	int got = 0;
 	while (got < n) {
+		long left = deadline_ms - bt_ms();
+		if (left <= 0) return -1;
 		struct pollfd pfd = { fd, POLLIN, 0 };
-		int r = poll(&pfd, 1, timeout_ms);
+		int r = poll(&pfd, 1, (int)left);
+		if (r < 0 && errno == EINTR) continue;
 		if (r <= 0) return -1;
 		r = read(fd, b + got, n - got);
 		if (r < 0 && errno == EINTR) continue;
@@ -225,11 +257,12 @@ static int hci_cmd_off(int fd, uint16_t op, const uint8_t *param, int len, int r
 	memcpy(pkt + 4, param, len);
 	hexdump("<", pkt, len + 4);
 	if (write(fd, pkt, len + 4) != len + 4) { perror("write"); return -1; }
+	long deadline = bt_ms() + 5000;   /* whole command, trickle included */
 	for (int tries = 0; tries < 8; tries++) {
 		uint8_t h[3], ev[256];
-		if (read_full(fd, h, 1, 3000) < 0) break;
+		if (read_full(fd, h, 1, deadline) < 0) break;
 		if (h[0] != 0x04) { hexdump("? skip", h, 1); continue; }
-		if (read_full(fd, h + 1, 2, 1000) < 0 || read_full(fd, ev, h[2], 1000) < 0) break;
+		if (read_full(fd, h + 1, 2, deadline) < 0 || read_full(fd, ev, h[2], deadline) < 0) break;
 		hexdump(">", ev, h[2]);
 		if (h[1] == 0x0e && h[2] >= 4 + ret_off && (ev[1] | ev[2] << 8) == op) return ev[3 + ret_off];
 		if (h[1] == 0x0f && h[2] >= 4 && (ev[2] | ev[3] << 8) == op && ev[0]) return ev[0];
@@ -264,12 +297,16 @@ int main(int argc, char **argv)
 		case 'r': rf = optarg; rf_given = 1; break;
 		case 'a': addr = optarg; break;
 		case 'v': verbose = 1; break;
-		case 'x': if (nextra < 16) extra[nextra++] = optarg; break;
+		case 'x':
+			if (nextra >= 16) { fprintf(stderr, "too many -x commands\n"); return 2; }
+			extra[nextra++] = optarg;
+			break;
 		default:
 			fprintf(stderr, "usage: %s [-d tty] [-p pskey.ini] [-r rf.ini] [-a bdaddr] [-v]\n", argv[0]);
 			return 2;
 		}
 	}
+	if (optind < argc) { fprintf(stderr, "unexpected argument %s\n", argv[optind]); return 2; }
 	static char pskey_buf[512], rf_buf[512];
 	if (!pskey_given && !rf_given) {
 		const char *dir = fw_dir_ok("/lib/firmware") ? "/lib/firmware" :
@@ -339,18 +376,17 @@ int main(int argc, char **argv)
 	int fd = open(dev, O_RDWR | O_NOCTTY);
 	if (fd < 0) { perror(dev); return 1; }
 	struct termios t;
-	if (tcgetattr(fd, &t) == 0) {
-		cfmakeraw(&t);
-		t.c_cflag |= CLOCAL | CREAD;
-		tcsetattr(fd, TCSANOW, &t);
-	}
+	if (tcgetattr(fd, &t) != 0) { perror("tcgetattr"); close(fd); return 1; }
+	cfmakeraw(&t);
+	t.c_cflag |= CLOCAL | CREAD;
+	if (tcsetattr(fd, TCSANOW, &t) != 0) { perror("tcsetattr"); close(fd); return 1; }
 	tcflush(fd, TCIOFLUSH);
 
 	int pskey_n = serialize(pskey_fields, pv, buf, sizeof buf);
-	if (pskey_n < 0) { fprintf(stderr, "PSKey block exceeds %zu-byte buffer\n", sizeof buf); return 1; }
+	if (pskey_n != 160) { fprintf(stderr, "PSKey block is %d bytes, expected 160\n", pskey_n); return 1; }
 	if ((st = hci_cmd(fd, 0xfca0, buf, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
 	int rf_n = serialize(rf_fields, rv, buf, sizeof buf);
-	if (rf_n < 0) { fprintf(stderr, "RF block exceeds %zu-byte buffer\n", sizeof buf); return 1; }
+	if (rf_n != 252) { fprintf(stderr, "RF block is %d bytes, expected 252\n", rf_n); return 1; }
 	if ((st = hci_cmd(fd, 0xfca2, buf, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
 	/* the enable reply carries mode (2 bytes) before the status */
 	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 2);
@@ -358,13 +394,28 @@ int main(int argc, char **argv)
 	for (int i = 0; i < nextra; i++) {
 		uint8_t pb[255];
 		int pl = 0;
-		unsigned op = strtoul(extra[i], NULL, 16);
+		char *endp = NULL;
+		unsigned long op = strtoul(extra[i], &endp, 16);
 		char *h = strchr(extra[i], ':');
-		for (h = h ? h + 1 : ""; h[0] && h[1] && pl < 255; h += 2) {
-			char byte[3] = { h[0], h[1], 0 };
-			pb[pl++] = strtoul(byte, NULL, 16);
+		if (!h || endp != h || op > 0xffff) {
+			fprintf(stderr, "bad -x %s (want OPCODE:HEXPARAMS)\n", extra[i]);
+			return 2;
 		}
-		printf("0x%04x -> status %d\n", op, hci_cmd(fd, op, pb, pl));
+		h++;
+		if (strlen(h) % 2 != 0 || strlen(h) / 2 > sizeof pb) {
+			fprintf(stderr, "bad -x %s: params must be whole hex bytes, <=255\n", extra[i]);
+			return 2;
+		}
+		for (; h[0] && h[1]; h += 2) {
+			char byte[3] = { h[0], h[1], 0 };
+			char *be = NULL;
+			unsigned long v = strtoul(byte, &be, 16);
+			if (!be || *be) { fprintf(stderr, "bad -x %s: non-hex params\n", extra[i]); return 2; }
+			pb[pl++] = (uint8_t)v;
+		}
+		st = hci_cmd(fd, (uint16_t)op, pb, pl);
+		printf("0x%04x -> status %d\n", (unsigned)op, st);
+		if (st != 0) return 1;
 	}
 	printf("Marlin3 Bluetooth initialised on %s (pskey %d bytes, rf %d bytes)\n", dev,
 	       pskey_n, rf_n);

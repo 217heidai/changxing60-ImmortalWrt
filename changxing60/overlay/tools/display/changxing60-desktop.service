@@ -2,6 +2,10 @@
 Description=changxing60 simple desktop (labwc on the USB-C DisplayPort output)
 After=changxing60-display.service
 Wants=changxing60-display.service
+# No monitor must not become a restart/log storm: give up after 3 tries
+# in 5 minutes instead of Restart=always spinning on ExecStartPre.
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 User=ubuntu
@@ -11,9 +15,9 @@ RuntimeDirectoryMode=0700
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 # the 5.4 kernel has no VT and there is no seat manager: open DRM/input directly, render on the CPU
 Environment=LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
-ExecStartPre=/bin/sh -c 'grep -qx connected /sys/class/drm/card0-DP-1/status'
+ExecStartPre=/bin/sh -c 'for s in /sys/class/drm/card*-DP-*/status; do grep -qx connected "$s" && exit 0; done; echo "no DP monitor connected" >&2; exit 1'
 ExecStart=/usr/bin/labwc
-Restart=always
+Restart=on-failure
 RestartSec=5
 
 [Install]
