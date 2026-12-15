@@ -21,13 +21,19 @@ udc=$(cat $g/UDC 2>/dev/null)
 [ -n "$udc" ] || exit 0
 echo "$now" > $stamp
 (
+	exec 9>&-   # the flock is the parent's; an orphan holding it blocked retries
 	sleep 2
-	echo "" > $g/UDC 2>/dev/null
-	sleep 1
-	if echo "$udc" > $g/UDC 2>/dev/null; then
-		logger -t changxing60 "usb gadget re-enumerated on $udc"
-	else
-		logger -t changxing60 "usb gadget re-enumerate FAILED on $udc"
-		rm -f $stamp
-	fi
+	# Retry: one failed bind used to wait for the next ifup, which may
+	# never come. Verify the bind took, not just that echo succeeded.
+	for _try in 1 2 3; do
+		echo "" > $g/UDC 2>/dev/null
+		sleep 1
+		if echo "$udc" > $g/UDC 2>/dev/null && [ "$(cat $g/UDC 2>/dev/null)" = "$udc" ]; then
+			logger -t changxing60 "usb gadget re-enumerated on $udc (try $_try)"
+			exit 0
+		fi
+		sleep 2
+	done
+	logger -t changxing60 "usb gadget re-enumerate FAILED on $udc after 3 tries"
+	rm -f $stamp
 ) &

@@ -74,7 +74,12 @@ static int http(const char *path, char *out, int outsz)
 	int n = snprintf(req, sizeof req,
 		"GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
 	if (n <= 0 || n >= (int)sizeof req) { close(fd); return -1; }
-	if (write(fd, req, n) != n) { close(fd); return -1; }
+	for (int off = 0; off < n; ) {
+		int w = write(fd, req + off, n - off);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) { close(fd); return -1; }
+		off += w;
+	}
 	int total = 0, truncated = 0;
 	for (;;) {
 		long left = left_ms();
@@ -88,6 +93,7 @@ static int http(const char *path, char *out, int outsz)
 			break;
 		}
 		int r = read(fd, out + total, outsz - 1 - total);
+		if (r < 0 && errno == EINTR) continue;
 		if (r < 0) { close(fd); return -1; }   /* timeout/error is not EOF */
 		if (r == 0) break;
 		total += r;
@@ -257,9 +263,10 @@ static int is_group(const char *t)
 static char *find_obj(char *buf, const char *name)
 {
 	/* name is decoded; the document carries it JSON-escaped */
-	char pat[832];
+	char pat[1664];
 	int o = snprintf(pat, sizeof pat, "\"");
-	for (const char *s = name; *s && o < (int)sizeof pat - 8; s++) {
+	for (const char *s = name; *s; s++) {
+		if (o >= (int)sizeof pat - 8) return NULL;   /* truncated pattern matches the wrong object */
 		unsigned char c = (unsigned char)*s;
 		if (c == '"' || c == '\\') { pat[o++] = '\\'; pat[o++] = *s; }
 		else if (c < 0x20) o += snprintf(pat + o, sizeof pat - o, "\\u%04x", c);
@@ -323,6 +330,25 @@ static void display_name(const char *in, char *out, int n)
 		p += len;
 	}
 	out[o] = 0;
+}
+
+/* Atomic result file: panel readers never see a half-written name,
+ * and a failed write is reported instead of leaving stale success. */
+static int write_result(const char *path, const char *text)
+{
+	char tmp[300];
+	snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+	FILE *f = fopen(tmp, "w");
+	if (!f) return -1;
+	int ok = fputs(text, f) >= 0 && fclose(f) == 0;
+	if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+	return 0;
+}
+/* One line, no control characters: a node name with a newline broke
+ * the panel's line-based result files. */
+static void sanitize_line(char *s)
+{
+	for (; *s; s++) if ((unsigned char)*s < 0x20 || *s == 0x7f) *s = ' ';
 }
 
 int main(void)
@@ -401,10 +427,12 @@ int main(void)
 
 	char label[320];
 	display_name(cur, label, sizeof label);
-	FILE *f = fopen("/tmp/sc-now", "w");
-	if (f) { fprintf(f, "%s\n", label); fclose(f); }
-	f = fopen("/tmp/sc-now-delay", "w");
-	if (f) { fprintf(f, "%d\n", delay); fclose(f); }
+	sanitize_line(label);
+	char line[340];
+	snprintf(line, sizeof line, "%s\n", label);
+	if (write_result("/tmp/sc-now", line) != 0) { free(buf); return 7; }
+	snprintf(line, sizeof line, "%d\n", delay);
+	if (write_result("/tmp/sc-now-delay", line) != 0) { free(buf); return 7; }
 	printf("now %s (%d ms)\n", label, delay);
 	free(buf);
 	return 0;

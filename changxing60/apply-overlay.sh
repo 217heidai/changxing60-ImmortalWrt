@@ -80,18 +80,14 @@ if grep -qE '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..
   echo "OVERLAY LIST REJECTED: reserved or #-leading root name:" >&2
   grep -E '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..*)?|#)' "$new_list" >&2; exit 1
 fi
-# Overlay/delete-list overlap: a path the overlay copies and the delete
-# list then removes shipped silently missing (copy, chmod, delete, all
-# green). Reject before anything is copied or cleaned up. An entry
-# overlaps when it equals an overlay path, is a parent directory of one,
-# or sits under an overlay file.
+# Normalise the delete list ONCE and use that form everywhere below
+# (overlap check, dirty allow-list, validation, deletion): each site
+# used to normalise differently, so ./foo//bar passed one check and
+# named a different (or no) path at deletion time.
+delete_list=$(mktemp)
+trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$" "$delete_list"' EXIT
 while IFS= read -r d || [ -n "$d" ]; do
   case "$d" in ''|'#'*) continue ;; esac
-  # Normalise before comparing: ./foo, foo//, foo/./bar and foo/bar/
-  # named the same path as foo/bar but matched nothing here, so the
-  # overlay copy was deleted again in step 3 with every step green.
-  # The step-3 validation runs after the copy, so reject escapes and
-  # reserved names here too, before anything is touched.
   case "$d" in /*|*[[:space:]]*|*[*?]*|*'['*)
     echo "DELETE-LIST REJECTED: $d" >&2; exit 1 ;;
   esac
@@ -100,8 +96,17 @@ while IFS= read -r d || [ -n "$d" ]; do
   while case "$d" in */./*) true ;; *) false ;; esac; do d=$(printf '%s' "$d" | sed 's|/\./|/|g'); done
   while case "$d" in */) true ;; *) false ;; esac; do d=${d%/}; done
   case "$d" in ''|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
-    echo "DELETE-LIST REJECTED: $d (must stay inside the mu300 tree, not a reserved name)" >&2; exit 1 ;;
+    echo "DELETE-LIST REJECTED: $d (must stay inside the mu300 tree, not a reserved name)" >&2
+    exit 1 ;;
   esac
+  printf '%s\n' "$d" >> "$delete_list"
+done < "$OVL/delete-list.txt"
+# Overlay/delete-list overlap: a path the overlay copies and the delete
+# list then removes shipped silently missing (copy, chmod, delete, all
+# green). Reject before anything is copied or cleaned up. An entry
+# overlaps when it equals an overlay path, is a parent directory of one,
+# or sits under an overlay file.
+while IFS= read -r d; do
   while IFS= read -r f; do
     case "$f" in
       "$d"|"$d"/*) echo "OVERLAY/DELETE-LIST OVERLAP: overlay $f is deleted by delete-list entry $d" >&2; exit 1 ;;
@@ -110,7 +115,7 @@ while IFS= read -r d || [ -n "$d" ]; do
       "$f"/*) echo "OVERLAY/DELETE-LIST OVERLAP: delete-list entry $d is under overlay file $f" >&2; exit 1 ;;
     esac
   done < "$new_list"
-done < "$OVL/delete-list.txt"
+done < "$delete_list"
 # Dirty-tree gate: HEAD is pinned above, but uncommitted edits in the
 # mu300 tree were silently overwritten by the copy, restored away by
 # the manifest cleanup, or shipped as if they were overlay content.
@@ -122,14 +127,14 @@ dirty=$(git -C "$WORK" -c core.quotePath=false status --porcelain) || {
   echo "OVERLAY REJECTED: cannot read git status of $WORK" >&2; exit 1; }
 if [ -n "$dirty" ]; then
   allow_list=$(mktemp)
-  trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$" "$allow_list"' EXIT
+  trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$" "$delete_list" "$allow_list"' EXIT
   cat "$new_list" > "$allow_list"
   [ -f "$MANIFEST" ] && cat "$MANIFEST" >> "$allow_list"
   # Both sides of every patch: a delete-file patch has +++ /dev/null
   # and its target only on the --- a/ side, so the deleted path was
   # not allowed and the second run rejected its own patch as dirt.
   sed -n 's|^+++ b/||p; s|^--- a/||p' "$OVL"/patches/*.patch | grep -vx /dev/null >> "$allow_list" || true
-  grep -vE '^($|#)' "$OVL/delete-list.txt" | sed 's|^\./||; s|//*|/|g; s|/$||' >> "$allow_list" || true
+  cat "$delete_list" >> "$allow_list"
   printf '%s\n' .changxing60-overlay.lock .changxing60-overlay-files >> "$allow_list"
   bad_dirty=
   while IFS= read -r line; do
@@ -172,7 +177,7 @@ if [ -f "$MANIFEST" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
     case "$f" in '' ) continue ;; esac
     case "$f" in
-      /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|*[[:space:]]*|*[*?]*|*'['*|'#'*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
+      /*|.|..|../*|*/..|*/../*|./*|*//*|*/./*|*/|.git|.git/*|*/.git|*/.git/*|*[[:space:]]*|*[*?]*|*'['*|'#'*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
         echo "OVERLAY MANIFEST REJECTED: $f" >&2; exit 1 ;;
     esac
     grep -qxF -- "$f" "$new_list" && continue
@@ -292,7 +297,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       exit 1
     fi
   done
-done < "$OVL/delete-list.txt"
+done < "$delete_list"
 while IFS= read -r f || [ -n "$f" ]; do
   case "$f" in ''|'#'*) continue ;; esac
   rm -rf "$WORK/$f"
@@ -302,7 +307,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     echo "DELETE FAILED: $f still present after rm -rf" >&2
     exit 1
   fi
-done < "$OVL/delete-list.txt"
+done < "$delete_list"
 
 # 3b. Residual mu300 names in the trees that ship. The delete list only drops what it
 # names, so an upstream addition under a mu300 name would sail through it; scan the

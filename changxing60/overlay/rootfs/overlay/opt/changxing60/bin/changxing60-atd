@@ -153,8 +153,9 @@ open_tty || { echo "changxing60-atd: cannot open $DEV" >&2; exit 1; }
 #
 # Only nr0 by default. A drainer owns its channel as completely as this daemon owns nr1, so draining nr2-nr5 as
 # well (CHANGXING60_AT_URC_CHANNELS="0 2 3 4 5") would shut out anything that later wants a second command channel of
-# its own - and measured, those four say nothing at all. A drainer that reaches end of file stays gone on
-# purpose: reopening a SIPC channel is the one operation that can lose it.
+# its own - and measured, those four say nothing at all. A drainer that reaches end of file restarts
+# with backoff (below): EOF means the modem side went away, and without a drainer modem_alive()
+# can never prove the modem is back.
 URCDIR=$DIR/urc
 URCMAX=${CHANGXING60_AT_URC_MAX:-65536}
 case $URCMAX in ''|*[!0-9]*) URCMAX=65536 ;; esac
@@ -226,12 +227,24 @@ for n in ${CHANGXING60_AT_URC_CHANNELS-$((SIM_SLOT * 3))}; do
         exec 3<&- 9<&-   # the command channel and the owner lock belong to the parent, not to a drainer
         log=$URCDIR/$(basename "$other").log
         : > "$log"
-        while IFS= read -r urc; do
-            urc=${urc%"$CR"}
-            case $urc in '+CMT:'*) cmt_frame "$urc" 0 "$log"; continue ;; esac
-            printf '%s\n' "$urc" >> "$log"
-            urc_cap "$log"
-        done < "$other"
+        # Restart on EOF (modem restart ends the stream): a drainer
+        # gone for good meant no URCs and modem_alive() forever stale,
+        # which also armed the reopen rule on a live modem. Backoff
+        # so a channel that EOFs instantly does not spin; the log is
+        # not truncated on restart (evidence + mark files in voiced).
+        _back=1
+        while :; do
+            while IFS= read -r urc; do
+                _back=1
+                urc=${urc%"$CR"}
+                case $urc in '+CMT:'*) cmt_frame "$urc" 0 "$log"; continue ;; esac
+                printf '%s\n' "$urc" >> "$log"
+                urc_cap "$log"
+            done < "$other"
+            echo "changxing60-atd: URC drainer for $other ended; restarting in ${_back}s" >&2
+            sleep "$_back"
+            [ "$_back" -lt 30 ] && _back=$((_back * 2))
+        done
     ) &
     drainers="$drainers $!"
 done
@@ -311,7 +324,7 @@ drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nob
         junk=${junk%"$CR"}
         case $junk in '+CMT:'*) cmt_frame "$junk" 3 "$URCDIR/$(basename "$DEV").log" "$end"; continue ;; esac
         # the same final result codes collect() ends a reply on
-        case $junk in OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) seen_final=1 ;; esac
+        case $junk in OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER|BUSY|NO\ ANSWER|NO\ DIALTONE) seen_final=1 ;; esac
         # The modem's echo of a command is no announcement, and a command can carry a secret (an APN password in
         # AT+CGPCO, a PIN in AT+CPIN): it is thrown away and never reaches the log, which outlives the command.
         case $junk in [Aa][Tt]*) junk= ;; esac
@@ -346,7 +359,7 @@ collect() {  # collect TIMEOUT -> the reply lines, up to the final result code; 
         case $l in '+CMT:'*) cmt_frame "$l" 3 "$URCDIR/$(basename "$DEV").log" "$end"; continue ;; esac
         echo "$l"
         case $l in
-            OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) return 0 ;;
+            OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER|BUSY|NO\ ANSWER|NO\ DIALTONE) return 0 ;;
         esac
     done
     return 1
@@ -366,6 +379,13 @@ while :; do
     # "the whole line is the command", so a timeout the client accepted and this case did not ("120 /run/... AT")
     # reached the modem as one long command, with no answer for the waiting client.
     t=${line%% *}; rest=${line#* }
+    # "T DEADLINE ANSWER CMD" (DEADLINE = client give-up time, uptime
+    # seconds); the old "T ANSWER CMD" is still accepted, deadline 0.
+    deadline=0
+    case ${rest%% *} in
+        ''|*[!0-9]*) ;;
+        *) deadline=${rest%% *}; rest=${rest#* } ;;
+    esac
     answer=${rest%% *}; cmd=${rest#* }
     case $t in [1-9]|[1-9][0-9]) ;; *) echo "changxing60-atd: malformed request (timeout), dropped" >&2; continue ;; esac
     # the answer file is one of the clients' own, $DIR/answer.<pid>: never a path of the writer's choosing
@@ -386,6 +406,15 @@ while :; do
     if [ "$clean" = 1 ]; then drain "$QUICK"
     elif [ "$started" = 1 ]; then drain 1 1
     else drain 1; fi
+    # Expired while queued/draining: the client has given up, so
+    # executing now is a side effect nobody sees the result of (a
+    # late SMS send, a late hangup). Drop it and say so in the
+    # answer file (no final code: not a modem verdict).
+    if [ "$deadline" -gt 0 ] && [ "$(now)" -ge "$deadline" ]; then
+        echo "changxing60-atd: request expired before sending, dropped" >&2
+        ( umask 077; printf '%s\n' "changxing60-atd: expired" > "$answer.part" ) 2>/dev/null && mv "$answer.part" "$answer" 2>/dev/null
+        continue
+    fi
     # A PDU send ("AT+CMGS=N<CR>PDU<Ctrl-Z>") goes out as one write too: the modem's "> " prompt between the
     # header and the PDU has no newline, so the line reads here never see it, and it is collected with the reply.
     # Waiting for it before the PDU would need a byte-wise read whose timeout behaviour differs between bash and
@@ -418,8 +447,20 @@ while :; do
             if open_tty; then
                 silent=0
                 drain 1
-                printf '%s\r' "$cmd" >&3
-                reply=$(collect "$t") && clean=1
+                # Resend only idempotent queries: the first send may
+                # have landed before the channel died, and re-sending
+                # ATD/CMGS/a write repeats the side effect unseen.
+                case $cmd in
+                    AT|ATI|AT+CLCC|AT+CSQ|AT+CREG?|AT+CGREG?|AT+CEREG?|AT+CPIN?|AT+COPS?|AT+CGATT?|AT+CGACT?|AT+*\?|AT+*=\?)
+                        printf '%s\r' "$cmd" >&3
+                        reply=$(collect "$t") && clean=1
+                        ;;
+                    *)
+                        echo "changxing60-atd: not resending non-idempotent command after reopen" >&2
+                        reply="ERROR"
+                        clean=1
+                        ;;
+                esac
             fi
         fi
     else

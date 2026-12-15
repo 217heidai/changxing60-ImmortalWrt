@@ -78,7 +78,7 @@ src = src[:a] + open(os.path.join(HERE, "key_policy.inc"), encoding="utf-8").rea
 # 6. --bootlog mode: draw /dev/kmsg on the panel from an early init script
 old = "int main(int argc, char **argv)\n{"
 assert old in src
-src = src.replace(old, old + "\n\tif (argc > 1 && strcmp(argv[1], \"--bootlog\") == 0)\n\t\treturn bootlog_run();", 1)
+src = src.replace(old, old + "\n\tif (argc == 2 && strcmp(argv[1], \"--bootlog\") == 0)\n\t\treturn bootlog_run();", 1)
 
 # keep the build directory self-contained so a rebuild never picks up a stale font/QR header
 src_dir = BASE

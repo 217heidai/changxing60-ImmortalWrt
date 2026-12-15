@@ -61,7 +61,7 @@ Hostless scenes (FE_VOICE, the call itself) have no DMA and are not affected.
 + * Based on kanoqwq/e5-linux@13b485c (kernel/patches/0013-pcm-period-timer.patch).
 + */
 +static bool period_timer = true;
-+module_param(period_timer, bool, 0644);
++module_param(period_timer, bool, 0444);
 +MODULE_PARM_DESC(period_timer, "period events from an hrtimer (no DMA irq)");
 +
 +static enum hrtimer_restart sprd_pcm_period_tick(struct hrtimer *t)

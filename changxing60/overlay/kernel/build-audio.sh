@@ -48,7 +48,7 @@
 #   audio-sprd-card-dummy-on-defer A codec that never arrives must not take the whole
 #                                  card down.
 #   audio-sprd-card-aw87xxx-hook   Speaker PA via the exported aw87xxx_set_profile
-#                                  (weak import), not the gpio fallback this board
+#                                  (symbol_get at call time), not the gpio fallback
 #                                  has no gpio for.
 # NOT applied, because this phone does not need them (their mu300 F50 board did):
 #   audio-mem-fixed-region   Our DT already describes audio-mem@af700000 (0x300000) and
@@ -64,6 +64,11 @@ cd /src/zte-u30air
 # /mnt/audio). A stale /src/ext-audio with half-applied patches would poison the build.
 rm -rf "$A"
 cp -a /mnt/audio "$A"
+# The source drop may carry stale build products: build() skips a dir
+# that already has a .ko, and the collect step copies every .ko under
+# $A, so a leftover module (wrong vermagic/config) would ship as built.
+find "$A" \( -name '*.ko' -o -name '*.o' -o -name '*.mod' -o -name '*.mod.c' \
+    -o -name 'Module.symvers' -o -name 'modules.order' \) -delete
 
 apply() { # apply PATCH_NAME MARKER
     p=$1; mark=$2; shift 2
@@ -88,23 +93,6 @@ apply audio-pcm-prealloc-guard "exceeds preallocated"
 apply audio-fe-dai-formats fe_dai_uses_mcdt
 apply audio-sprd-card-dummy-on-defer dummy_on_defer
 apply audio-sprd-card-aw87xxx-hook "aw87xxx i2c pa"
-
-# ---- what gets built, and why the set looks like it does -------------------
-# Android runs 27 audio .ko on this phone (the vendor_boot ramdisk /lib/modules set =
-# vendor_dlkm/lib/modules; see docs/changxing60/telephony.md). This build reproduces
-# 25 of them from the realme C51/C53 tree, plus 2 this tree has and Android does not
-# (snd-soc-sprd-pa-ucp1301, snd-soc-sprd-vaudio: harmless, they bind nothing here).
-# The 2 real gaps:
-#   * snd-soc-aw87xxx  the speaker PA driver -- NOT in the realme tree, and not in any
-#     other source tree we have. Android ships it as a prebuilt that cannot load here
-#     (module_layout CRC). The machine card still links because the realme hook file
-#     wraps its aw87xxx references in `#if 0` (kallsyms_lookup_name lookups, and that
-#     symbol is not exported by our kernel either). Consequence: every non-PA path
-#     (earpiece, headset, mic, BT-SCO) builds and binds; the speaker PA stays silent
-#     until that driver turns up. Firmware for it exists on the phone (aw87xxx_acf.bin
-#     in vendor firmware).
-#   * smartpa_stat     a tiny status helper for smart PA debugging; absent from the
-#     realme tree as well, nothing else depends on it.
 
 # ---- what gets built, and why the set looks like it does -------------------
 # Android runs 27 audio .ko on this phone (the vendor_boot ramdisk /lib/modules set =
@@ -168,10 +156,10 @@ done
 [ -z "$missing" ] || { echo "build-audio: no module produced by:$missing" >&2; exit 1; }
 dup=$(find $A -name "*.ko" -exec basename {} \; | sort | uniq -d)
 [ -z "$dup" ] || { echo "build-audio: duplicate module basenames would overwrite each other: $dup" >&2; exit 1; }
-mkdir -p /work/out
 # No stale module from an earlier build may ride along: /work/out is
-# copied wholesale into the module set by the caller.
-rm -f /work/out/*.ko
+# copied wholesale into the module set by the caller. Clear the whole
+# directory, not just top-level *.ko (a stale subdir rode along too).
+rm -rf /work/out && mkdir -p /work/out
 find $A -name "*.ko" -exec cp {} /work/out/ \;
 ls /work/out/*.ko >/dev/null 2>&1 || { echo "build-audio: no audio modules produced" >&2; exit 1; }
 for ko in /work/out/*.ko; do

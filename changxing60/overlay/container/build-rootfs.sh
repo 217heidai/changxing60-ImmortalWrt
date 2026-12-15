@@ -32,6 +32,14 @@ if [ -d "$OUT" ] || [ -L "$OUT" ] || [ -d "$OUT.part" ] || [ -L "$OUT.part" ]; t
     echo "OUT collides with a directory/symlink: $OUT" >&2; exit 1
 fi
 [ -x "$OVL/opt/changxing60/bin/sing-box" ] && [ ! -L "$OVL/opt/changxing60/bin/sing-box" ] || { echo "sing-box missing/symlink under $OVL (see container/README)" >&2; exit 1; }
+# No symlink anywhere in the overlay: cp -a preserves it into the
+# tarball (dangling or pointing at an Android host path on device),
+# and the chmod below would follow it and modify its host target.
+_ovl_links=$(find "$OVL" -type l -print) || { echo "cannot walk overlay $OVL" >&2; exit 1; }
+[ -z "$_ovl_links" ] || { echo "symlinks in container overlay: $_ovl_links" >&2; exit 1; }
+for _f in "$OVL/opt/changxing60/bin/changxing60-vpn" "$OVL/etc/init.d/changxing60-vpn" "$OVL/etc/changxing60/vpn.conf"; do
+    [ -f "$_f" ] || { echo "overlay file missing: $_f" >&2; exit 1; }
+done
 # sha256 + ELF gates: neither input is in this repo, so no digest can be
 # pinned here -- the pin comes from the caller (env, or a .sha256
 # sidecar beside the file) and absence of a pin is a failure, not a
@@ -57,10 +65,36 @@ head -c 20 "$OVL/opt/changxing60/bin/sing-box" | od -An -tx1 | tr -d ' \n' |
     grep -qE '^7f454c460201[0-9a-f]{20}(0200|0300)b700$' ||
     { echo "sing-box is not an ARM64 ELF executable: $OVL/opt/changxing60/bin/sing-box" >&2; exit 1; }
 
+# Validate the base tarball before extracting: a member escaping via
+# ../ or an absolute path, or a hardlink out of the tree, would write
+# onto the build host. Absolute symlink targets are normal rootfs
+# content; a later member traversing one is refused by tar itself.
+python3 - "$BASE" <<'PYEOF' || exit 1
+import posixpath, sys, tarfile
+try:
+    tf = tarfile.open(sys.argv[1], 'r:gz')
+except Exception as e:
+    sys.exit('container base tarball is not a readable .tar.gz: %s' % e)
+for m in tf:
+    clean = posixpath.normpath(m.name)
+    if m.name.startswith('/') or clean == '..' or clean.startswith('../'):
+        sys.exit('container base tar member escapes extraction root: ' + m.name)
+    if m.islnk() and (m.linkname.startswith('/') or
+                      posixpath.normpath(m.linkname).startswith('../')):
+        sys.exit('container base tar hardlink escapes extraction root: ' + m.name)
+    if m.isdev() and not (clean == 'dev' or clean.startswith('dev/')):
+        sys.exit('container base tar device member outside dev/: ' + m.name)
+PYEOF
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+PART=$OUT.part.$$
+trap 'rm -rf "$WORK"; rm -f "$PART"' EXIT
 mkdir -p "$WORK/r"
 tar -xzf "$BASE" -C "$WORK/r"
+# Destination components the overlay copy and seds write through must
+# not be symlinks in the base tree (cp/sed would follow them out).
+for _d in etc etc/init.d etc/config etc/rc.d opt; do
+    [ ! -L "$WORK/r/$_d" ] || { echo "base rootfs $_d is a symlink" >&2; exit 1; }
+done
 
 # overlay: /opt/changxing60/bin/{sing-box,changxing60-vpn}, /etc/init.d/changxing60-vpn, /etc/changxing60/vpn.conf
 cp -a "$OVL/opt" "$WORK/r/"
@@ -145,6 +179,8 @@ case $leftover in *[![:space:]]*)
     echo "residual dangerous payload/service links in container rootfs:$leftover" >&2; exit 1 ;;
 esac
 mkdir -p "$(dirname "$OUT")"
-tar -czf "$OUT.part" -C "$WORK/r" . && mv "$OUT.part" "$OUT"
+# Per-process .part: a fixed name raced concurrent builds and a stale
+# part from a killed run looked like a finished tarball.
+tar -czf "$PART" -C "$WORK/r" . && mv "$PART" "$OUT"
 echo "built $OUT"
 du -h "$OUT"

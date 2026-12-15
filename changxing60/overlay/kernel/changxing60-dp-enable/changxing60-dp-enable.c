@@ -52,7 +52,13 @@ static int enable_node(const char *path)
 	 */
 	prop = of_find_property(np, "status", NULL);
 	if (prop) {
-		prop->value = kstrdup("okay", GFP_KERNEL);
+		char *val = kstrdup("okay", GFP_KERNEL);
+
+		if (!val) {
+			of_node_put(np);
+			return -ENOMEM;
+		}
+		prop->value = val;
 		prop->length = sizeof("okay");
 	}
 	if (!of_device_is_available(np)) {
@@ -75,7 +81,14 @@ static void disable_node(const char *path)
 	struct property *prop = np ? of_find_property(np, "status", NULL) : NULL;
 
 	if (prop) {
-		prop->value = kstrdup("disabled", GFP_KERNEL);
+		char *val = kstrdup("disabled", GFP_KERNEL);
+
+		if (!val) {
+			pr_err("changxing60-dp-enable: cannot disable %s (OOM)\n", path);
+			of_node_put(np);
+			return;
+		}
+		prop->value = val;
 		prop->length = sizeof("disabled");
 		pr_info("changxing60-dp-enable: %s disabled\n", path);
 	}

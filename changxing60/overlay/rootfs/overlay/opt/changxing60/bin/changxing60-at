@@ -205,7 +205,12 @@ if [ -p "$DIR/cmd" ]; then
     trap 'exit 143' TERM
     # The answer comes back in a file of our own, not through a fifo: a fifo needs both ends at the same time,
     # so a client that gave up waiting used to leave the daemon (or a leftover writer) blocked for ever.
-    answer=$DIR/answer.$$
+    # Unique per call, not per pid: a late answer to a timed-out call
+    # landed in answer.<pid> after that client left, and a pid-reused
+    # next client read it as its own reply.
+    _uniq=$(tr -dc '0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | head -c 12)
+    case $_uniq in ''|*[!0-9]*) _uniq=$(now_s) ;; esac
+    answer=$DIR/answer.${_uniq}$$
     rm -f "$answer" "$answer.part"
     if [ "$held" = 0 ]; then
         trap '[ "$(cat "$lock" 2>/dev/null)" = $$ ] && : > "$lock" 2>/dev/null; rm -f "$lock.until" "$answer" "$answer.part" 2>/dev/null' EXIT
@@ -232,20 +237,22 @@ if [ -p "$DIR/cmd" ]; then
     # fd 9 stays open until the answer is in: changxing60-atd opens the FIFO once per command, between its drain and
     # collect phases it has no descriptor on it, and the kernel throws away buffered data when the last
     # descriptor closes. Closing right after the write lost the command whenever the daemon was busy.
-    printf '%s %s %s\n' "$T" "$answer" "$cmd" >&9 || {
+    # Deadline = when this client gives up (end, below): atd drops a
+    # request still queued then instead of executing it unseen.
+    end=$(( $(now_s) + budget ))
+    printf '%s %s %s %s\n' "$T" "$end" "$answer" "$cmd" >&9 || {
         echo "changxing60-at: the daemon is not reading commands" >&2; exit 1; }
     # Fast poll: the daemon typically answers in ~20 ms, so a 1 s sleep adds a full second to every AT round trip.
     # The image's busybox sleep rejects fractions when called as /bin/sleep, which used to sink the chain into
     # `sleep 1` (measured: 30 commands in 30.6 s). The static busybox next to us accepts them ($bb, nap).
     # (the budget is worked out before the lock is taken, above)
-    end=$(( $(now_s) + budget ))
     while [ ! -e "$answer" ]; do
         [ "$(now_s)" -ge "$end" ] && { echo "changxing60-at: no answer from the daemon" >&2; exit 1; }
         if [ -x "$bb" ]; then nap 0.01; else nap 0.1; fi
     done
     # atd always creates the answer file, even for a timeout, so an empty or partial file is not success: callers
     # such as atwatch use the exit code to tell a responding channel from a silent one. Require a final result code.
-    grep -aEq '^(OK|ERROR|\+CME ERROR|\+CMS ERROR|CONNECT|NO CARRIER)' "$answer" 2>/dev/null || {
+    grep -aEq '^(OK|ERROR|\+CME ERROR|\+CMS ERROR|CONNECT|NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)' "$answer" 2>/dev/null || {
         echo "changxing60-at: modem returned no final response" >&2
         exit 1
     }
@@ -292,7 +299,7 @@ while [ "$(now_s)" -lt "$end" ]; do
     l=${partial:-}$l; partial=
     l=${l%"$CR"}; [ -n "$l" ] || continue
     echo "$l"
-    case $l in OK|CONNECT*) rc=0; break ;; ERROR|+CME\ ERROR*|+CMS\ ERROR*|NO\ CARRIER) break ;; esac
+    case $l in OK|CONNECT*) rc=0; break ;; ERROR|+CME\ ERROR*|+CMS\ ERROR*|NO\ CARRIER|BUSY|NO\ ANSWER|NO\ DIALTONE) break ;; esac
 done
 exec 3>&-
 [ $rc = 0 ] || echo "changxing60-at: modem returned no final response" >&2

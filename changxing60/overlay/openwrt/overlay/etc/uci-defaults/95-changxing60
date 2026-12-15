@@ -19,4 +19,9 @@ new="$DISTRIB_ID $DISTRIB_RELEASE $DISTRIB_REVISION (Changxing 60 / ZTE 7552N)"
 fail=0
 sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION=\"$new\"|" /etc/openwrt_release || fail=1
 sed -i 's|^127\.0\.0\.1[[:space:]]*localhost$|127.0.0.1 localhost changxing60|' /etc/hosts || fail=1
+# sed exits 0 on no match: a hosts line in another shape (or a
+# description the pattern missed) left branding half-applied and the
+# script deleted. Verify, so a mismatch retries next boot.
+grep -q 'Changxing 60' /etc/openwrt_release || fail=1
+grep -q 'localhost changxing60' /etc/hosts || fail=1
 exit $fail

@@ -21,14 +21,13 @@ aw87390 and aw87391 - read out of the DDT at offset 80, stride 64, not
 assumed. So: when the DT selected the i2c PA, switch the amp between
 "Music" and "Off" and never touch a gpio.
 
-The import is declared __weak on purpose. The 5.4 loader accepts a weak
-undefined symbol (kernel/module.c simplify_symbols: "Ok if weak or ignored"),
-and modpost writes no __versions entry for an unresolved weak import, so
-check_version() lets it bind with only a "no symbol version" warning when the
-PA module is present, and the NULL guard keeps the hook harmless when it is
-not. That keeps snd-soc-sprd-card.ko loadable on its own, exactly as it is
-today: a missing PA module must not take the whole card - and every non-speaker
-path (earpiece, headset, mic, BT-SCO) - down with it.
+The hook resolves aw87xxx_set_profile with symbol_get() on every call
+(and symbol_put() after), never a load-time weak binding: a weak import
+binds once when snd-soc-sprd-card.ko loads and stays NULL if the PA
+module loads later, leaving the speaker silent with no error. symbol_get
+also pins the PA module for the duration of the call. A missing PA
+module returns NULL and the hook is a no-op, so the card and every
+non-speaker path (earpiece, headset, mic, BT-SCO) still work.
 
 The vendor hook also sleeps 22 ms after switching the amp on ("the first time
 open speaker path and play a very short sound, the sound can't be heard"), so
@@ -36,21 +35,23 @@ that delay is kept here too.
 
 --- a/sprd/machine/sprd_card/sprd-asoc-card-utils-hook.c
 +++ b/sprd/machine/sprd_card/sprd-asoc-card-utils-hook.c
-@@ -20,6 +20,13 @@
+@@ -20,6 +20,15 @@
  #include <linux/spinlock.h>
  #include <linux/kallsyms.h>
  
 +/*
 + * Exported by the aw87xxx speaker amplifier driver (snd-soc-sprd-pa-aw87xxx).
-+ * Weak on purpose: the card must load and every non-speaker path must work
-+ * even when that driver is not loaded; the hook checks for NULL below.
++ * Weak declaration for typeof() in symbol_get() below: the binding is
++ * looked up at call time, not load time, so a PA module loaded after
++ * this card still drives the speaker (a plain weak import binds once
++ * at load and stays NULL forever if the PA arrives later).
 + */
 +extern int __weak aw87xxx_set_profile(int dev_index, char *profile);
 +
  #include "sprd-asoc-card-utils.h"
  #include "sprd-asoc-common.h"
  
-@@ -135,6 +141,30 @@ static void hook_gpio_pulse_control(unsigned int gpio, unsigned int mode)
+@@ -135,6 +143,36 @@ static void hook_gpio_pulse_control(unsigned int gpio, unsigned int mode)
  static int hook_general_spk(int id, int on)
  {
  	int gpio, mode;
@@ -67,10 +68,16 @@ that delay is kept here too.
 +	 * nothing exports, so this is not that code re-enabled.
 +	 */
 +	if (extral_iic_pa_en) {
-+		if (!aw87xxx_set_profile)
++		int (*set_profile)(int, char *) =
++			symbol_get(aw87xxx_set_profile);
++		int ret;
++
++		if (!set_profile)
 +			return HOOK_OK;
 +		sp_asoc_pr_info("%s aw87xxx i2c pa, on %d\n", __func__, on);
-+		if (aw87xxx_set_profile(0, on ? "Music" : "Off"))
++		ret = set_profile(0, on ? "Music" : "Off");
++		symbol_put(aw87xxx_set_profile);
++		if (ret)
 +			pr_err("%s aw87xxx_set_profile failed, on %d\n",
 +				__func__, on);
 +		if (on)

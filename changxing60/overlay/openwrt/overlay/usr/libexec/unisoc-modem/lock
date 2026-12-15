@@ -87,9 +87,18 @@ lock_real() {
             _left=$(( DEADLINE - $(uptime_s) ))
             [ "$_left" -gt 0 ] || _left=1
             flock -w "$_left" 8 || { printf '{"ok":0,"error":"another lock apply is running"}\n'; return 1; }
+            # Budget was computed before the flock wait: recompute, or
+            # a long wait plus a full TO_SECS overran the total bound.
+            if [ -n "$HAVE_TO" ]; then
+                _left=$(( DEADLINE - $(uptime_s) ))
+                [ "$_left" -gt 0 ] || { printf '{"ok":0,"error":"cell lock timed out waiting for another apply"}\n'; return 1; }
+                [ "$TO_SECS" -gt "$_left" ] && TO_SECS=$_left
+            fi
         fi
     fi
-    run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@"
+    # 8>&- in a subshell: lock.real's children inheriting fd 8 kept the
+    # apply flock after this wrapper (and lock.real) were gone.
+    ( exec 8>&-; run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@" )
 }
 # JSON-escape a string for embedding in an error object: backslash, quote
 # and every control character (a raw newline/tab in snap_err used to break

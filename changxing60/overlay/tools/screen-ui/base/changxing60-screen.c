@@ -601,7 +601,7 @@ static void backlight_apply(void)
  * or per-run with CHANGXING60_PANEL_IDLE. */
 static int bl_idle_s = 0;         /* seconds without a key before darkening; 0 = never */
 static int bl_idle_dark = 0;      /* backlight currently darkened by the idle timer */
-static time_t bl_idle_seen = 0;   /* when a key was last pressed */
+static long bl_idle_seen = 0;   /* monotonic seconds, not wall clock */   /* when a key was last pressed */
 
 /* Defined with the call page further down; the idle timer and the key handler both need to know
  * whether a call is up before that section is reached. */
@@ -632,7 +632,7 @@ static void idle_config(void)
 	bl_idle_s = v > 0 ? v : 0;
 	if (bl_idle_s > 0)
 		fprintf(stderr, "changxing60-screen: panel idle blank after %d s\n", bl_idle_s);
-	bl_idle_seen = time(NULL);
+	bl_idle_seen = mono_ms() / 1000;
 }
 
 /* Called on the refresh tick; darkens the panel once the idle timeout has passed. */
@@ -642,8 +642,8 @@ static void idle_tick(void)
 	if (bl_levels[bl_index] == 0) return;       /* already off, and that was the user's choice */
 	/* A call keeps the page lit regardless of the idle timer. Blanking it would hide the caller id
 	 * from the only display there is, at exactly the moment it is worth reading. */
-	if (voice_active()) { bl_idle_seen = time(NULL); return; }
-	if (time(NULL) - bl_idle_seen < bl_idle_s) return;
+	if (voice_active()) { bl_idle_seen = mono_ms() / 1000; return; }
+	if (mono_ms() / 1000 - bl_idle_seen < bl_idle_s) return;
 	bl_idle_dark = 1;
 	backlight_write_pct(0);
 	fprintf(stderr, "changxing60-screen: idle %d s, backlight off (step %d%% kept)\n",
@@ -777,7 +777,7 @@ static void fmt_dur(long long secs, char *out, size_t n)
 static void voice_cmd_run(const char *sub)
 {
 	snprintf(vc_last_cmd, sizeof vc_last_cmd, "%s", sub);
-	bl_idle_seen = time(NULL);
+	bl_idle_seen = mono_ms() / 1000;
 	if (getenv("CHANGXING60_SCREEN_DRYRUN")) {
 		fprintf(stderr, "changxing60-screen: dry run: %s %s\n", vc_bin, sub);
 		return;
@@ -1554,7 +1554,7 @@ static int input_scan(void)
 static void handle_key(__u16 code, __s32 value)
 {
 	if (value != 1) return;                 /* press only: ignore release and autorepeat */
-	bl_idle_seen = time(NULL);
+	bl_idle_seen = mono_ms() / 1000;
 
 	/* A call owns the two volume keys while it is up: volume up answers, volume down ends it. This
 	 * is checked before the wake-up branch below on purpose -- the press that answers a call must be
@@ -1665,11 +1665,12 @@ int main(int argc, char **argv)
 {
 	int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
 	if (argc > 1 && !once && strcmp(argv[1], "--shot") != 0 &&
-	    strcmp(argv[1], "--dump") != 0 && strcmp(argv[1], "--bootlog") != 0) {
+	    strcmp(argv[1], "--dump") != 0) {
 		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
 		return 2;
 	}
-	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3)) {
+	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3) ||
+	    (argc > 1 && strcmp(argv[1], "--dump") == 0 && argc < 3)) {
 		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
 		return 2;
 	}
@@ -1696,6 +1697,10 @@ int main(int argc, char **argv)
 			if (!strcmp(argv[i], "portrait")) want_portrait = 1;
 			else if (!strcmp(argv[i], "call")) want_call = 1;
 			else if (!strcmp(argv[i], "talk")) { want_call = 1; want_talk = 1; }
+			else {
+				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+				return 2;
+			}
 		}
 		fb_w = want_portrait ? 480 : 854;
 		fb_h = want_portrait ? 854 : 480;
@@ -1769,7 +1774,9 @@ int main(int argc, char **argv)
 			}
 			/* ENODEV is a device that has been removed (a driver unbound, the injector gone).
 			 * Forget it here so the scan below can open it again if it comes back. */
-			if (got < 0 && (errno == ENODEV || errno == ENXIO)) {
+			/* EOF (got == 0) too: select() reports it readable
+			 * for ever and the loop spun at full CPU. */
+			if (got == 0 || (got < 0 && errno != EAGAIN && errno != EINTR)) {
 				input_drop(i);
 				i--;
 			}

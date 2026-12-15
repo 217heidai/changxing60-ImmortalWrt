@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the changxing60 Linux kernel: stock F50 config + changxing60-linux.fragment, ThinLTO
-set -eo pipefail
+set -euo pipefail
 cd /src/zte-u30air
 OUT=/src/out-linux
 mkdir -p $OUT
@@ -81,4 +81,10 @@ start=$(date +%s)
 $M Image modules 2>&1 | tee /work/build-linux.log | { grep -iE "error|undefined|warning:|LTO|^make" || true; } | tail -80
 echo "BUILD_SECONDS $(( $(date +%s) - start ))"
 ls -la $OUT/arch/arm64/boot/Image
-find $OUT -name "*.ko" | wc -l
+[ -s $OUT/arch/arm64/boot/Image ] || { echo "build-linux: empty kernel Image" >&2; exit 1; }
+nko=$(find $OUT -name "*.ko" | wc -l)
+echo "$nko modules"
+# Zero modules is a broken config, not a kernel: the boot set and the
+# rootfs module gate both assume the vendor modules exist.
+[ "$nko" -gt 0 ] || { echo "build-linux: no modules built" >&2; exit 1; }
+[ -s $OUT/modules.builtin ] || { echo "build-linux: modules.builtin missing/empty" >&2; exit 1; }

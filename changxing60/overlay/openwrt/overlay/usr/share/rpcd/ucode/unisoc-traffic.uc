@@ -50,6 +50,7 @@ function valid_bucket(b) {
 	return type(b) == 'object' && type(b.rx) == 'int' && type(b.tx) == 'int' &&
 	       b.rx >= 0 && b.tx >= 0;
 }
+let etc_mtime_seen = null;
 function load_state() {
 	let run = read_json(RUN_STATE), etc = read_json(ETC_STATE);
 	// An /etc ledger newer than the /run copy is an external edit or
@@ -57,6 +58,7 @@ function load_state() {
 	// reset with the stale /run state. Normally /run is newer (it is
 	// written every round, /etc every 600 s).
 	let rs = fs.stat(RUN_STATE), es = fs.stat(ETC_STATE);
+	etc_mtime_seen = es ? es.mtime : 0;
 	let st = (etc && es && (!rs || es.mtime > rs.mtime)) ? etc : (run || etc);
 	if (!st || type(st) != 'object' || type(st) == 'array')
 		st = {};
@@ -139,6 +141,12 @@ function save_state(st, force) {
 	// each write, not just at release.
 	if (!lock_mine())
 		return;
+	// External reset/edit of the /etc ledger during this round: saving
+	// would overwrite it with the pre-reset state. Skip; next round
+	// loads the reset (its mtime wins in load_state).
+	let es0 = fs.stat(ETC_STATE);
+	if ((es0 ? es0.mtime : 0) != etc_mtime_seen)
+		return;
 	write_atomic(RUN_STATE, sprintf('%J', st));
 	let etc = fs.stat(ETC_STATE);
 	// A future mtime (clock stepped back) made time()-mtime negative
@@ -146,8 +154,10 @@ function save_state(st, force) {
 	if (force || !etc || etc.mtime > time() + 60 || time() - etc.mtime >= 600) {
 		fs.mkdir('/etc/unisoc-modem', 0o755);
 		fs.mkdir('/etc/unisoc-modem/traffic', 0o755);
-		if (lock_mine())
-			write_atomic(ETC_STATE, sprintf('%J', st));
+		if (lock_mine() && write_atomic(ETC_STATE, sprintf('%J', st))) {
+			let es1 = fs.stat(ETC_STATE);
+			etc_mtime_seen = es1 ? es1.mtime : etc_mtime_seen;
+		}
 	}
 }
 
@@ -203,8 +213,13 @@ function lock_acquire() {
 			}
 			return true;
 		}
-		let since = fs.readfile(LOCKDIR + '/since');
 		let seen_token = fs.readfile(LOCKDIR + '/token');
+		let since = fs.readfile(LOCKDIR + '/since');
+		// Token/since must describe the same holder: a release+acquire
+		// between the reads paired a fresh token with a stale stamp
+		// and the fresh lock was stolen as stale.
+		if (fs.readfile(LOCKDIR + '/token') != seen_token)
+			continue;
 		let stale = false;
 		if (since != null && match(trim(since), /^[0-9]+$/))
 			stale = uptime_s() - int(trim(since)) > 10;
@@ -300,8 +315,19 @@ function sample_locked(may_save) {
 	// more than the prune horizon since the last save is a clock
 	// fault, not 400 idle days: record nothing this round.
 	if (clock_ok && type(st.saved) == 'int' && st.saved > 0 &&
-	    time() - st.saved > 400 * 86400)
+	    time() - st.saved > 400 * 86400) {
 		clock_ok = false;
+		// Rebase saved, or every later round re-detects the same jump
+		// and the ledger never records again. This round still books
+		// nothing and does not prune; the next round is judged
+		// against the new clock. Advance last too, so the jump
+		// interval's bytes are not booked under the new date.
+		st.saved = time();
+		if (cur)
+			st.last = { dev, rx: cur.rx, tx: cur.tx };
+		if (may_save)
+			save_state(st, false);
+	}
 	if (cur && clock_ok) {
 		let last = st.last || {};
 		// A counter that went backwards is a device reset/re-dial: the

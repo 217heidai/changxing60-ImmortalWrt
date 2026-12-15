@@ -27,7 +27,7 @@ index de412765c..500724cc2 100644
  static int conn_thread(void *data)
  {
  	struct smsg mrecv;
-@@ -197,6 +215,38 @@ void sipa_dele_start_done_work(struct sipa_delegator *delegator,
+@@ -197,6 +215,63 @@ void sipa_dele_start_done_work(struct sipa_delegator *delegator,
  		queue_work(delegator->smsg_wq, (struct work_struct *)work);
  }
  
@@ -37,9 +37,24 @@ index de412765c..500724cc2 100644
 +		container_of(to_delayed_work(work), struct sipa_delegator,
 +			     peer_timeout_work);
 +	unsigned long flags;
++	unsigned int gen = READ_ONCE(delegator->peer_timeout_gen);
 +	bool fail = false;
 +
 +	spin_lock_irqsave(&delegator->lock, flags);
++	/* A handler armed for an earlier request must not fail a later
++	 * one: cancel_delayed_work cannot recall a running handler, so
++	 * every arm/cancel bumps the generation and a stale handler
++	 * returns instead of failing the current request early. */
++	if (gen != delegator->peer_timeout_gen) {
++		spin_unlock_irqrestore(&delegator->lock, flags);
++		return;
++	}
++	if (time_before(jiffies, delegator->peer_timeout_deadline)) {
++		mod_delayed_work(system_wq, &delegator->peer_timeout_work,
++				 delegator->peer_timeout_deadline - jiffies);
++		spin_unlock_irqrestore(&delegator->lock, flags);
++		return;
++	}
 +	if (delegator->stat == SIPA_DELE_REQUESTING ||
 +	    delegator->stat == SIPA_DELE_RELEASING) {
 +		delegator->stat = SIPA_DELE_RELEASED;
@@ -59,14 +74,24 @@ index de412765c..500724cc2 100644
 +/* (re)start the peer timeout; callers hold delegator->lock */
 +static void sipa_dele_arm_peer_timeout(struct sipa_delegator *delegator)
 +{
++	delegator->peer_timeout_gen++;
++	delegator->peer_timeout_deadline =
++		jiffies + msecs_to_jiffies(SIPA_DELE_PEER_TIMEOUT_MS);
 +	mod_delayed_work(system_wq, &delegator->peer_timeout_work,
 +			 msecs_to_jiffies(SIPA_DELE_PEER_TIMEOUT_MS));
++}
++
++/* callers hold delegator->lock */
++static void sipa_dele_cancel_peer_timeout(struct sipa_delegator *delegator)
++{
++	delegator->peer_timeout_gen++;
++	cancel_delayed_work(&delegator->peer_timeout_work);
 +}
 +
  static void sipa_dele_r_user_req_cons(struct sipa_delegator *delegator)
  {
  	int ret;
-@@ -239,8 +289,10 @@ static void sipa_dele_on_open(void *priv, u16 flag, u32 data)
+@@ -239,8 +314,10 @@ static void sipa_dele_on_open(void *priv, u16 flag, u32 data)
  
  	pr_debug("prod_id:%d\n", delegator->prod_id);
  	spin_lock_irqsave(&delegator->lock, flags);
@@ -78,15 +103,15 @@ index de412765c..500724cc2 100644
  	spin_unlock_irqrestore(&delegator->lock, flags);
  }
  
-@@ -252,6 +304,7 @@ static void sipa_dele_on_close(void *priv, u16 flag, u32 data)
+@@ -252,6 +329,7 @@ static void sipa_dele_on_close(void *priv, u16 flag, u32 data)
  	pr_debug("prod_id:%d\n", delegator->prod_id);
  	spin_lock_irqsave(&delegator->lock, flags);
  	delegator->stat = SIPA_DELE_RELEASED;
-+	cancel_delayed_work(&delegator->peer_timeout_work);
++	sipa_dele_cancel_peer_timeout(delegator);
  	spin_unlock_irqrestore(&delegator->lock, flags);
  }
  
-@@ -290,8 +343,11 @@ static void sipa_dele_on_done(void *priv, u16 flag, u32 val)
+@@ -290,8 +368,11 @@ static void sipa_dele_on_done(void *priv, u16 flag, u32 val)
  	case SIPA_DELE_REQUESTING:
  		if (val == SMSG_VAL_DELE_REQ_FAIL) {
  			sipa_dele_start_req_work(delegator);
@@ -94,19 +119,19 @@ index de412765c..500724cc2 100644
 +			sipa_dele_arm_peer_timeout(delegator);
  		} else {
  			delegator->stat = SIPA_DELE_ACTIVE;
-+			cancel_delayed_work(&delegator->peer_timeout_work);
++			sipa_dele_cancel_peer_timeout(delegator);
  			/* do request completed notify */
  			sipa_rm_notify_completion(SIPA_RM_EVT_GRANTED,
  						  delegator->prod_id);
-@@ -300,6 +356,7 @@ static void sipa_dele_on_done(void *priv, u16 flag, u32 val)
+@@ -300,6 +381,7 @@ static void sipa_dele_on_done(void *priv, u16 flag, u32 val)
  	case SIPA_DELE_RELEASING:
  		sipa_dele_start_rls_work(delegator);
  		delegator->stat = SIPA_DELE_RELEASED;
-+		cancel_delayed_work(&delegator->peer_timeout_work);
++		sipa_dele_cancel_peer_timeout(delegator);
  		break;
  	case SIPA_DELE_RELEASED:
  		break;
-@@ -333,6 +390,8 @@ static int sipa_dele_local_rls_r_prod(void *user_data)
+@@ -333,6 +415,8 @@ static int sipa_dele_local_rls_r_prod(void *user_data)
  		break;
  	case SIPA_DELE_REQUESTING:
  		delegator->stat = SIPA_DELE_RELEASING;
@@ -115,7 +140,7 @@ index de412765c..500724cc2 100644
  		ret = -EINPROGRESS;
  		break;
  	case SIPA_DELE_RELEASING:
-@@ -370,12 +429,14 @@ int sipa_dele_local_req_r_prod(void *user_data)
+@@ -370,12 +454,14 @@ int sipa_dele_local_req_r_prod(void *user_data)
  		break;
  	case SIPA_DELE_RELEASING:
  		delegator->stat = SIPA_DELE_REQUESTING;
@@ -130,7 +155,7 @@ index de412765c..500724cc2 100644
  		ret = -EINPROGRESS;
  		break;
  	case SIPA_DELE_POWER_OFF:
-@@ -430,6 +491,8 @@ int sipa_delegator_init(struct sipa_delegator *delegator,
+@@ -430,6 +516,8 @@ int sipa_delegator_init(struct sipa_delegator *delegator,
  	delegator->local_request_prod = sipa_dele_local_req_r_prod;
  	delegator->local_release_prod = sipa_dele_local_rls_r_prod;
  	INIT_WORK(&delegator->notify_work, sipa_dele_notify_handler);
@@ -139,7 +164,7 @@ index de412765c..500724cc2 100644
  	spin_lock_init(&delegator->lock);
  
  	delegator->smsg_wq = create_singlethread_workqueue("dele_smsg_wq");
-@@ -455,6 +518,7 @@ int sipa_delegator_init(struct sipa_delegator *delegator,
+@@ -455,6 +543,7 @@ int sipa_delegator_init(struct sipa_delegator *delegator,
  void sipa_delegator_exit(struct sipa_delegator *delegator)
  {
  	if (delegator) {
@@ -151,11 +176,13 @@ diff --git a/drivers/net/sprd/sipa_delegate/sipa_dele_priv.h b/drivers/net/sprd/
 index cf2511438..db4263e73 100644
 --- a/drivers/net/sprd/sipa_delegate/sipa_dele_priv.h
 +++ b/drivers/net/sprd/sipa_delegate/sipa_dele_priv.h
-@@ -80,6 +80,7 @@ struct sipa_delegator {
+@@ -80,6 +80,9 @@ struct sipa_delegator {
  	struct sipa_dele_smsg_work_type rls_work;
  	struct sipa_dele_smsg_work_type done_work;
  	struct delayed_work pd_work;
 +	struct delayed_work peer_timeout_work;
++	unsigned int peer_timeout_gen;
++	unsigned long peer_timeout_deadline;
  
  	sipa_dele_msg_func on_open;
  	sipa_dele_msg_func on_close;

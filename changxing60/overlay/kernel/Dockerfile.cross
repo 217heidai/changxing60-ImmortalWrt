@@ -1,6 +1,7 @@
 # x86_64 cross-build environment for the Unisoc 5.4 arm64 kernel (route A of the
 # 7552N port design; clang-12 matches the device's Android clang 12.0.5).
 # Same packages as kernel/Dockerfile plus the aarch64 GNU toolchain for CROSS_COMPILE.
+# Pin by digest when refreshing: ubuntu:20.04@sha256:<digest> (tag alone is mutable).
 FROM ubuntu:20.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

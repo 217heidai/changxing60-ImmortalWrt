@@ -19,7 +19,10 @@ ENABLE=${ENABLE:-0}; KILL_SWITCH=${KILL_SWITCH:-1}; REMOTE_DNS=${REMOTE_DNS:-1.1
 STRICT_ROUTE=${STRICT_ROUTE:-0}
 BOOTSTRAP_DNS=${BOOTSTRAP_DNS:-1.1.1.1}; LAN_CIDRS=${LAN_CIDRS:-192.168.43.0/24,192.168.77.0/24}; IPV6=${IPV6:-0}
 IPT=${IPTABLES:-/system/bin/iptables}
+IPT6=${IP6TABLES:-/system/bin/ip6tables}
 have_ipt() { [ -x "$IPT" ] || IPT=$(command -v iptables 2>/dev/null); [ -n "${IPT:-}" ] && [ -x "$IPT" ]; }
+have_ip6t() { [ -x "$IPT6" ] || IPT6=$(command -v ip6tables 2>/dev/null); [ -n "${IPT6:-}" ] && [ -x "$IPT6" ]; }
+have_ipv6() { ip -6 addr show scope global 2>/dev/null | grep -q inet6; }
 
 # json_str VALUE : JSON string literal
 json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
@@ -46,19 +49,27 @@ parse_uri() {
     case "$u" in vless://*) ;; *) echo "VLESS_URI must start with vless://" >&2; exit 1 ;; esac
     u=${u#vless://}; u=${u%%#*}
     case "$u" in *\?*) QUERY=${u#*\?}; u=${u%%\?*} ;; *) QUERY= ;; esac
-    UUID=$(urldecode "${u%%@*}"); hp=${u#*@}; hp=${hp%/}
+    case "$u" in *@*) ;; *) echo "VLESS_URI has no userinfo@host" >&2; exit 1 ;; esac
+    UUID=$(urldecode "${u%%@*}"); hp=${u#*@}; hp=${hp%%/*}
     case "$hp" in
         \[*\]:*) HOST=${hp#\[}; HOST=${HOST%%\]*}; PORT=${hp##*:} ;;
         *:*) HOST=${hp%:*}; PORT=${hp##*:} ;;
         *) HOST=$hp; PORT=443 ;;
     esac
-    TYPE=$(param type); TYPE=${TYPE:-tcp}
-    SECURITY=$(param security); SECURITY=${SECURITY:-none}
+    TYPE=$(urldecode "$(param type)"); TYPE=${TYPE:-tcp}
+    SECURITY=$(urldecode "$(param security)"); SECURITY=${SECURITY:-none}
+    case "$SECURITY" in none|tls|reality) ;; *) echo "security '$SECURITY' is not supported by this helper" >&2; exit 1 ;; esac
     SNI=$(urldecode "$(param sni)"); [ -n "$SNI" ] || SNI=$(urldecode "$(param peer)")
-    FP=$(param fp); ALPN=$(urldecode "$(param alpn)"); FLOW=$(param flow)
-    INSECURE=$(param allowInsecure); PBK=$(param pbk); SID=$(param sid)
+    FP=$(urldecode "$(param fp)"); ALPN=$(urldecode "$(param alpn)"); FLOW=$(urldecode "$(param flow)")
+    INSECURE=$(urldecode "$(param allowInsecure)"); PBK=$(urldecode "$(param pbk)"); SID=$(urldecode "$(param sid)")
+    [ "$SECURITY" != reality ] || [ -n "$PBK" ] || { echo "reality needs pbk= in VLESS_URI" >&2; exit 1; }
     WSPATH=$(urldecode "$(param path)"); WSHOST=$(urldecode "$(param host)"); SVC=$(urldecode "$(param serviceName)")
     [ -n "$UUID" ] && [ -n "$HOST" ] || { echo "cannot parse VLESS_URI" >&2; exit 1; }
+    # PORT lands unquoted in the JSON: non-numeric or out-of-range must die
+    # here with its own message, not as a sing-box config parse error.
+    case "$PORT" in ''|*[!0-9]*) echo "bad port in VLESS_URI: $PORT" >&2; exit 1 ;; esac
+    [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "port out of range in VLESS_URI: $PORT" >&2; exit 1; }
+    case "$HOST" in *[!A-Za-z0-9._:%-]*) echo "bad host in VLESS_URI: $HOST" >&2; exit 1 ;; esac
 }
 
 outbound_json() {
@@ -109,7 +120,13 @@ gen() {
     printf '"inbounds":[{"type":"tun","tag":"tun-in","interface_name":"%s","address":[%s],"mtu":1400,' "$TUN" "$addrs"
     printf '"auto_route":true,"strict_route":%s,"route_exclude_address":%s}],\n' "$STRICT_ROUTE" "$excl"
     printf '"outbounds":['; outbound_json
-    [ -n "$UPSTREAM_HTTP_PROXY" ] && printf ',{"type":"http","tag":"upstream","server":%s,"server_port":%s}' "$(json_str "${UPSTREAM_HTTP_PROXY%:*}")" "${UPSTREAM_HTTP_PROXY##*:}"
+    if [ -n "$UPSTREAM_HTTP_PROXY" ]; then
+        case "$UPSTREAM_HTTP_PROXY" in *:*) ;; *) echo "UPSTREAM_HTTP_PROXY must be host:port" >&2; exit 1 ;; esac
+        uport=${UPSTREAM_HTTP_PROXY##*:}
+        case "$uport" in ''|*[!0-9]*) echo "bad UPSTREAM_HTTP_PROXY port: $uport" >&2; exit 1 ;; esac
+        [ "$uport" -ge 1 ] && [ "$uport" -le 65535 ] || { echo "UPSTREAM_HTTP_PROXY port out of range: $uport" >&2; exit 1; }
+        printf ',{"type":"http","tag":"upstream","server":%s,"server_port":%s}' "$(json_str "${UPSTREAM_HTTP_PROXY%:*}")" "$uport"
+    fi
     printf ',{"type":"direct","tag":"direct"}],\n'
     printf '"route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"}],'
     printf '"final":"proxy","auto_detect_interface":true,"default_mark":%d,"default_domain_resolver":"bootstrap"}}\n' "$MARK"
@@ -123,7 +140,12 @@ killswitch_on() {
     # network namespace, so rules entered from inside the chroot are exactly Android's rules).
     # Drop everything leaving via the cellular interface (WAN_IFACES) except sing-box's own marked
     # connections and NTP, so a dead tunnel never leaks traffic straight out.
-    have_ipt || { echo "changxing60-vpn: no iptables found, kill switch skipped" >&2; return 0; }
+    # Fail closed: KILL_SWITCH=1 with no iptables must not start sing-box
+    # unguarded. Same for IPv6: v4-only rules left v6 traffic straight out.
+    have_ipt || { echo "changxing60-vpn: KILL_SWITCH=1 but no iptables found, refusing to start" >&2; return 1; }
+    if have_ipv6 && ! have_ip6t; then
+        echo "changxing60-vpn: IPv6 is up but no ip6tables found, refusing to start unguarded" >&2; return 1
+    fi
     killswitch_off
     for IF in ${WAN_IFACES:-rmnet_data0 rmnet_data1 rmnet_data2 wlan0}; do
         "$IPT" -t filter -N CHANGXING60_VPN_OUT 2>/dev/null || true
@@ -134,16 +156,35 @@ killswitch_on() {
         "$IPT" -t filter -A CHANGXING60_VPN_FWD -o "$IF" -j DROP
         "$IPT" -t filter -C OUTPUT -j CHANGXING60_VPN_OUT 2>/dev/null || "$IPT" -t filter -I OUTPUT -j CHANGXING60_VPN_OUT
         "$IPT" -t filter -C FORWARD -j CHANGXING60_VPN_FWD 2>/dev/null || "$IPT" -t filter -I FORWARD -j CHANGXING60_VPN_FWD
+        if have_ip6t; then
+            "$IPT6" -t filter -N CHANGXING60_VPN_OUT 2>/dev/null || true
+            "$IPT6" -t filter -N CHANGXING60_VPN_FWD 2>/dev/null || true
+            "$IPT6" -t filter -A CHANGXING60_VPN_OUT -o "$IF" -m mark --mark "$MARK" -j ACCEPT
+            "$IPT6" -t filter -A CHANGXING60_VPN_OUT -o "$IF" -p udp --dport 123 -j ACCEPT
+            "$IPT6" -t filter -A CHANGXING60_VPN_OUT -o "$IF" -j DROP
+            "$IPT6" -t filter -A CHANGXING60_VPN_FWD -o "$IF" -j DROP
+            "$IPT6" -t filter -C OUTPUT -j CHANGXING60_VPN_OUT 2>/dev/null || "$IPT6" -t filter -I OUTPUT -j CHANGXING60_VPN_OUT
+            "$IPT6" -t filter -C FORWARD -j CHANGXING60_VPN_FWD 2>/dev/null || "$IPT6" -t filter -I FORWARD -j CHANGXING60_VPN_FWD
+        fi
     done
 }
 killswitch_off() {
-    have_ipt || return 0
-    "$IPT" -t filter -D OUTPUT -j CHANGXING60_VPN_OUT 2>/dev/null || true
-    "$IPT" -t filter -D FORWARD -j CHANGXING60_VPN_FWD 2>/dev/null || true
-    "$IPT" -t filter -F CHANGXING60_VPN_OUT 2>/dev/null || true
-    "$IPT" -t filter -F CHANGXING60_VPN_FWD 2>/dev/null || true
-    "$IPT" -t filter -X CHANGXING60_VPN_OUT 2>/dev/null || true
-    "$IPT" -t filter -X CHANGXING60_VPN_FWD 2>/dev/null || true
+    if have_ipt; then
+        "$IPT" -t filter -D OUTPUT -j CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT" -t filter -D FORWARD -j CHANGXING60_VPN_FWD 2>/dev/null || true
+        "$IPT" -t filter -F CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT" -t filter -F CHANGXING60_VPN_FWD 2>/dev/null || true
+        "$IPT" -t filter -X CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT" -t filter -X CHANGXING60_VPN_FWD 2>/dev/null || true
+    fi
+    if have_ip6t; then
+        "$IPT6" -t filter -D OUTPUT -j CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT6" -t filter -D FORWARD -j CHANGXING60_VPN_FWD 2>/dev/null || true
+        "$IPT6" -t filter -F CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT6" -t filter -F CHANGXING60_VPN_FWD 2>/dev/null || true
+        "$IPT6" -t filter -X CHANGXING60_VPN_OUT 2>/dev/null || true
+        "$IPT6" -t filter -X CHANGXING60_VPN_FWD 2>/dev/null || true
+    fi
 }
 
 case "${1:-status}" in

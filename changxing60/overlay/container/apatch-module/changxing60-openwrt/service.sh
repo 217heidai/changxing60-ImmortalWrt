@@ -24,10 +24,21 @@ wait_net() {   # wait for Android's default route so procd services with network
     return 0
 }
 
+# The pidfile must name procd, not the launcher shell: that shell exits
+# as soon as the rc.d loop returns, leaving a stale (later reused) pid
+# that start/status then trust. Find procd by its chroot root instead.
+container_pid() {
+    for d in /proc/[0-9]*; do
+        [ "$(cat "$d/comm" 2>/dev/null)" = procd ] || continue
+        [ "$(readlink "$d/root" 2>/dev/null)" = "$ROOT" ] || continue
+        echo "${d#/proc/}"; return 0
+    done
+    return 1
+}
+
 start_container() {
-    if [ -d /proc/$(cat "$RUNPID" 2>/dev/null 2>&1) ] 2>/dev/null; then
-        pid=$(cat "$RUNPID" 2>/dev/null); [ -d "/proc/$pid" ] && { echo "container already running (pid $pid)"; return 0; }
-    fi
+    pid=$(container_pid) && { echo "$pid" > "$RUNPID"; echo "container already running (pid $pid)"; return 0; }
+    rm -f "$RUNPID"
     # bind the pseudo filesystems; /system (read-only) gives the chroot Android's iptables
     mkdir -p "$ROOT/system"
     mountpoint -q "$ROOT/proc"  || mount -t proc   proc   "$ROOT/proc"
@@ -47,12 +58,14 @@ start_container() {
         sleep 2
         for S in /etc/rc.d/S*; do "$S" start >/dev/null 2>&1; done
     ' &
-    echo $! > "$RUNPID"
-    echo "container started, pid $(cat "$RUNPID")"
+    for n in $(seq 1 15); do pid=$(container_pid) && break; sleep 1; done
+    [ -n "${pid:-}" ] || { echo "container procd did not start" >&2; return 1; }
+    echo "$pid" > "$RUNPID"
+    echo "container started, pid $pid"
 }
 
 stop_container() {
-    pid=$(cat "$RUNPID" 2>/dev/null)
+    pid=$(container_pid) || pid=
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
     chroot "$ROOT" /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c '
         for S in /etc/rc.d/K*; do "$S" stop >/dev/null 2>&1; done
@@ -60,6 +73,10 @@ stop_container() {
         /opt/changxing60/bin/changxing60-vpn off >/dev/null 2>&1
     '
     umount "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/system" 2>/dev/null
+    rm -f "$RUNPID"
+    if grep -q " $ROOT/" /proc/mounts; then
+        echo "mounts still live under $ROOT:" >&2; grep " $ROOT/" /proc/mounts >&2; return 1
+    fi
     echo "container stopped"
 }
 
@@ -72,7 +89,6 @@ case "${1:-start}" in
         stop_container
         ;;
     status)
-        pid=$(cat "$RUNPID" 2>/dev/null)
-        [ -n "$pid" ] && [ -d "/proc/$pid" ] && echo "running (pid $pid)" || echo "not running"
+        pid=$(container_pid) && echo "running (pid $pid)" || echo "not running"
         ;;
 esac

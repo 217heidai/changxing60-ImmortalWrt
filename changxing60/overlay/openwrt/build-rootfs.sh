@@ -98,7 +98,9 @@ case $IN in *:*) echo "build-rootfs: inputs path contains a colon, docker -v mou
 # killed download used to leave its .part beside the cache, and the
 # mktemp dirs leaked with it. PART/SUMS/REGDB are set where used.
 PART= SUMS= REGDB=
+BASE_IMG=
 cleanup_tmp() {
+    [ -n "$BASE_IMG" ] && docker rmi "$BASE_IMG" >/dev/null 2>&1
     [ -n "$PART" ] && rm -f "$PART"
     [ -n "$SUMS" ] && rm -rf "$SUMS"
     [ -n "$REGDB" ] && rm -rf "$REGDB"
@@ -308,6 +310,17 @@ want=$(awk -v f="$TARBALL" '($2 == f || $2 == "*" f) && length($1) == 64 && $1 ~
 rm -rf "$SUMS"; SUMS=
 [ -n "$want" ] && [ "$(printf '%s\n' "$want" | wc -l)" -eq 1 ] ||
     { echo "$TARBALL is not listed exactly once in the signed sha256sums" >&2; exit 1; }
+# A cached tarball that fails the signed checksum is deleted and
+# re-downloaded below, not a hard failure: kept (or merely deleted),
+# a poisoned cache entry restored every run would fail every build
+# the same way until a human dropped the cache entry.
+if [ -f "openwrt/$TARBALL" ]; then
+    have=$(shasum -a 256 "openwrt/$TARBALL" 2>/dev/null || sha256sum "openwrt/$TARBALL")
+    if [ "${have%% *}" != "$want" ]; then
+        echo "checksum mismatch for cached $TARBALL (cache deleted; re-downloading)" >&2
+        rm -f "openwrt/$TARBALL"
+    fi
+fi
 if [ ! -f "openwrt/$TARBALL" ]; then
     # Per-process .part name: two concurrent builds sharing one fixed
     # .part path truncate and checksum each other. Stale parts from a
@@ -323,14 +336,12 @@ if [ ! -f "openwrt/$TARBALL" ]; then
     [ "${have%% *}" = "$want" ] ||
         { rm -f "$PART"; echo "checksum mismatch for downloaded $TARBALL (deleted, not cached)" >&2; exit 1; }
     mv "$PART" "openwrt/$TARBALL"
-else
-    have=$(shasum -a 256 "openwrt/$TARBALL" 2>/dev/null || sha256sum "openwrt/$TARBALL")
-    # A cache entry that fails the signed checksum is deleted, not kept:
-    # kept, every later run fails the same way until a human removes it.
-    [ "${have%% *}" = "$want" ] ||
-        { rm -f "openwrt/$TARBALL"; echo "checksum mismatch for cached $TARBALL (cache deleted; rerun to download)" >&2; exit 1; }
 fi
-docker import --platform linux/arm64 "openwrt/$TARBALL" changxing60-$FLAVOUR-base:$VER >/dev/null
+# Per-process image tag: the fixed tag raced concurrent builds from
+# other checkouts on the same host (the lock is per checkout), which
+# could swap the base image between import and run.
+BASE_IMG=changxing60-$FLAVOUR-base:$VER-$$
+docker import --platform linux/arm64 "openwrt/$TARBALL" "$BASE_IMG" >/dev/null
 # OpenWrt ships an unsigned regulatory.db; this kernel requires the signed database (wens key), so take Debian/Ubuntu's.
 # Pinned package version, not whatever apt offers that day: an unpinned
 # install silently changed the shipped regulatory rules on an Ubuntu
@@ -342,11 +353,25 @@ docker import --platform linux/arm64 "openwrt/$TARBALL" changxing60-$FLAVOUR-bas
 REGDB_VER=2026.05.30-0ubuntu1~26.04.1
 REGDB_DB_SHA256=
 REGDB_P7S_SHA256=
+# Both pins or neither, each a full sha256: one filled pin left the
+# other file unverified while looking pinned.
+if [ -n "$REGDB_DB_SHA256" ] || [ -n "$REGDB_P7S_SHA256" ]; then
+    for _pin in "$REGDB_DB_SHA256" "$REGDB_P7S_SHA256"; do
+        case $_pin in *[!0-9a-f]*|'')
+            echo "build-rootfs: REGDB sha256 pins must both be 64 lowercase hex (fill both, or neither)" >&2; exit 1 ;;
+        esac
+        [ "${#_pin}" -eq 64 ] || {
+            echo "build-rootfs: REGDB sha256 pins must both be 64 lowercase hex (fill both, or neither)" >&2; exit 1; }
+    done
+fi
 REGDB=$(mktemp -d)
+# apt-get download + extract, not install: no maintainer script runs,
+# and only the two database files leave the container. apt still
+# verifies the .deb sha256 against the signed repo metadata.
 docker run --rm --platform linux/arm64 -v "$REGDB":/o -e "REGDB_VER=$REGDB_VER" ubuntu:26.04 sh -c \
-  'apt-get update -qq >/dev/null && apt-get install -y -qq "wireless-regdb=$REGDB_VER" >/dev/null &&
-   [ "$(dpkg-query -W -f="\${Version}" wireless-regdb)" = "$REGDB_VER" ] &&
-   cp /usr/lib/firmware/regulatory.db /usr/lib/firmware/regulatory.db.p7s /o/' || {
+  'apt-get update -qq >/dev/null && cd /tmp && apt-get download -qq "wireless-regdb=$REGDB_VER" >/dev/null &&
+   dpkg-deb -x wireless-regdb_*.deb /tmp/regdb &&
+   cp /tmp/regdb/usr/lib/firmware/regulatory.db /tmp/regdb/usr/lib/firmware/regulatory.db.p7s /o/' || {
     echo "build-rootfs: cannot fetch pinned wireless-regdb $REGDB_VER from ubuntu:26.04" >&2; exit 1; }
 for _pair in "regulatory.db $REGDB_DB_SHA256" "regulatory.db.p7s $REGDB_P7S_SHA256"; do
     set -- $_pair
@@ -649,7 +674,7 @@ docker run --rm --platform linux/arm64 \
   "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
   -e "KREL=$KREL" -e "VMAGIC=$VMAGIC" -e OUT="$OUT" -e "MU300_REV=$MU300_REV" \
-  -e "FW_FILES=$FW_FILES" -e "FLAVOUR=$FLAVOUR" -e "VER=$VER" -e "OVERLAY_SHA=$OVERLAY_SHA" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
+  -e "FW_FILES=$FW_FILES" -e "FLAVOUR=$FLAVOUR" -e "VER=$VER" -e "OVERLAY_SHA=$OVERLAY_SHA" "$BASE_IMG" /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
 # and the outer script stops parsing. That is not hypothetical: exactly that happened to a comment
@@ -972,8 +997,14 @@ for f in $R/etc/init.d/changxing60-*; do
         exit 1
     fi
 done
-# no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device
-rm -rf $R/lib/modules/6.* $R/boot
+# no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device.
+# Never the vendor release: on a 6.x vendor kernel the glob would delete
+# the modules copied in above.
+for d in $R/lib/modules/6.*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    [ "${d##*/}" = "$KREL" ] || rm -rf "$d"
+done
+rm -rf $R/boot
 # Slimming pass (2026-12-13 audit, tier 1): payload nothing on this hotspot references.
 # Modules are removed here, downstream of the kernel job, so check-parity (which runs in the
 # kernel job against the full module set) is unaffected. NFS/CIFS clients and server, kheaders
@@ -1002,6 +1033,18 @@ for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-
     apk info -L "$p" > /tmp/apk-files.txt
     while read -r f; do
         case "$f" in lib/apk/*) continue ;; esac
+        # A file list entry must stay under $R: an absolute or .. path,
+        # or a symlinked intermediate component, would purge host files.
+        case "$f" in /*|..|../*|*/..|*/../*)
+            echo "build-rootfs: apk file list escapes rootfs: $f" >&2; exit 1 ;;
+        esac
+        _p= _rest=$f
+        while case "$_rest" in */*) true ;; *) false ;; esac; do
+            _p=${_p:+$_p/}${_rest%%/*}; _rest=${_rest#*/}
+            if [ -L "$R/$_p" ]; then
+                echo "build-rootfs: purge path crosses symlink $_p: $f" >&2; exit 1
+            fi
+        done
         # if-form, not [ -f ] && rm: a trailing non-file line (header, blank,
         # directory) made the pipeline return 1 and set -e killed the build
         # silently right after the debug-tools line (run #33). The -L arm
@@ -1021,6 +1064,16 @@ for p in luci-app-attendedsysupgrade attendedsysupgrade-common owut; do
     if apk info -e "$p" >/dev/null 2>&1; then
         apk info -L "$p" > /tmp/apk-files.txt
         while read -r f; do
+            case "$f" in /*|..|../*|*/..|*/../*)
+                echo "build-rootfs: apk file list escapes rootfs: $f" >&2; exit 1 ;;
+            esac
+            _p= _rest=$f
+            while case "$_rest" in */*) true ;; *) false ;; esac; do
+                _p=${_p:+$_p/}${_rest%%/*}; _rest=${_rest#*/}
+                if [ -L "$R/$_p" ]; then
+                    echo "build-rootfs: purge path crosses symlink $_p: $f" >&2; exit 1
+                fi
+            done
             if [ -f "$R/$f" ] || [ -L "$R/$f" ]; then rm -f "$R/$f"; fi
         done < /tmp/apk-files.txt
     fi

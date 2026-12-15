@@ -13,8 +13,5 @@ start_service() {
     procd_close_instance
 }
 
-stop_service() {
-    # the kill switch deliberately survives a crash- stop only removes it on an explicit request,
-    # same contract as the upstream Ubuntu service
-    /opt/changxing60/bin/changxing60-vpn off >/dev/null 2>&1 || true
-}
+# No stop_service: the kill switch deliberately survives stop/crash, so a
+# dead tunnel never leaks. Only an explicit "changxing60-vpn off" removes it.

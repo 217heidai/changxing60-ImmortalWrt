@@ -17,6 +17,10 @@ echo "== pushing rootfs tarball (extracts on device) =="
 "$ADB" push "$TARBALL" /data/local/tmp/openwrt-rootfs.tar.gz
 
 echo "== extracting container rootfs =="
+# Stop the container first and refuse to delete through live bind mounts:
+# rm -rf /data/openwrt with proc/sys/dev/system still mounted deletes the
+# host filesystems behind them, not just the container rootfs.
+"$ADB" shell su -c 'sh /data/adb/modules/changxing60_openwrt/service.sh stop 2>/dev/null; if grep -q " /data/openwrt/" /proc/mounts; then echo "mounts still live under /data/openwrt, refusing rm -rf" >&2; grep " /data/openwrt/" /proc/mounts >&2; exit 1; fi'
 "$ADB" shell su -c 'rm -rf /data/openwrt && mkdir -p /data/openwrt && cd /data/openwrt && tar -xzf /data/local/tmp/openwrt-rootfs.tar.gz && chmod 755 /data/openwrt/opt/changxing60/bin/sing-box /data/openwrt/opt/changxing60/bin/changxing60-vpn /data/openwrt/etc/init.d/changxing60-vpn && rm /data/local/tmp/openwrt-rootfs.tar.gz'
 
 echo "== installing APatch module =="

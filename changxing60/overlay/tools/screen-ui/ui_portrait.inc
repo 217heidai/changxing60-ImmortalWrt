@@ -1850,7 +1850,7 @@ static int bootlog_run(void)
 	if (backlight_find() == 0) { backlight_load(); backlight_apply(); }
 
 	int kfd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-	time_t t0 = time(NULL);
+	long t0 = mono_ms() / 1000;
 	for (int i = 0; i < BOOTLOG_ROWS; i++) bootlog_ring[i][0] = 0;
 
 	while (!stop_flag) {
@@ -1867,7 +1867,7 @@ static int bootlog_run(void)
 
 		fill_rect(0, 0, fb_w, fb_h, 0x00000000);
 		char hdr[64];
-		snprintf(hdr, sizeof hdr, "booting  +%lds", (long)(time(NULL) - t0));
+		snprintf(hdr, sizeof hdr, "booting  +%lds", mono_ms() / 1000 - t0);
 		draw_text(10, 8, 1, 0x000A84FF, hdr);
 		draw_text(10, 30, 1, 0x008E8E93, "kernel / init log  (/dev/kmsg)");
 
@@ -1882,7 +1882,7 @@ static int bootlog_run(void)
 		present();
 
 		if (access("/tmp/.bootlog-stop", F_OK) == 0) break;
-		if (time(NULL) - t0 > 300) break;
+		if (mono_ms() / 1000 - t0 > 300) break;
 		usleep(250000);
 	}
 	if (kfd >= 0) close(kfd);

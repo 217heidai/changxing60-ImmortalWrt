@@ -68,6 +68,7 @@ _Static_assert(RF_FIELDS_MAX <= PSKEY_FIELDS_MAX,
                "seen_field[] is sized for the larger table");
 
 static int verbose;
+static long bt_deadline_ms;   /* whole-run: caller timeout is 15 s */
 
 /* Runtime table sanity: count must fit vals[][16], size a power-of-two
  * width serialize() can emit, and device_addr must exist for -a. */
@@ -271,14 +272,23 @@ static int hci_cmd_off(int fd, uint16_t op, const uint8_t *param, int len, int r
 	uint8_t pkt[260] = { 0x01, op & 0xff, op >> 8, len };
 	memcpy(pkt + 4, param, len);
 	hexdump("<", pkt, len + 4);
+	long deadline = bt_ms() + 5000;   /* whole command, trickle included */
+	if (bt_deadline_ms && deadline > bt_deadline_ms) deadline = bt_deadline_ms;
 	for (int off = 0; off < len + 4; ) {
+		long left = deadline - bt_ms();
+		if (left <= 0) { fprintf(stderr, "write deadline for 0x%04x\n", op); return -1; }
+		struct pollfd pfd = { fd, POLLOUT, 0 };
+		int r = poll(&pfd, 1, (int)left);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) { fprintf(stderr, "write timeout for 0x%04x\n", op); return -1; }
 		int w = write(fd, pkt + off, len + 4 - off);
-		if (w < 0 && errno == EINTR) continue;
+		if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (w <= 0) { perror("write"); return -1; }
 		off += w;
 	}
-	long deadline = bt_ms() + 5000;   /* whole command, trickle included */
-	for (int tries = 0; tries < 8; tries++) {
+	/* Events until the deadline, not 8 tries: unsolicited events
+	 * before the Command Complete used to exhaust the count. */
+	for (;;) {
 		uint8_t h[3], ev[256];
 		if (read_full(fd, h, 1, deadline) < 0) break;
 		if (h[0] != 0x04) { hexdump("? skip", h, 1); continue; }
@@ -437,7 +447,8 @@ int main(int argc, char **argv)
 	int rf_n = serialize(rf_fields, rv, rf_buf2, sizeof rf_buf2);
 	if (rf_n != 252) { fprintf(stderr, "RF block is %d bytes, expected 252\n", rf_n); return 1; }
 
-	int fd = open(dev, O_RDWR | O_NOCTTY);
+	bt_deadline_ms = bt_ms() + 12000;
+	int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
 	if (fd < 0) { perror(dev); return 1; }
 	struct termios t;
 	if (tcgetattr(fd, &t) != 0) { perror("tcgetattr"); close(fd); return 1; }

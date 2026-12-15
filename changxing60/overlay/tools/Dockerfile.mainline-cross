@@ -14,6 +14,7 @@
 # are for host tools like scripts/sign-file and objtool, NOT target libs), plus the arm64 cross
 # toolchain. Cross gcc here is the same Ubuntu 26.04 gcc 15.2 the native arm64 image carries, so the
 # resulting vermagic / module ABI is identical either way.
+# Pin by digest when refreshing: ubuntu:26.04@sha256:<digest> (tag alone is mutable).
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

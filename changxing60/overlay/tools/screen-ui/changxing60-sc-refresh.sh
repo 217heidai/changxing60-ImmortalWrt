@@ -7,14 +7,14 @@
 # be piped in; a timeout keeps a wedged download from leaving the button stuck forever.
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
-exec 9>/tmp/sc-refresh.lock
+exec 9>/tmp/sc-menu.lock  # shared: refresh and update both drive the ShellCrash menu
 flock -n 9 || { echo "changxing60-sc-refresh: already running" >&2; exit 1; }
 touch /tmp/sc-refreshing
 trap 'rm -f /tmp/sc-refreshing' EXIT
 trap 'exit 143' INT TERM
 
 {
-	printf '6\n7\n1\n0\n0\n' | timeout 300 sh /etc/ShellCrash/menu.sh
+	printf '6\n7\n1\n0\n0\n' | timeout 300 sh /etc/ShellCrash/menu.sh 9>&-
 } >/tmp/sc-refresh.log 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then

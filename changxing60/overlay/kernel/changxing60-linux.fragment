@@ -173,8 +173,8 @@ CONFIG_NFT_BRIDGE_META=y
 CONFIG_NFT_BRIDGE_REJECT=y
 
 # --- 7552N phone modules (run #55: cache key v2 cold build exposed that these were
-# only ever stale .ko in the cached volume -- the F50 stock base config does not
-# enable them, the 7552N device.config that does is overwritten by build-all.sh.
+# only ever stale .ko in the cached volume -- an F50 stock base would not
+# enable them; device.config (the baseline) does.
 # Values from device.config; module-order/touch-ctl/display-modules/vendor-modules
 # load them. phy-sprd-dummy has no in-tree symbol: build-dummyphy.sh builds it.)
 # DEV_MONITOR_SYSTEM gates the zlog/ subdir in drivers/vendor/common/Makefile:
@@ -220,15 +220,14 @@ CONFIG_VENDOR_SQC_BQ2560X=m
 CONFIG_EXTRA_FIRMWARE="axs_4_96_default_firmware_easyquick.bin axs_4_96_default_firmware_lectron.bin axs_4_96_default_firmware_ykl_new.bin axs_4_96_default_firmware_lianchuang_new.bin"
 CONFIG_EXTRA_FIRMWARE_DIR="drivers/vendor/common/firmware"
 
-# LCD switches + SAR parameter (values from device.config; the F50 stock base
-# leaves all four LCD switches off and carries SAR_PARA="anthurium", the F50's
-# SAR table, not the 7552N's).
+# LCD switches + SAR parameter (values from device.config; SAR_PARA
+# must stay "default", not an F50 SAR table such as "anthurium").
 CONFIG_ZTE_LCD_COMMON_FUNCTION=y
 CONFIG_ZTE_LCD_DELAY_OPEN_BL=y
 CONFIG_ZTE_LCD_DISABLE_SSC=y
 CONFIG_ZTE_LCD_CALI_MODE_SUPPORT=y
 CONFIG_SAR_PARA="default"
-# The F50 stock base builds the generic BQ2560X charger as a module; the 7552N
+# A generic BQ2560X charger module must not ship; the 7552N
 # uses the SQC stack above (CONFIG_VENDOR_SQC_BQ2560X=m) and device.config
 # leaves this off -- two drivers for one charger chip must not both ship.
 # CONFIG_CHARGER_BQ2560X is not set

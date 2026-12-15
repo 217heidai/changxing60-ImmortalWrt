@@ -6,7 +6,8 @@ sprd,spk-ext-pa-info count fails with -22. snd_soc_of_get_dai_name then returns
 -EPROBE_DEFER for ever, asoc_sprd_card_probe abandons all 58 links, and no card
 is registered.
 
-dummy_on_defer=1 fills in snd-soc-dummy for such a link. Two details cost a
+dummy_on_defer=1 fills in snd-soc-dummy for the smart-amp link only
+(link-name containing SMART_AMP); other deferring codecs still defer. Two details cost a
 boot each. It must apply only to the codec - args_count is NULL exactly on the
 codec call, and handing the cpu dai a dummy kills the card at link 0 instead of
 57. And the dummy has to be filled in here rather than by returning -ENOENT so
@@ -23,13 +24,13 @@ Off by default, because elsewhere a deferral really does mean "not yet".
  }
  EXPORT_SYMBOL(asoc_sprd_register_card);
 +static bool dummy_on_defer;
-+module_param(dummy_on_defer, bool, 0644);
++module_param(dummy_on_defer, bool, 0444);
 +MODULE_PARM_DESC(dummy_on_defer, "use a dummy codec for a dai link whose codec never arrives");
 +
  
  static int
  asoc_sprd_card_sub_parse_of(struct device_node *np,
-@@ -158,6 +162,26 @@
+@@ -158,6 +162,36 @@
  	/* Get dai->name */
  	ret = snd_soc_of_get_dai_name(np, &component->dai_name);
  	if (ret < 0) {
@@ -45,7 +46,17 @@ Off by default, because elsewhere a deferral really does mean "not yet".
 +		 * Off by default, because elsewhere a deferral really does mean "not yet". Only for the codec:
 +		 * args_count is NULL exactly on the codec call, and giving the cpu dai a dummy is fatal.
 +		 */
-+		if (ret == -EPROBE_DEFER && dummy_on_defer && !args_count) {
++		const char *link_name = NULL;
++
++		if (np->parent)
++			of_property_read_string(np->parent, "link-name", &link_name);
++		if (!link_name && np->parent)
++			of_property_read_string(np->parent, "name", &link_name);
++		/* Only the smart-amp link may dummy: any other codec deferring
++		 * is a real codec not yet probed, and dummying it would bind
++		 * the card silent instead of waiting. */
++		if (ret == -EPROBE_DEFER && dummy_on_defer && !args_count &&
++		    link_name && strstr(link_name, "SMART_AMP")) {
 +			pr_info("%s: '%s' keeps deferring, using a dummy codec\n",
 +				__func__, np->name);
 +			component->of_node = NULL;

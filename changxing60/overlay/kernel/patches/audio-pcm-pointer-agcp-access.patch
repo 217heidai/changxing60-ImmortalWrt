@@ -121,7 +121,18 @@ rate-limited messages, since it now runs on every position query.
  };
  
  /*
-@@ -1452,6 +1454,9 @@
+@@ -1304,8 +1306,10 @@
+ 	normal_dma_protect_mutex_unlock(substream);
+ 
+ 	rtd->tick_ns = 0;
++	/* a new stream must not inherit the last stream position */
++	rtd->last_pointer = 0;
+ 	if (period_timer &&
+ 	    !(params->flags & SNDRV_PCM_HW_PARAMS_NO_PERIOD_WAKEUP))
+ 		rtd->tick_ns = div_u64((u64)params_period_size(params) *
+ 				       NSEC_PER_SEC, params_rate(params));
+ 	goto ok_go_out;
+@@ -1452,6 +1456,9 @@
  }
  
  static int debug_pointer_log;
@@ -131,7 +142,7 @@ rate-limited messages, since it now runs on every position query.
  static snd_pcm_uframes_t sprd_pcm_pointer(struct snd_pcm_substream *substream)
  {
  	struct snd_pcm_runtime *runtime = substream->runtime;
-@@ -1468,6 +1473,22 @@
+@@ -1468,6 +1475,22 @@
  	if (rtd->interleaved)
  		shift = 0;
  	normal_dma_protect_spin_lock(substream);
@@ -154,7 +165,7 @@ rate-limited messages, since it now runs on every position query.
  	if (rtd->dma_chn[0]) {
  		now_pointer = sprd_pcm_dma_get_addr(rtd->dma_chn[0],
  					rtd->cookie[0], substream);
-@@ -1536,6 +1557,7 @@
+@@ -1536,6 +1559,7 @@
  		x = 0;
  	if (debug_pointer_log)
  		pr_info("x out:%zx\n", (size_t)x);

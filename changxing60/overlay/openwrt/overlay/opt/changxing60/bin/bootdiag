@@ -47,8 +47,11 @@ usb_recover() {
 	if [ -z "$udc" ]; then
 		# Only worth a glue rebind once its phy provider is actually there, and only a few times:
 		# a boot that cannot get the phy will not get it by being kicked every minute.
-		[ -e /sys/bus/platform/devices/*dummyphy*/driver ] || return 0
+		_phy=
+		for _d in /sys/bus/platform/devices/*dummyphy*; do [ -e "$_d/driver" ] && _phy=1; done
+		[ -n "$_phy" ] || return 0
 		kick=$(cat /tmp/changxing60-usb-kick 2>/dev/null || echo 0)
+		case $kick in ''|*[!0-9]*) kick=0 ;; esac  # /tmp file: never arithmetic on unchecked text
 		[ "$kick" -ge 3 ] && return 0
 		echo $((kick + 1)) > /tmp/changxing60-usb-kick
 		echo 25100000.usb3 > /sys/bus/platform/drivers/dwc3-sprd/unbind 2>/dev/null
@@ -86,7 +89,7 @@ dump() {
 	echo "--- net"; ip -br addr 2>&1; ip route 2>&1
 	echo "--- wifi"; timeout 5 iw dev 2>&1 | head -30
 	echo "--- wireless status"; timeout 5 ubus call network.wireless status 2>&1 | head -60
-	echo "--- wifi iface"; ubus list 2>/dev/null | grep -i 'wifi\|hostapd\|wireless' | tr '\n' ' '; echo
+	echo "--- wifi iface"; timeout 5 ubus list 2>/dev/null | grep -i 'wifi\|hostapd\|wireless' | tr '\n' ' '; echo
 	echo "--- wan"; timeout 5 ubus call network.interface.wan status 2>&1 | head -40
 	echo "--- sipa"; cat /sys/kernel/debug/sipa/rm_res 2>&1 | head -20; cat /tmp/changxing60-wan-health 2>&1
 	# The one line that says *why* the previous boot ended, written by whoever called reboot (see the
@@ -144,6 +147,6 @@ ls -t $D/*.log 2>/dev/null | tail -n +$((MAXKEEP + 1)) | while read -r f; do rm 
 # hand for one run), once per boot, in the background against the ext4 so that a kernel that dies
 # loading a batch still leaves the "TRYING <batch>" line that names it behind.
 if [ -e /etc/changxing60/vendor-bisect ] && [ ! -e /tmp/.bisect-ran ]; then
-	( /opt/changxing60/bin/vendor-modules bisect >> /root/vendor-bisect.log 2>&1 ) &
+	( exec 9>&-; /opt/changxing60/bin/vendor-modules bisect >> /root/vendor-bisect.log 2>&1 ) &  # fd 9: bg orphan must not hold bootdiag lock
 fi
 true

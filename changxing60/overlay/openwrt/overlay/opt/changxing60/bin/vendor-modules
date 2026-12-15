@@ -81,10 +81,14 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 # rc is honest: missing/failed is 1, so callers (and the exit status)
 # can tell. Loading continues past a failure; the rc accumulates.
 load() {
+	# Lists on disk (vendor-good/candidates) feed this: a poisoned or
+	# hand-edited entry must not insmod outside $MODDIR (../, absolute
+	# paths) or anything but a plain module file name.
+	case $1 in ''|*/*|*[!A-Za-z0-9_.-]*|.*|*.ko.ko) echo "REFUSED bad module name $1"; return 1 ;; *.ko) ;; *) echo "REFUSED bad module name $1"; return 1 ;; esac
 	[ -f "$MODDIR/$1" ] || { echo "MISSING $1 in $MODDIR"; return 1; }
 	loaded "$(basename "$1" .ko)" && { echo "already loaded $1"; return 0; }
 	_err=/tmp/changxing60-vm-$(basename "$1").err
-	if timeout 15 insmod "$MODDIR/$1" 2>"$_err"; then
+	if timeout 15 insmod "$MODDIR/$1" 9>&- 2>"$_err"; then  # fd 9: no orphan holding the loader lock
 		echo "loaded $1"
 	else
 		echo "FAILED $1: $(cat "$_err")"
@@ -131,9 +135,14 @@ load_good() {
 	echo "TRYING good-set : $(wc -l < $GOOD) modules" >> "$BISECT_LOG"
 	sync
 	echo "== vendor-good ($(wc -l < $GOOD) modules)"
-	rc=0
+	rc=0; _seen=
 	while read -r m || [ -n "$m" ]; do
 		case "$m" in ''|\#*) continue ;; esac
+		# A module on the bad list must not come back via a stale or
+		# poisoned good list; duplicates load once.
+		grep -qx "$m" "$BISECT_BAD" 2>/dev/null && { echo "SKIP $m (known bad, in vendor-good)"; continue; }
+		case " $_seen " in *" $m "*) continue ;; esac
+		_seen="$_seen $m"
 		load "$m" || rc=1
 	done < "$GOOD"
 	sleep 15
@@ -178,8 +187,8 @@ bisect_verdict() {
 		# trailing blank/comment and kept the culprit.
 		drop=$(awk 'NF && $1 !~ /^#/ { line = $0; n = NR } END { print line }' "$GOOD" 2>/dev/null)
 		[ -n "$drop" ] || return 0
-		awk 'NF && $1 !~ /^#/ { n = NR } { lines[NR] = $0 } END { for (i = 1; i <= NR; i++) if (i != n) print lines[i] }' \
-			"$GOOD" > /tmp/.good.new && mv /tmp/.good.new "$GOOD"
+		_good_new=$(mktemp /tmp/.good.XXXXXX) && awk 'NF && $1 !~ /^#/ { n = NR } { lines[NR] = $0 } END { for (i = 1; i <= NR; i++) if (i != n) print lines[i] }' \
+			"$GOOD" > "$_good_new" && mv "$_good_new" "$GOOD" || rm -f "$_good_new"
 		echo "$drop" >> "$BISECT_BAD"
 		echo "VERDICT good-set killed the kernel; dropped $drop" >> "$BISECT_LOG"
 	else
@@ -198,6 +207,7 @@ bisect() {
 	echo "--- run at uptime $(cut -d. -f1 /proc/uptime)s" >> "$BISECT_LOG"
 	while read -r name mods || [ -n "$name" ]; do
 		case "$name" in ''|\#*) continue ;; esac
+		case "$name" in *[!A-Za-z0-9_.-]*) echo "SKIP bad batch name $name" >> "$BISECT_LOG"; continue ;; esac
 		if grep -qx "$name" "$BISECT_BAD" 2>/dev/null; then
 			echo "SKIP $name (known bad)" >> "$BISECT_LOG"
 			continue
@@ -273,7 +283,7 @@ status)
 	# to the flag and keeps it off across boots. Default branch only:
 	# status/probe/bisect are read-only or diagnostic and must not
 	# load touch as a side effect.
-	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on || rc=1
+	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on 9>&- || rc=1
 	exit $rc
 	;;
 *)

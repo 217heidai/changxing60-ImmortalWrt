@@ -72,7 +72,12 @@ MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
 # RELEASE.json, BUILD.json) derives from these two. MU300_WRT_VER is the
 # workflow env of the same name build-rootfs.sh consumes, so the rootfs
 # actually built and the version stamped on the package cannot drift.
-WRT_VER=${MU300_WRT_VER:-25.12.2}
+FLAVOUR=${MU300_FLAVOUR:-immortalwrt}
+case "$FLAVOUR" in
+    immortalwrt) WRT_VER=${MU300_WRT_VER:-25.12.2} ;;
+    openwrt)     WRT_VER=${MU300_WRT_VER:-25.12.6} ;;
+    *) die "bad MU300_FLAVOUR: $FLAVOUR (openwrt or immortalwrt)" ;;
+esac
 KERNEL_VER=${CHANGXING60_KERNEL_VER:-5.4.254}
 case "$WRT_VER" in
     25.12.[0-9]*) case ${WRT_VER#25.12.} in *[!0-9]*) die "bad MU300_WRT_VER: $WRT_VER (want 25.12.<digits>)";; esac ;;
@@ -152,7 +157,7 @@ lock_outdir() {
     mkdir -p "$OUT" || die "cannot create output directory: $OUT"
     OUT=$(cd "$OUT" && pwd -P) || die "cannot resolve output directory: $OUT"
     _home=$(cd "$HOME" 2>/dev/null && pwd -P) || _home=$HOME
-    case "$OUT" in /|"$_home")
+    case "$OUT" in /|"$_home"|/root|/etc|/usr|/var|/bin|/sbin|/boot|/dev|/proc|/sys)
         die "refusing --out $OUT (cleanup would run in a system/home directory)";; esac
     PKGNAME="changxing60-$VERSION"
     OUTDIR="$OUT/$VERSION"
@@ -201,11 +206,16 @@ case "$E5_REV" in *[!0-9a-f]*|'') die "bad e5-rev.txt (want 40 lowercase hex): $
 [ "${#E5_REV}" -eq 40 ] || die "bad e5-rev.txt (want 40 lowercase hex): $E5_REV"
 # Version: explicit --version wins, else date + flavour + mu300 short rev.
 if [ -z "$VERSION" ]; then
-    VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
+    VERSION="$(date -u +%Y%m%d)-$FLAVOUR-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
 fi
 # Dot-leading (., .., .hidden) rejected too: the version becomes a
 # directory under --out, and .. would escape it.
-case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
+case "$VERSION" in .*|-*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
+[ "${#VERSION}" -le 100 ] || die "bad --version (over 100 chars): $VERSION"
+# A version naming a sidecar/lock file would make OUTDIR collide with
+# the cleanup targets in lock_outdir (rm of a directory, mid-cleanup).
+case "$VERSION" in BUILD-RUN.json|.package.lock|*.zip|*.zip.sha256|*.json)
+    die "bad --version (collides with package sidecar names): $VERSION" ;; esac
 # A quoted rootfs glob must resolve to exactly one tarball here, not
 # pick the first of several stale ones (or die later as a missing file
 # named with a literal *): the workflow gates its glob the same way.
@@ -602,8 +612,8 @@ keys=$(find "$ROOT" \( -name authorized_keys -o -name '*host_key*' -o -name '*.k
 # without the changxing60 services. build-rootfs.sh gates the marker in
 # the image it builds; re-check the extracted tree that actually ships.
 { [ -f "$ROOT/etc/changxing60/overlay-marker" ] && [ ! -L "$ROOT/etc/changxing60/overlay-marker" ] &&
-  grep -qx "changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER $OVERLAY_SHA" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
-    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER $OVERLAY_SHA' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version/overlay content than the RELEASE.json stamp"
+  grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $WRT_VER $OVERLAY_SHA" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
+    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV $FLAVOUR $WRT_VER $OVERLAY_SHA' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version/overlay content than the RELEASE.json stamp"
 # Re-gate what actually ships in the image, not what build-rootfs.sh
 # claimed: the tarball is an input here. The eleven vendor firmware
 # files with a zeroed pskey device_addr (leading whitespace counts,
@@ -787,7 +797,12 @@ $SUDO chown -R 0:0 "$ROOT"
 # (and every archive entry) changed on each rebuild. The ext4
 # superblock mkfs time is mke2fs's own and still varies.
 $SUDO find "$ROOT" -exec touch -h -d "@$EPOCH" {} +
-$SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
+# Pin the feature set instead of inheriting host defaults: newer
+# e2fsprogs defaults (orphan_file, metadata_csum_seed) are unknown to
+# the vendor 5.4 kernel and make the image unmountable on device.
+$SUDO mke2fs -q -t ext4 -L changxing60 -m 1 \
+    -O has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum \
+    -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
 # Feature gate: mke2fs defaults drift with the host e2fsprogs version,
 # and a feature the vendor 5.4 kernel does not know (orphan_file,
 # metadata_csum_seed on newer hosts) makes the image unmountable on
@@ -798,7 +813,7 @@ features=$($SUDO dumpe2fs -h "$WORK/openwrt.ext4" 2>/dev/null | sed -n 's/^Files
 [ -n "$features" ] || die "dumpe2fs reported no filesystem features for the ext4 image"
 for feat in $features; do
     case "$feat" in
-        has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|        extent|64bit|flex_bg|inline_data|journal_dev|meta_bg|        sparse_super|sparse_super2|large_file|huge_file|dir_nlink|extra_isize|        quota|project|encrypt|verity|metadata_csum|ea_inode|readonly) ;;
+        has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|extent|64bit|flex_bg|sparse_super|large_file|huge_file|dir_nlink|extra_isize|metadata_csum) ;;
         *) die "ext4 feature $feat is not in the vendor 5.4 allowlist (host mke2fs defaults drifted): $features" ;;
     esac
 done
@@ -874,6 +889,11 @@ copy_closure() {
             # a tool that cannot start on the device. readelf failing is
             # likewise fatal, not an empty dependency list.
             dyn=$(readelf -d "$src") || die "copy_closure: readelf failed on $name"
+            # DT_RPATH/DT_RUNPATH dirs are searched before lib/ and
+            # usr/lib/: a tool carrying its libs in a private dir
+            # (usr/lib/e2fsprogs) otherwise resolved the wrong copy
+            # or none. $ORIGIN is relative to the binary in the rootfs.
+            rpaths=$(printf '%s\n' "$dyn" | sed -n 's/.*(RPATH).*\[\(.*\)\]/\1/p; s/.*(RUNPATH).*\[\(.*\)\]/\1/p' | tr ':' ' ')
             for lib in $(printf '%s\n' "$dyn" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
                 # A NEEDED name is a bare soname; a / (or space/glob
                 # char, which the pending word-split would mangle)
@@ -882,10 +902,16 @@ copy_closure() {
                     die "copy_closure: $name has a bad NEEDED library name: $lib" ;;
                 esac
                 found=
-                for d in lib usr/lib; do
+                for d in $rpaths lib usr/lib; do
+                    case "$d" in
+                        '$ORIGIN'*) d=$(dirname "$name")${d#\$ORIGIN} ;;
+                        /*) d=${d#/} ;;
+                    esac
+                    case "$d" in ''|..|../*|*/..|*/../*|*[[:space:]]*|*[*?]*|*'['*) continue ;;
+                    esac
                     if [ -f "$ROOT/$d/$lib" ]; then pending="$pending $d/$lib"; found=1; break; fi
                 done
-                [ -n "$found" ] || die "copy_closure: $name needs $lib, not in rootfs lib/ or usr/lib/"
+                [ -n "$found" ] || die "copy_closure: $name needs $lib, not in rootfs RPATH, lib/ or usr/lib/"
             done
             # PT_INTERP is not a NEEDED entry, so the closure above never
             # sees the program loader: a tool linked against a loader the
@@ -992,7 +1018,7 @@ done
 printf '%s\n' "$PROFILE_JSON" > "$STAGE/files/device-profile.json"
 
 # --- RELEASE.json + BUILD.json + VERSION ---
-python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" \
+python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" "$FLAVOUR" \
     "$OVERLAY_SHA" "$KERNEL" "$ROOTFS" "$BUSYBOX" "$LOGDW" "$PROFILE" \
     "$DUMPS/boot_a.img" "$DUMPS/misc-head.bin" "$MU300_TREE/boot/module-order.txt" \
     "$MODULES" "$INSTALLER_BUNDLE" <<'PYEOF'
@@ -1000,7 +1026,8 @@ import hashlib, json, sys
 from pathlib import Path
 files, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
 e5_rev, wrt_ver, kernel_ver = sys.argv[5], sys.argv[6], sys.argv[7]
-overlay_sha = sys.argv[8]
+overlay_sha = sys.argv[9]
+flavour = sys.argv[8]
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def aggregate(root, pattern):
@@ -1013,23 +1040,23 @@ def aggregate(root, pattern):
 # same --version rebuilt from a different kernel/rootfs/bundle used
 # to stamp identically. Every payload input is hashed here.
 inputs = {
-    'kernel_sha256': sha(sys.argv[9]),
-    'rootfs_sha256': sha(sys.argv[10]),
-    'busybox_sha256': sha(sys.argv[11]),
-    'logdw_sha256': sha(sys.argv[12]),
-    'profile_sha256': sha(sys.argv[13]),
-    'stock_boot_sha256': sha(sys.argv[14]),
-    'misc_head_sha256': sha(sys.argv[15]),
-    'module_order_sha256': sha(sys.argv[16]),
-    'modules_sha256': aggregate(sys.argv[17], '*.ko'),
-    'installer_bundle_sha256': aggregate(sys.argv[18], '*'),
+    'kernel_sha256': sha(sys.argv[10]),
+    'rootfs_sha256': sha(sys.argv[11]),
+    'busybox_sha256': sha(sys.argv[12]),
+    'logdw_sha256': sha(sys.argv[13]),
+    'profile_sha256': sha(sys.argv[14]),
+    'stock_boot_sha256': sha(sys.argv[15]),
+    'misc_head_sha256': sha(sys.argv[16]),
+    'module_order_sha256': sha(sys.argv[17]),
+    'modules_sha256': aggregate(sys.argv[18], '*.ko'),
+    'installer_bundle_sha256': aggregate(sys.argv[19], '*'),
     'overlay_sha256': overlay_sha,
 }
 boot = json.loads((files / 'boot.json').read_text())
 release = {
     'profile': 'changxing60',
     'image_version': version,
-    'flavour': 'immortalwrt',
+    'flavour': flavour,
     'openwrt': wrt_ver,
     'kernel': kernel_ver,
     'kernel_release': kernel_ver,
@@ -1042,7 +1069,7 @@ release = {
 (files / 'RELEASE.json').write_text(json.dumps(release, indent=2) + '\n')
 (files / 'VERSION').write_text('changxing60-' + version + '\n')
 info = dict(release, boot_sha256=boot.get('sha256'),
-            build_type='changxing60-ImmortalWrt overlay package; %s vendor kernel + ImmortalWrt %s rootfs' % (kernel_ver, wrt_ver))
+            build_type='changxing60 overlay package; %s vendor kernel + %s %s rootfs' % (kernel_ver, flavour, wrt_ver))
 (files / 'BUILD.json').write_text(json.dumps(info, indent=2) + '\n')
 PYEOF
 
@@ -1107,7 +1134,7 @@ find "$STAGE" -exec touch -d "@$EPOCH" {} +
 # --- validate the zip the way openwrt-tools' inspect_package does ---
 # (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
 # payloads, OpenWrt-Installer.py, and RELEASE.json image_version.)
-python3 - "$ARCHIVE_TMP" "$VERSION" "$PKGNAME" "$MU300_REV" "$E5_REV" "$WRT_VER" "$KERNEL_VER" "$EPOCH" "$OVERLAY_SHA" <<'PYEOF'
+python3 - "$ARCHIVE_TMP" "$VERSION" "$PKGNAME" "$MU300_REV" "$E5_REV" "$WRT_VER" "$KERNEL_VER" "$EPOCH" "$OVERLAY_SHA" "$FLAVOUR" <<'PYEOF'
 import hashlib, json, re, sys, zipfile
 archive = sys.argv[1]
 with zipfile.ZipFile(archive) as z:
@@ -1162,7 +1189,7 @@ with zipfile.ZipFile(archive) as z:
     assert rel['image_version'] == sys.argv[2], 'RELEASE.json image_version != package version'
     assert rel['package_name'] == sys.argv[3], 'RELEASE.json package_name != zip filename stem'
     assert rel['profile'] == 'changxing60', 'RELEASE.json profile is not changxing60'
-    assert rel['flavour'] == 'immortalwrt', 'RELEASE.json flavour is not immortalwrt'
+    assert rel['flavour'] == sys.argv[10], 'RELEASE.json flavour != MU300_FLAVOUR'
     assert rel['mu300_rev'] == sys.argv[4], 'RELEASE.json mu300_rev != pinned rev'
     assert rel['e5_rev'] == sys.argv[5], 'RELEASE.json e5_rev != e5-rev.txt'
     assert rel['openwrt'] == sys.argv[6], 'RELEASE.json openwrt != rootfs version'
@@ -1176,7 +1203,7 @@ with zipfile.ZipFile(archive) as z:
                 'overlay_sha256'):
         assert re.fullmatch(r'[0-9a-f]{64}', inputs.get(key, '')), \
             'RELEASE.json inputs.' + key + ' is not a sha256'
-    assert inputs['overlay_sha256'] == sys.argv[9], 'RELEASE.json overlay hash != overlay content'
+    assert inputs['overlay_sha256'] == sys.argv[10], 'RELEASE.json overlay hash != overlay content'
     assert z.read('files/VERSION').decode() == sys.argv[3] + '\n', 'VERSION != package name'
     build = json.loads(z.read('files/BUILD.json'))
     assert build['image_version'] == sys.argv[2], 'BUILD.json image_version != sidecar filename version'

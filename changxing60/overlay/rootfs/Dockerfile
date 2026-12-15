@@ -1,4 +1,5 @@
 # Ubuntu 26.04 LTS arm64 root filesystem for the changxing60 (exported with `docker export`, not run as a container)
+# Pin by digest when refreshing: ubuntu:26.04@sha256:<digest> (tag alone is mutable).
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \

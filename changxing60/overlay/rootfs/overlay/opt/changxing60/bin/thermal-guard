@@ -43,6 +43,7 @@ is_cpu_zone() {
     esac
 }
 
+cpu_zones=0; cpu_tripped=0
 for z in /sys/class/thermal/thermal_zone*; do
     [ -d "$z" ] || continue
     # Only a passive/hot trip at a sane temperature proves the kernel
@@ -50,22 +51,26 @@ for z in /sys/class/thermal/thermal_zone*; do
     # trip above CRIT left the CPU unguarded when we deferred to it.
     _trip_ok=
     if is_cpu_zone "$z"; then
+        cpu_zones=$((cpu_zones + 1))
         for _tp in "$z"/trip_point_*_type; do
             [ -e "$_tp" ] || continue
             case $(cat "$_tp" 2>/dev/null) in passive|hot) ;; *) continue ;; esac
             _tt=$(cat "${_tp%_type}_temp" 2>/dev/null)
             case $_tt in ''|*[!0-9-]*) continue ;; esac
-            [ "$_tt" -le "$HOT" ] && _trip_ok=1
+            [ "$_tt" -gt 0 ] && [ "$_tt" -le "$HOT" ] && _trip_ok=1
         done
     fi
-    if [ -n "$_trip_ok" ]; then
+    [ -n "$_trip_ok" ] && cpu_tripped=$((cpu_tripped + 1))
+done
+# Every CPU zone needs a trip: one tripped zone deferring for a
+# trip-less sibling left that core unguarded.
+if [ "$cpu_zones" -gt 0 ] && [ "$cpu_tripped" -eq "$cpu_zones" ]; then
         # Stay resident, do not exit: procd respawns this guard
         # (changxing60-post), and an exit 0 here would spin it every
         # respawn interval for the whole boot on the vendor kernel.
         echo "kernel CPU thermal trips present, nothing to do"
         while :; do sleep 3600; done
-    fi
-done
+fi
 
 # hottest: the hottest CPU-zone reading, or empty when nothing readable.
 # The any-zone fallback is only for kernels with no CPU-named zone at
@@ -74,7 +79,7 @@ done
 # cap/poweroff decisions. Even in the fallback, known non-CPU zones
 # (virtual, GPU, battery) are never believed.
 hottest() {
-    local max= t z pass have_cpu=
+    local max= t z pass have_cpu= partial=
     for z in /sys/class/thermal/thermal_zone*; do
         [ -d "$z" ] && is_cpu_zone "$z" && { have_cpu=1; break; }
     done
@@ -89,11 +94,17 @@ hottest() {
                     *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) continue ;;
                 esac
             fi
-            read -r t < "$z/temp" 2>/dev/null || continue
-            case ${t#-} in ''|*[!0-9]*) continue ;; esac
+            read -r t < "$z/temp" 2>/dev/null || { [ "$pass" = cpu ] && partial=1; continue; }
+            case ${t#-} in ''|*[!0-9]*) [ "$pass" = cpu ] && partial=1; continue ;; esac
+            # Implausible reading (stuck/garbage sensor): believing a
+            # 200 C zone powers the box off; ignoring it as partial
+            # still blocks cool-raise below.
+            if [ "$t" -lt -40000 ] || [ "$t" -gt 150000 ]; then
+                [ "$pass" = cpu ] && partial=1; continue
+            fi
             [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
         done
-        [ -n "$max" ] && { echo "$max"; return 0; }
+        [ -n "$max" ] && { echo "$max $partial"; return 0; }
     done
     return 1
 }
@@ -214,7 +225,8 @@ step() {
 
 crit_n=0; hot_n=0; state=
 while :; do
-    t=$(hottest) || t=
+    _h=$(hottest) || _h=
+    t=${_h%% *}; partial=${_h#* }; [ "$partial" = "$_h" ] && partial=
     if [ -z "$t" ]; then
         # no reading is not a cool reading: never raise frequencies on it
         [ "$state" = noread ] || logger -t thermal-guard "no CPU temperature reading; holding cpufreq limits"
@@ -228,7 +240,7 @@ while :; do
     if [ "$crit_n" -ge 3 ]; then
         logger -t thermal-guard "critical temperature ${t} mC x$crit_n, powering off"
         sync
-        poweroff &
+        poweroff 9>&- &  # fd 9: singleton lock stays ours
         # Sysrq fallback: a hung/failed poweroff must not leave a
         # critically hot SoC running.
         sleep 10
@@ -240,12 +252,13 @@ while :; do
         # log the transition, not every 5 s tick of a long hot spell
         [ "$state" = hot ] || logger -t thermal-guard "hot (${t} mC): lowering cpufreq limits"
         state=hot
-    elif [ "$t" -le "$COOL" ]; then
+    elif [ "$t" -le "$COOL" ] && [ -z "$partial" ]; then
         for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$p" ] && step "$p" 1; done
         [ "$state" = cool ] || logger -t thermal-guard "cool (${t} mC): restoring cpufreq limits"
         state=cool
     else
-        state=warm
+        [ -n "$partial" ] && [ "$state" != partial ] && logger -t thermal-guard "some CPU zone unreadable; holding cpufreq limits"
+        state=partial
     fi
     sleep 5
 done

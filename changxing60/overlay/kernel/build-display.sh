@@ -8,14 +8,21 @@
 # kernel/build-internal-display.sh. This script is the other path -- DPU1 + DPTX, i.e. DisplayPort over
 # USB-C -- which this device does not use. Do not conflate the two.
 # Run inside changxing60-kbuild with the changxing60-kernel volume on /src.
-set -e
+set -eu
 K=/src/zte-u30air
-M="make O=/src/out-linux ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld -j$(nproc)"
+OUT=/src/out-display
+# Clear $OUT first (build-internal-display.sh writes the same directory
+# and build-all copies it wholesale): a stale .ko here would ship.
+rm -rf $OUT && mkdir -p $OUT
+M="make O=/src/out-linux ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld ${CROSS_COMPILE:+CROSS_COMPILE=$CROSS_COMPILE} -j${JOBS:-$(nproc)}"
 
 # sprd-drm: DPU1 (dpu_lite_r3p0) + DP; DPU0/DSI are linked because the common code uses them (no panel node probes)
 D=/src/ext-sprd-drm
 rm -rf $D && cp -r $K/drivers/gpu/drm/sprd $D
 sed -i "s#-I \$(srctree)/\$(src)/../../../devfreq/apsys/#-I $K/drivers/devfreq/apsys/#; s#-I \$(srctree)/\$(src)\$#-I $D#" $D/Makefile
+# sed succeeds silently when a pattern no longer matches: read back.
+grep -qF -- "-I $K/drivers/devfreq/apsys/" $D/Makefile || { echo "build-display: apsys include rewrite did not apply" >&2; exit 1; }
+grep -qF -- "-I $D" $D/Makefile || { echo "build-display: self include rewrite did not apply" >&2; exit 1; }
 cd $K
 $M M=$D \
   CONFIG_DRM_SPRD=m CONFIG_DRM_SPRD_DPU0=y CONFIG_DRM_SPRD_DSI=y CONFIG_DRM_SPRD_DPU1=y CONFIG_DRM_SPRD_DP=y CONFIG_DRM_SPRD_GSP= \
@@ -89,13 +96,12 @@ PY
 echo 'obj-m += sc27xx_pd.o' > $P/Makefile
 $M M=$P KCFLAGS="-DCONFIG_SC27XX_PD_MODULE=1" modules
 
-mkdir -p /src/out-display
-for f in $D/sprd-drm.ko $P/sc27xx_pd.ko; do llvm-strip --strip-debug -o /src/out-display/$(basename $f) $f; done
-ls -la /src/out-display
+for f in $D/sprd-drm.ko $P/sc27xx_pd.ko; do llvm-strip --strip-debug -o $OUT/$(basename $f) $f; done
+ls -la $OUT
 
 # changxing60-dp-enable: turns the disabled PD and DPTX nodes on at runtime
 E=/src/ext-changxing60-dp-enable
 rm -rf $E && cp -r /work/changxing60-dp-enable $E
 cd $K && $M M=$E modules
-llvm-strip --strip-debug -o /src/out-display/changxing60-dp-enable.ko $E/changxing60-dp-enable.ko
-ls -la /src/out-display
+llvm-strip --strip-debug -o $OUT/changxing60-dp-enable.ko $E/changxing60-dp-enable.ko
+ls -la $OUT

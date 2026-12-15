@@ -92,7 +92,25 @@ done
 echo "=== built ==="
 ls -la $OUT
 echo "=== modinfo ==="
+# Vermagic gate, not just a printout: a stale trusty-ipc/pwm-sprd from an
+# earlier kernel build (or an external module built against another
+# out-linux) passes every existence check and is rejected by insmod on
+# the device, leaving the panel dark. All four must carry the running
+# kernel release and one identical whole vermagic string.
+KREL=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' /src/out-linux/include/generated/utsrelease.h)
+[ -n "$KREL" ] || { echo "build-internal-display: no UTS_RELEASE in out-linux" >&2; exit 1; }
+VMAGIC=
 for f in $OUT/*.ko; do
     echo "--- $(basename $f)"
     strings $f | grep -E '^(vermagic|name|license|depends)=' || true
+    v=$(strings $f | sed -n 's/^vermagic=//p' | sort -u)
+    [ -n "$v" ] && [ "$(printf '%s\n' "$v" | wc -l)" -eq 1 ] || {
+        echo "build-internal-display: $(basename $f) has no single vermagic" >&2; exit 1; }
+    [ "${v%% *}" = "$KREL" ] || {
+        echo "build-internal-display: $(basename $f) vermagic release ${v%% *} != kernel $KREL" >&2; exit 1; }
+    if [ -z "$VMAGIC" ]; then VMAGIC=$v;
+    elif [ "$v" != "$VMAGIC" ]; then
+        echo "build-internal-display: $(basename $f) vermagic $v != $VMAGIC" >&2; exit 1
+    fi
 done
+echo "vermagic: $VMAGIC (all display modules)"

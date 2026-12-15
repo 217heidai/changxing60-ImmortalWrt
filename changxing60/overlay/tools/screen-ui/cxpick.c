@@ -81,14 +81,29 @@ static int http(const char *method, const char *path, const char *body, char *ou
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	}
-	if (write(fd, req, n) != n) { close(fd); return -1; }
-	if (body && write(fd, body, strlen(body)) != (int)strlen(body)) { close(fd); return -1; }
+	for (int off = 0; off < n; ) {
+		int w = write(fd, req + off, n - off);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) { close(fd); return -1; }
+		off += w;
+	}
+	if (body) {
+		int bl = (int)strlen(body);
+		for (int off = 0; off < bl; ) {
+			int w = write(fd, body + off, bl - off);
+			if (w < 0 && errno == EINTR) continue;
+			if (w <= 0) { close(fd); return -1; }
+			off += w;
+		}
+	}
 	int total = 0, truncated = 0;
 	for (;;) {
 		long left = left_ms();
 		if (left <= 0) { close(fd); return -1; }
-		long cap = left < 3000 ? left : 3000;
-		struct timeval tv = { cap / 1000, (cap % 1000) * 1000 };
+		/* Read cap is the whole-run deadline, not 3 s: /group/delay
+		 * answers only after every node probe (2 s each, some
+		 * sequential), so a 3 s first-byte cap killed healthy runs. */
+		struct timeval tv = { left / 1000, (left % 1000) * 1000 };
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 		if (total >= outsz - 1) {
 			char extra;
@@ -96,6 +111,7 @@ static int http(const char *method, const char *path, const char *body, char *ou
 			break;
 		}
 		int r = read(fd, out + total, outsz - 1 - total);
+		if (r < 0 && errno == EINTR) continue;
 		if (r < 0) { close(fd); return -1; }   /* timeout/error is not EOF */
 		if (r == 0) break;
 		total += r;
@@ -121,7 +137,7 @@ static int http(const char *method, const char *path, const char *body, char *ou
 	return blen;
 }
 
-static void urlenc(const char *s, char *out, int n)
+static int urlenc(const char *s, char *out, int n)
 {
 	static const char *hex = "0123456789ABCDEF";
 	int o = 0;
@@ -137,9 +153,10 @@ static void urlenc(const char *s, char *out, int n)
 		}
 	}
 	out[o] = 0;
+	return *s == 0;   /* truncated encoding must not be sent */
 }
 
-static void jsonesc(const char *s, char *out, int n)
+static int jsonesc(const char *s, char *out, int n)
 {
 	int o = 0;
 	for (; *s && o < n - 7; s++) {
@@ -149,6 +166,7 @@ static void jsonesc(const char *s, char *out, int n)
 		else out[o++] = *s;
 	}
 	out[o] = 0;
+	return *s == 0;
 }
 
 static int is_group(const char *t)
@@ -174,8 +192,8 @@ static int group_rank(const char *n)
 static char *find_obj(char *buf, const char *name)
 {
 	/* name is decoded; the document carries it JSON-escaped */
-	char esc[768], pat[832];
-	jsonesc(name, esc, sizeof esc);
+	char esc[1600], pat[1664];
+	if (!jsonesc(name, esc, sizeof esc)) return NULL;
 	snprintf(pat, sizeof pat, "\"%s\":{", esc);
 	return strstr(buf, pat);
 }
@@ -295,6 +313,25 @@ static char *strval_in(char *p, char *end, const char *key, char *out, int n)
 	return r && r <= end ? r : NULL;
 }
 
+/* Atomic result file: panel readers never see a half-written name,
+ * and a failed write is reported instead of leaving stale success. */
+static int write_result(const char *path, const char *text)
+{
+	char tmp[300];
+	snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+	FILE *f = fopen(tmp, "w");
+	if (!f) return -1;
+	int ok = fputs(text, f) >= 0 && fclose(f) == 0;
+	if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+	return 0;
+}
+/* One line, no control characters: a node name with a newline broke
+ * the panel's line-based result files. */
+static void sanitize_line(char *s)
+{
+	for (; *s; s++) if ((unsigned char)*s < 0x20 || *s == 0x7f) *s = ' ';
+}
+
 int main(void)
 {
 	const char *env = getenv("CLASH_PORT");
@@ -372,7 +409,7 @@ int main(void)
 	snprintf(group, sizeof group, "%s", target);
 
 	char enc[768];
-	urlenc(group, enc, sizeof enc);
+	if (!urlenc(group, enc, sizeof enc)) { free(buf); return 3; }
 	char path[1024];
 	snprintf(path, sizeof path,
 		"/group/%s/delay?url=%s&timeout=2000",
@@ -405,17 +442,19 @@ int main(void)
 	}
 	if (best < 0) { free(buf); return 5; }
 
-	char body[512];
-	jsonesc(bestname, body, sizeof body);
-	char payload[640];
+	char body[1600];
+	if (!jsonesc(bestname, body, sizeof body)) { free(buf); return 5; }
+	char payload[1664];
 	snprintf(payload, sizeof payload, "{\"name\":\"%s\"}", body);
 	snprintf(path, sizeof path, "/proxies/%s", enc);
 	if (http("PUT", path, payload, buf, 1 << 20) < 0) { free(buf); return 6; }
 
-	FILE *f = fopen("/tmp/sc-pick", "w");
-	if (f) { fprintf(f, "%d\n", best); fclose(f); }
-	f = fopen("/tmp/sc-picked", "w");
-	if (f) { fprintf(f, "%s\n", bestname); fclose(f); }
+	char line[300];
+	sanitize_line(bestname);
+	snprintf(line, sizeof line, "%s\n", bestname);
+	if (write_result("/tmp/sc-picked", line) != 0) { free(buf); return 7; }
+	snprintf(line, sizeof line, "%d\n", best);
+	if (write_result("/tmp/sc-pick", line) != 0) { free(buf); return 7; }
 
 	printf("picked %s (%d ms)\n", bestname, best);
 	free(buf);

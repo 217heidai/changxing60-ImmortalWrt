@@ -99,7 +99,7 @@ check() {
                 skipped=$((skipped + 1)); skipped_list="$skipped_list $rel(no ash)"; return 0
             fi ;;
         bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
-        python3|python3.[0-9]*|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
+        python3|python3.[0-9]*|python) out=$(python3 -W error::SyntaxWarning -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
         node)
             # Parsed for real when node exists; counted skipped, never
             # passed, when it does not (same rule as ucode below).
@@ -417,7 +417,7 @@ PYEOF
         case $f in
             *.bash) out=$(bash -n "$f" 2>&1); st=$? ;;
             *.sh)   out=$(sh -n "$f" 2>&1); st=$? ;;
-            *.python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
+            *.python) out=$(python3 -W error::SyntaxWarning -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
             *)      out="unsupported shell: step (no checker for its interpreter)"; st=1 ;;
         esac
         if [ "$st" -eq 0 ] && [ -z "$out" ]; then

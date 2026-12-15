@@ -116,18 +116,20 @@ if [ -f /etc/e5/install.conf ]; then
         # printf, not echo: echo may interpret backslash escapes in the values as new lines.
         # Write to a temp file and mv: a power cut mid-write used to leave an
         # empty/partial hotspot.conf that the ! -e guard then kept forever.
-        if printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
-            "$ssid" "$psk" "$band" "$channel" > /etc/changxing60/.hotspot.conf.tmp &&
-           chmod 600 /etc/changxing60/.hotspot.conf.tmp &&
-           mv /etc/changxing60/.hotspot.conf.tmp /etc/changxing60/hotspot.conf; then
+        _htmp=$(mktemp /etc/changxing60/.hotspot.XXXXXX) || _htmp=
+        if [ -n "$_htmp" ] && printf 'SSID=%s\nPSK=%s\nBAND=%s\nCHANNEL=%s\nCOUNTRY=CN\n' \
+            "$ssid" "$psk" "$band" "$channel" > "$_htmp" &&
+           chmod 600 "$_htmp" &&
+           mv "$_htmp" /etc/changxing60/hotspot.conf; then
             :
         else
-            rm -f /etc/changxing60/.hotspot.conf.tmp
+            [ -n "$_htmp" ] && rm -f "$_htmp"
             fail=1
         fi
     fi
     apn=$(e5conf E5_APN)
     case "$apn" in *[!A-Za-z0-9._-]*) apn= ;; esac
+    [ "${#apn}" -le 63 ] || apn=
     # only into an empty apn, so a retry does not overwrite one the owner set since
     [ -n "$apn" ] && [ -z "$(uci -q get network.wan.apn)" ] &&
         { uci -q set network.wan.apn="$apn" && uci commit network || fail=1; }

@@ -49,6 +49,15 @@ chmod 700 "$VDIR" 2>/dev/null
 
 say() { echo "changxing60-voiced: $*" | mask; }
 
+# Singleton: two daemons (procd + manual, double start) raced the
+# state file and doubled AT+CLCC. Block on the flock like atd: a
+# spare waits and takes over when the holder dies. Children that
+# could outlive us (AT client, audio hook) close fd 9.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$VDIR/voiced.lock"
+    flock 9 || { say "cannot take $VDIR/voiced.lock"; exit 1; }
+fi
+
 # The audio hook. A call's voice is the AGDSP's, and that driver stack is a separate piece of work; until it is
 # loaded there is nothing to attach, and a call that connects with no audio either way is still a call the panel
 # can show and the buttons can end. So its absence is logged once per call and never treated as a failure.
@@ -56,17 +65,26 @@ audio() {
     [ -x "$AUDIO" ] || return 0
     # Bounded: a hung hook froze poll/heartbeat for the whole call.
     if command -v timeout >/dev/null 2>&1; then _to="timeout 5"; else _to=; fi
-    $_to "$AUDIO" "$1" >/dev/null 2>&1 || { say "the audio hook refused to $1"; return 1; }
+    $_to "$AUDIO" "$1" 9>&- >/dev/null 2>&1 || { say "the audio hook refused to $1"; return 1; }
 }
 # audio_start: only success sets audio_on; a refusal is retried on later
 # polls (the AGDSP stack may still be loading), capped so a hook that
 # always refuses does not log once per poll for the whole call.
-audio_tries=0
+audio_tries=0; audio_last_try=0; audio_stop_pending=0
 audio_start() {
     [ "$audio_on" = 0 ] || return 0
-    [ "$audio_tries" -lt 10 ] || return 1
-    audio_tries=$((audio_tries + 1))
-    audio start && { audio_on=1; audio_tries=0; }
+    # First 10 tries prompt, then one a minute for the rest of the
+    # call: a hard cap silenced a call whose audio stack came up
+    # late, for good.
+    if [ "$audio_tries" -ge 10 ] && [ $(( $(date +%s) - audio_last_try )) -lt 60 ]; then
+        return 1
+    fi
+    audio_tries=$((audio_tries + 1)); audio_last_try=$(date +%s)
+    audio start && { audio_on=1; audio_tries=0; audio_stop_pending=0; }
+}
+audio_stop() {
+    audio stop && { audio_on=0; audio_stop_pending=0; return 0; }
+    audio_stop_pending=1; return 1
 }
 
 # urc_tail FILE MARKFILE: the lines added to FILE since the mark, then the mark is moved up. The mark lives in
@@ -96,17 +114,22 @@ urc_tail() {
 clip_number() { awk -F'"' '/^\+CLIP:/ { n = $2 } END { print n }'; }
 
 # The modem's own account of the first call: "idx dir stat number", or nothing when there is no call.
-parse_clcc() {
-    printf '%s\n' "$1" | awk '
+parse_clcc() {  # parse_clcc OUTPUT [CURIDX]
+    # Multi-call: the followed call (curidx) wins while it exists;
+    # otherwise ringing (waiting call) > active > dialing/alerting >
+    # held. First-line-only showed a held call over a ringing one.
+    printf '%s\n' "$1" | awk -v cur="${2:-}" '
         /^\+CLCC:/ {
             line = $0
             sub(/^\+CLCC:[ \t]*/, "", line)
             split(line, f, /,[ \t]*/)
             num = f[6]
             gsub(/"/, "", num)
-            printf "%s %s %s %s\n", f[1], f[2], f[3], num
-            exit
-        }'
+            rank = (f[3] == 4 || f[3] == 5) ? 4 : f[3] == 0 ? 3 : (f[3] == 2 || f[3] == 3) ? 2 : f[3] == 1 ? 1 : 0
+            if (cur != "" && f[1] == cur) rank = 9
+            if (rank > best) { best = rank; out = f[1] " " f[2] " " f[3] " " num }
+        }
+        END { if (out != "") print out }'
 }
 
 stat_name() {  # stat_name CLCC-STAT -> the state name, or nothing for a stat we do not know
@@ -158,7 +181,7 @@ finalize() {  # finalize: the call is over; write it down and go idle
     say "call over: $st, $dur s, $(echo "${curname:-$curnum}" | mask)"
     rm -f "$VREJECT" 2>/dev/null
     cur=idle; curnum=; curname=; curidx=; curdir=; since=; talk=
-    if [ "$audio_on" = 1 ]; then audio stop; audio_on=0; fi
+    if [ "$audio_on" = 1 ]; then audio_stop; fi
     audio_tries=0
     miss=0
     state_write idle '' '' '' '' '' ''
@@ -168,14 +191,16 @@ fail=0        # consecutive polls the modem did not answer
 miss=0        # consecutive replies that said "no call"
 
 poll() {
+    # A refused audio stop is retried, not forgotten with the call.
+    if [ "$audio_stop_pending" = 1 ] && [ "$cur" = idle ]; then audio_stop; fi
     try_clip
-    if ! out=$("$AT" -t "$CLCC_T" 'AT+CLCC' 2>/dev/null); then
+    if ! out=$("$AT" -t "$CLCC_T" 'AT+CLCC' 9>&- 2>/dev/null); then
         fail=$((fail + 1))
         [ "$fail" = 3 ] && say "the modem is not answering AT+CLCC; the call state is frozen at '$cur' until it does"
         return 0
     fi
     fail=0
-    line=$(parse_clcc "$out")
+    line=$(parse_clcc "$out" "$curidx")
 
     if [ -z "$line" ]; then
         # Two in a row, not one: between ATA and the call going active the modem can report nothing for a
@@ -200,7 +225,7 @@ poll() {
     # (the fallback below), its start time and its name -- a withheld
     # second caller shown as the first.
     if [ "$cur" != idle ] && [ -n "$curidx" ] && [ "$new_idx" != "$curidx" ]; then
-        case $lstate in ringing|dialing|alerting) finalize ;; esac
+        finalize
     fi
     # idx is reused: the old call can end and a new one take the same
     # idx between polls, so the two-miss rule and the idx test both
@@ -268,16 +293,21 @@ poll() {
 # many polls is not coming up, it does not want caller id, and asking for ever is a command on the shared
 # channel every poll for nothing.
 clip_ok=0
-clip_tries=0
+clip_tries=0; clip_last_try=0
 try_clip() {
     [ "$clip_ok" = 1 ] && return 0
-    [ "$clip_tries" -ge 30 ] && return 0
-    clip_tries=$((clip_tries + 1))
-    if "$AT" -t 8 'AT+CLIP=1' >/dev/null 2>&1; then
+    # After 30 prompt tries, one a minute: a modem that only starts
+    # accepting CLIP after registration used to miss caller id for
+    # the whole boot.
+    if [ "$clip_tries" -ge 30 ] && [ $(( $(date +%s) - clip_last_try )) -lt 60 ]; then
+        return 0
+    fi
+    clip_tries=$((clip_tries + 1)); clip_last_try=$(date +%s)
+    if "$AT" -t 8 'AT+CLIP=1' 9>&- >/dev/null 2>&1; then
         clip_ok=1
         say "caller id on"
-    elif [ "$clip_tries" -ge 30 ]; then
-        say "caller id could not be turned on in 30 tries; not asking again"
+    elif [ "$clip_tries" = 30 ]; then
+        say "caller id could not be turned on in 30 tries; retrying once a minute"
     fi
     return 0
 }

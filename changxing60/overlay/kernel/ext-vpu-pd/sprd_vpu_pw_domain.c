@@ -66,14 +66,14 @@ static bool cali_mode_check(const char *str)
 	int rc;
 
 	calibration_mode = of_find_node_by_path("/chosen");
+	if (!calibration_mode)
+		return false;
 	rc = of_property_read_string(calibration_mode, "bootargs", &cmd_line);
+	of_node_put(calibration_mode);
 	if (rc)
 		return false;
 
-	if (!strstr(cmd_line, str))
-		return false;
-
-	return true;
+	return strstr(cmd_line, str) != NULL;
 }
 static int vpu_vsp_cali(struct sprd_vpu_pd *vpu_pd)
 {
@@ -118,7 +118,9 @@ static int vpu_pw_on(struct generic_pm_domain *domain)
 		udelay(300);
 	}
 
-	if (vpu_pd->regmap[PMU_VPU_AUTO_SHUTDOWN] == NULL) {
+	if (vpu_pd->regmap[PMU_VPU_AUTO_SHUTDOWN] == NULL ||
+	    vpu_pd->regmap[PMU_VPU_FORCE_SHUTDOWN] == NULL ||
+	    vpu_pd->regmap[PMU_PWR_STATUS] == NULL) {
 		pr_info("skip power on\n");
 		ret = -EINVAL;
 		goto pw_on_exit;
@@ -147,8 +149,10 @@ static int vpu_pw_on(struct generic_pm_domain *domain)
 	do {
 		udelay(300);
 		read_count++;
-		regmap_read(vpu_pd->regmap[PMU_PWR_STATUS],
+		ret = regmap_read(vpu_pd->regmap[PMU_PWR_STATUS],
 			vpu_pd->reg[PMU_PWR_STATUS], &power_state);
+		if (ret)
+			goto pw_on_exit;
 		power_state &= vpu_pd->mask[PMU_PWR_STATUS];
 	} while (power_state && read_count < 100);
 
@@ -230,14 +234,17 @@ static int vpu_pd_probe(struct platform_device *pdev)
 	struct of_phandle_args child, parent;
 
 	dev_info(dev, "%s, %d\n", __func__, __LINE__);
+	if (!np)
+		return -ENODEV;
 	pd = devm_kzalloc(dev, sizeof(*pd), GFP_KERNEL);
-	if (!pd) {
-		of_node_put(np);
+	if (!pd)
 		return -ENOMEM;
-	}
 
 	pd->dev = &pdev->dev;
 	pd->gpd.name = kstrdup(np->name, GFP_KERNEL);
+	if (!pd->gpd.name)
+		return -ENOMEM;
+	platform_set_drvdata(pdev, pd);
 	pd->gpd.power_off = vpu_pw_off;
 	pd->gpd.power_on = vpu_pw_on;
 
@@ -269,8 +276,17 @@ static int vpu_pd_probe(struct platform_device *pdev)
 			pr_err("%s: calibration mode vpu shutdown failed\n", __func__);
 	}
 
-	pm_genpd_init(&pd->gpd, NULL, true);
-	of_genpd_add_provider_simple(np, &pd->gpd);
+	ret = pm_genpd_init(&pd->gpd, NULL, true);
+	if (ret) {
+		kfree(pd->gpd.name);
+		return ret;
+	}
+	ret = of_genpd_add_provider_simple(np, &pd->gpd);
+	if (ret) {
+		pm_genpd_remove(&pd->gpd);
+		kfree(pd->gpd.name);
+		return ret;
+	}
 
 	child.np = np;
 	child.args_count = 0;
@@ -286,6 +302,7 @@ static int vpu_pd_probe(struct platform_device *pdev)
 				parent.np, child.np);
 	}
 
+	INIT_DELAYED_WORK(&pd->delay_work, vpu_delay_work);
 	if (cali_mode) {
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
@@ -297,14 +314,28 @@ static int vpu_pd_probe(struct platform_device *pdev)
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 
-	INIT_DELAYED_WORK(&pd->delay_work, vpu_delay_work);
 	schedule_delayed_work(&pd->delay_work, msecs_to_jiffies(10000)); //10s
 
 	return 0;
 }
 
+static int vpu_pd_remove(struct platform_device *pdev)
+{
+	struct sprd_vpu_pd *pd = platform_get_drvdata(pdev);
+
+	if (!pd)
+		return 0;
+	cancel_delayed_work_sync(&pd->delay_work);
+	of_genpd_del_provider(pdev->dev.of_node);
+	pm_genpd_remove(&pd->gpd);
+	pm_runtime_disable(&pdev->dev);
+	kfree(pd->gpd.name);
+	return 0;
+}
+
 static struct platform_driver vpu_pd_driver = {
 	.probe = vpu_pd_probe,
+	.remove = vpu_pd_remove,
 	.driver = {
 		.name   = "sprd-vpu-pd",
 		.of_match_table = vpu_pd_of_match,
