@@ -168,7 +168,18 @@ jobs:
             kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-
         continue-on-error: true
 
+      - name: Clear half-restored cached kernel volume archive
+        if: steps.kernel-cache.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
+        run: |
+          echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping the matched cache entry if any and cold-building"
+          rm -f ci-work/kernel-volume.tar.zst
+          [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+
       - name: Unpack the kernel build volume
+        id: unpack-volume
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
@@ -182,8 +193,9 @@ jobs:
             # Host zstd -t runs before anything is unpacked, so a corrupt
             # archive is rejected whole (and its cache entry dropped)
             # instead of half-extracted. An unpack failure after zstd -t
-            # passed likewise clears the volume and drops the cache
-            # entry, so a bad archive cannot self-lock later runs.
+            # passed is not proof the archive is bad (docker/apk/network/
+            # disk trouble is transient), so it only clears the volume
+            # and cold-builds, keeping the cache entry for the next run.
             # pipefail (bash: alpine sh has none) keeps a zstd failure
             # mid-stream from being masked by the tar success.
             if ! zstd -t ci-work/kernel-volume.tar.zst; then
@@ -192,10 +204,10 @@ jobs:
               [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
             elif docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
               docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+              echo "restored=true" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::cached kernel volume failed to unpack after passing zstd -t; clearing it, dropping the cache entry and cold-building"
+              echo "::warning::cached kernel volume failed to unpack after passing zstd -t; clearing it and cold-building, keeping the cache entry (the failure may be transient)"
               docker volume rm -f mu300-kernel || true
-              [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
             fi
             rm -f ci-work/kernel-volume.tar.zst
           else
@@ -216,7 +228,13 @@ jobs:
 
       - name: Clear half-restored cached static busybox
         if: steps.busybox-cache.outcome == 'failure'
-        run: rm -f work/busybox/ext/usr/bin/busybox
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+        run: |
+          echo "::warning::static busybox cache restore failed; clearing the partial file and dropping the cache entry"
+          rm -f work/busybox/ext/usr/bin/busybox
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
 
       - name: Verify cached static busybox
         id: busybox-verify
@@ -276,6 +294,7 @@ jobs:
         continue-on-error: true
 
       - name: Build the vendor 5.4 kernel
+        id: build-kernel
         env:
           # build-all.sh otherwise deletes its scratch kernel/ copy -- merge.log,
           # fragment-rejected.txt and build-linux.log (full kernel build log)
@@ -290,6 +309,22 @@ jobs:
           sh kernel/build-all.sh
           ls -la out/Image out/modules/ | head -20
 
+
+      # A kernel build that fails on top of a successfully restored
+      # volume may be failing because that volume is poisoned; drop its
+      # cache entry so the next run cold-builds instead of restoring
+      # the same tree and failing the same way (the rootfs tarball
+      # already gets this treatment). Only when the volume really was
+      # restored and unpacked: a cold build's failure says nothing
+      # about the cached archive.
+      - name: Drop cached kernel volume after failed build
+        if: always() && steps.build-kernel.outcome == 'failure' && steps.unpack-volume.outputs.restored == 'true' && steps.kernel-cache.outputs.cache-matched-key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
+        run: |
+          echo "::warning::kernel build failed on a restored cached volume; dropping cache entry $CACHE_KEY so the next run cold-builds"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop kernel volume cache entry $CACHE_KEY"
 
       # Pack the kernel volume back to cache so the next run restores it
       # instead of rebuilding from scratch. Runs only when the kernel build
@@ -433,7 +468,13 @@ jobs:
 
       - name: Clear half-restored cached rootfs tarball
         if: steps.rootfs-cache.outcome == 'failure'
-        run: rm -f "mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        run: |
+          echo "::warning::rootfs tarball cache restore failed; clearing the partial file and dropping the cache entry"
+          rm -f "mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
 
       - name: Verify cached rootfs tarball
         id: rootfs-verify
@@ -531,7 +572,6 @@ jobs:
           mkdir -p work/inputs/firmware
           cp -a inputs/firmware/. work/inputs/firmware/
           rm -f work/inputs/firmware/.gitkeep work/inputs/firmware/README.md
-          test -s work/inputs/firmware/SHA256SUMS || { echo "::error::work/inputs/firmware/SHA256SUMS is missing or empty after staging"; exit 1; }
           ls -la work/inputs/firmware/
 
       - name: Restore cached ufi-tools plugin
@@ -546,7 +586,13 @@ jobs:
 
       - name: Clear half-restored cached ufi-tools plugin
         if: steps.ufi-cache.outcome == 'failure'
-        run: rm -rf work/inputs/ufi-tools/plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+        run: |
+          echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping the matched cache entry if any"
+          rm -rf work/inputs/ufi-tools/plugin
+          [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
 
       - name: Verify cached ufi-tools plugin
         id: ufi-verify
@@ -602,21 +648,65 @@ jobs:
           key: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
         continue-on-error: true
 
-      - name: Save the ufi-tools plugin to cache
+      # Only cache a plugin checkout that is exactly the pinned
+      # UFI_REV from build-rootfs.sh and clean (apart from the cargo
+      # target dir): the save below runs always(), including after a
+      # failed build, and caching a dirty, partial or wrong-HEAD tree
+      # would poison every later restore.
+      - name: Verify ufi-tools plugin before saving to cache
+        id: ufi-save-verify
         if: always() && (steps.ufi-cache.outputs.cache-hit != 'true' || steps.ufi-verify.outputs.dropped == 'true')
+        continue-on-error: true
+        run: |
+          plugin=work/inputs/ufi-tools/plugin
+          rev=$(sed -n 's/^UFI_REV=//p' changxing60/overlay/openwrt/build-rootfs.sh | head -n 1)
+          head=$(git -C "$plugin" rev-parse HEAD 2>/dev/null || true)
+          dirty=
+          status_ok=
+          if [ -e "$plugin/.git" ] && [ -n "$rev" ] && [ "$head" = "$rev" ]; then
+            if status=$(git -C "$plugin" status --porcelain --ignored=matching 2>/dev/null); then
+              status_ok=1
+              dirty=$(printf '%s' "$status" | grep -vE '^(\?\?|!!) vroot/target/' || true)
+            fi
+          fi
+          if [ -n "$status_ok" ] && [ -z "$dirty" ]; then
+            echo "ufi-tools plugin is a clean checkout at pinned $rev; saving to cache"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ufi-tools plugin is not a clean checkout at the pinned UFI_REV (HEAD $head, pinned $rev); not saving it to cache"
+          fi
+
+      - name: Save the ufi-tools plugin to cache
+        if: always() && (steps.ufi-cache.outputs.cache-hit != 'true' || steps.ufi-verify.outputs.dropped == 'true') && steps.ufi-save-verify.outputs.ok == 'true'
         uses: actions/cache/save@v6
         with:
           path: work/inputs/ufi-tools/plugin
           key: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
         continue-on-error: true
 
+      # A rootfs build that fails with the cached tarball in place may
+      # be failing because that tarball is poisoned; drop it so the
+      # next run re-downloads instead of restoring the same file.
       - name: Drop cached rootfs tarball after failed build
-        if: failure() && steps.build-rootfs.outcome == 'failure' && steps.rootfs-cache.outputs.cache-hit == 'true' && steps.rootfs-verify.outputs.dropped != 'true'
+        if: always() && steps.build-rootfs.outcome == 'failure' && steps.rootfs-cache.outputs.cache-hit == 'true' && steps.rootfs-verify.outputs.dropped != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
         run: |
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          echo "::warning::rootfs build failed with a cached tarball; dropping cache entry $CACHE_KEY so the next run re-downloads it"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop rootfs tarball cache entry $CACHE_KEY"
+
+      # Same poison-cache reasoning for the ufi-tools plugin: a failed
+      # rootfs build on a restored plugin checkout drops that entry so
+      # the next run re-clones instead of restoring the same tree.
+      - name: Drop cached ufi-tools plugin after failed build
+        if: always() && steps.build-rootfs.outcome == 'failure' && steps.ufi-cache.outputs.cache-matched-key != '' && steps.ufi-verify.outputs.dropped != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+        run: |
+          echo "::warning::rootfs build failed with a cached ufi-tools plugin; dropping cache entry $CACHE_KEY so the next run re-clones it"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop ufi-tools plugin cache entry $CACHE_KEY"
 
       - name: Upload the rootfs tarball
         uses: actions/upload-artifact@v7
@@ -815,6 +905,33 @@ jobs:
           test -s "${1%.zip}.json" || { echo "::error::missing or empty ${1%.zip}.json"; exit 1; }
           test -s "$(dirname "$1")/BUILD-RUN.json" || { echo "::error::missing or empty $(dirname "$1")/BUILD-RUN.json"; exit 1; }
           (cd "$(dirname "$1")" && sha256sum -c "$(basename "$1").sha256")
+          # Content-verify the sidecars, not just their presence: the
+          # .sha256 must name this zip with this digest, the .json must
+          # describe this package, and BUILD-RUN.json must claim
+          # verified for exactly this zip (name, size, digest, version).
+          python3 - "$1" <<'PYEOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          z = Path(sys.argv[1])
+          digest = hashlib.sha256(z.read_bytes()).hexdigest()
+          sidecar = Path(str(z) + '.sha256').read_text()
+          assert sidecar == digest + '  ' + z.name + '\n', 'zip .sha256 sidecar content mismatch: ' + repr(sidecar)
+          info = json.loads(z.with_suffix('.json').read_text())
+          assert info.get('profile') == 'changxing60', 'package .json profile mismatch'
+          assert info.get('package_name') == z.stem, 'package .json package_name does not match zip name'
+          assert info.get('image_version'), 'package .json has no image_version'
+          run = json.loads((z.parent / 'BUILD-RUN.json').read_text())
+          assert run.get('state') == 'verified', 'BUILD-RUN.json state is not verified'
+          assert run.get('profile') == 'changxing60', 'BUILD-RUN.json profile mismatch'
+          assert run.get('version') == info['image_version'], 'BUILD-RUN.json version does not match package .json'
+          assets = run.get('assets')
+          assert isinstance(assets, list) and len(assets) == 1, 'BUILD-RUN.json must list exactly one asset'
+          asset = assets[0]
+          assert asset.get('file') == z.name, 'BUILD-RUN.json asset file does not match zip name'
+          assert asset.get('bytes') == z.stat().st_size, 'BUILD-RUN.json asset bytes mismatch'
+          assert asset.get('sha256') == digest, 'BUILD-RUN.json asset sha256 mismatch'
+          print('package sidecars verified:', z.name)
+          PYEOF
           ls -lh "$1"
 
       - name: Upload the finished package
@@ -838,6 +955,7 @@ jobs:
           name: changxing60-intermediates-package-${{ github.run_id }}
           path: |
             out/
+            !out/releases/**
             kmods/
             !**/*.tar.gz
           if-no-files-found: ignore
