@@ -937,7 +937,7 @@ for m in $disp_mods; do
     # ARM64 ELF, not just a vermagic string: a text file (or an x86_64
     # .ko) carrying vermagic=$KREL passed the grep below. ELF64
     # little-endian magic plus e_machine EM_AARCH64 (b7 00 at 18).
-    head -c 20 $M/$m.ko | od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
+    head -c 20 $M/$m.ko | $R/opt/changxing60/busybox-bin/od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
     drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" $M/$m.ko | cut -d= -f2 | sort -u)
     [ "$drel" = "$KREL" ] || { echo "build-rootfs: display module $m.ko vermagic $drel != $KREL" >&2; exit 1; }
 done
