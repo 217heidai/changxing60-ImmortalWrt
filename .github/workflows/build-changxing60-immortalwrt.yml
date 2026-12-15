@@ -173,11 +173,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
-          EXACT_KEY: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         run: |
-          echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping the cache entry and cold-building"
+          echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping any matched cache entry and cold-building"
           rm -f ci-work/kernel-volume.tar.zst
-          sh scripts/drop-cache.sh "${CACHE_KEY:-$EXACT_KEY}"
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Unpack the kernel build volume
         id: unpack-volume
@@ -193,16 +192,17 @@ jobs:
             # cold-build instead; the pack step re-caches a good archive.
             # Host zstd -t runs before anything is unpacked, so a corrupt
             # archive is rejected whole (and its cache entry dropped)
-            # instead of half-extracted. An unpack failure after zstd -t
-            # passed drops the cache entry too, unless the exit code says
-            # the failure was transient container/apk/docker trouble, not
-            # the archive stream: exit 99 or 125 keeps the entry for the
-            # next run; any other failure means the archive is bad
-            # despite zstd -t, and keeping it would fail every later run.
+            # instead of half-extracted. Only a zstd -t failure drops
+            # the cache entry, reporting dropped=true so pack/save below
+            # re-cache the cold-built volume even on an exact-key hit.
+            # An unpack failure after zstd -t passed may be transient
+            # container/apk/docker trouble rather than a bad archive, so
+            # that entry is kept for the next run instead of dropped.
             # pipefail (bash: alpine sh has none) keeps a zstd failure
             # mid-stream from being masked by the tar success.
             if ! zstd -t ci-work/kernel-volume.tar.zst; then
               echo "::warning::cached kernel volume is corrupt; clearing it, dropping the cache entry and cold-building"
+              echo "dropped=true" >> "$GITHUB_OUTPUT"
               docker volume rm -f mu300-kernel || true
               sh scripts/drop-cache.sh "$CACHE_KEY"
             elif docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
@@ -210,12 +210,7 @@ jobs:
               echo "restored=true" >> "$GITHUB_OUTPUT"
             else
               rc=$?
-              if [ "$rc" -eq 99 ] || [ "$rc" -eq 125 ]; then
-                echo "::warning::cached kernel volume failed to unpack with transient exit $rc; clearing it and cold-building, keeping the cache entry"
-              else
-                echo "::warning::cached kernel volume failed to unpack after passing zstd -t (exit $rc); clearing it, dropping the cache entry and cold-building"
-                sh scripts/drop-cache.sh "$CACHE_KEY"
-              fi
+              echo "::warning::cached kernel volume failed to unpack after passing zstd -t (exit $rc); clearing it and cold-building, keeping the cache entry"
               docker volume rm -f mu300-kernel || true
             fi
             rm -f ci-work/kernel-volume.tar.zst
@@ -341,9 +336,12 @@ jobs:
       # save error (same key already cached, or the archive exceeding the
       # 10 GB repo cache quota) must not fail the build, and neither must a
       # pack error: the volume cache is an optimisation, not a build input.
+      # Pack/save are skipped on an exact-key hit whose entry was not
+      # dropped: that entry already holds this volume, and re-saving
+      # the same key would only collide with it.
       - name: Pack the kernel build volume
         id: pack-volume
-        if: success()
+        if: success() && (steps.kernel-cache.outputs.cache-hit != 'true' || steps.unpack-volume.outputs.dropped == 'true')
         continue-on-error: true
         run: |
           # Any failure mid-pack deletes the partial archive: this step
@@ -358,22 +356,40 @@ jobs:
           docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst"'
           # Verify before the save step caches it: a truncated archive
           # cached under this key would be restored by every later run.
-          # On failure drop the archive so nothing corrupt is saved (the
-          # save step then has no file and is a no-op warning).
+          # On failure drop the archive so nothing corrupt is saved; the
+          # save step is gated on the packed output, so it is skipped.
           if docker run --rm -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q zstd && zstd -t /backup/kernel-volume.tar.zst'; then
             ls -lh ci-work/kernel-volume.tar.zst
+            echo "packed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::packed kernel volume failed zstd -t; not caching it"
             rm -f ci-work/kernel-volume.tar.zst
           fi
 
       - name: Save the kernel build volume to cache
-        if: success()
+        id: kernel-save
+        if: success() && (steps.kernel-cache.outputs.cache-hit != 'true' || steps.unpack-volume.outputs.dropped == 'true') && steps.pack-volume.outputs.packed == 'true'
         uses: actions/cache/save@v6
         with:
           path: ci-work/kernel-volume.tar.zst
           key: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         continue-on-error: true
+
+      # Once the new exact-key entry is saved, a different matched
+      # (restore-keys) entry is superseded: drop it so later runs do
+      # not restore the stale volume and both generations do not hold
+      # cache quota. The entry just saved is never dropped here.
+      - name: Drop superseded cached kernel volume
+        if: always() && steps.kernel-save.outcome == 'success' && steps.kernel-cache.outputs.cache-matched-key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
+          SAVED_KEY: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+        run: |
+          if [ "$CACHE_KEY" != "$SAVED_KEY" ]; then
+            echo "::warning::dropping superseded kernel volume cache entry $CACHE_KEY"
+            sh scripts/drop-cache.sh "$CACHE_KEY"
+          fi
 
       - name: Remove the packed volume archive
         if: always()
@@ -598,11 +614,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
-          EXACT_KEY: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
         run: |
-          echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping the cache entry"
+          echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping any matched cache entry"
           rm -rf work/inputs/ufi-tools/plugin
-          sh scripts/drop-cache.sh "${CACHE_KEY:-$EXACT_KEY}"
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Verify cached ufi-tools plugin
         id: ufi-verify
@@ -702,12 +717,29 @@ jobs:
           fi
 
       - name: Save the ufi-tools plugin to cache
+        id: ufi-save
         if: always() && (steps.ufi-cache.outputs.cache-hit != 'true' || steps.ufi-verify.outputs.dropped == 'true') && steps.ufi-save-verify.outputs.ok == 'true'
         uses: actions/cache/save@v6
         with:
           path: work/inputs/ufi-tools/plugin
           key: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
         continue-on-error: true
+
+      # Once the new exact-key entry is saved, a different matched
+      # (restore-keys) entry is superseded: drop it so later runs do
+      # not restore the stale checkout and both generations do not
+      # hold cache quota. The entry just saved is never dropped here.
+      - name: Drop superseded cached ufi-tools plugin
+        if: always() && steps.ufi-save.outcome == 'success' && steps.ufi-cache.outputs.cache-matched-key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+          SAVED_KEY: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
+        run: |
+          if [ "$CACHE_KEY" != "$SAVED_KEY" ]; then
+            echo "::warning::dropping superseded ufi-tools plugin cache entry $CACHE_KEY"
+            sh scripts/drop-cache.sh "$CACHE_KEY"
+          fi
 
       # A rootfs build that fails with the cached tarball in place may
       # be failing because that tarball is poisoned; drop it so the
@@ -921,7 +953,11 @@ jobs:
             --out out/releases
           ls -la out/releases/
 
+      # Verify the package and hand its exact paths to the upload step
+      # below as outputs, instead of the upload re-globbing
+      # out/releases/ and possibly picking up a stray sidecar.
       - name: Check exactly one package zip
+        id: package-check
         if: steps.dumps.outputs.present == 'true' && inputs.publish
         run: |
           set -- out/releases/*/changxing60-*.zip
@@ -958,6 +994,10 @@ jobs:
           print('package sidecars verified:', z.name)
           PYEOF
           ls -lh "$1"
+          echo "zip_path=$1" >> "$GITHUB_OUTPUT"
+          echo "sha256_path=$1.sha256" >> "$GITHUB_OUTPUT"
+          echo "json_path=${1%.zip}.json" >> "$GITHUB_OUTPUT"
+          echo "build_run_path=$(dirname "$1")/BUILD-RUN.json" >> "$GITHUB_OUTPUT"
 
       - name: Upload the finished package
         if: steps.dumps.outputs.present == 'true' && inputs.publish
@@ -965,10 +1005,10 @@ jobs:
         with:
           name: changxing60-package-${{ github.run_id }}
           path: |
-            out/releases/*/changxing60-*.zip
-            out/releases/*/changxing60-*.zip.sha256
-            out/releases/*/changxing60-*.json
-            out/releases/*/BUILD-RUN.json
+            ${{ steps.package-check.outputs.zip_path }}
+            ${{ steps.package-check.outputs.sha256_path }}
+            ${{ steps.package-check.outputs.json_path }}
+            ${{ steps.package-check.outputs.build_run_path }}
           if-no-files-found: error
           overwrite: true
           retention-days: 30
