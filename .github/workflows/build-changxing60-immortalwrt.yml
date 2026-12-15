@@ -3,12 +3,11 @@ name: Build changxing60-ImmortalWrt package
 # Builds the changxing60 (ZTE 7552N) ImmortalWrt installer package from source
 # on clean ARM64 runners, reusing mu300-linux's own local-build entry points
 # with the changxing60 overlay applied on top.
-# Manual trigger only. Needs the stock dumps in the repo first (see below).
-#
-# Required inputs that are NOT in this repo and must be added to it:
-#   dumps/changxing60-stock/boot_a.bin  (64 MiB stock boot, from the phone backup)
-#   dumps/changxing60-stock/misc.bin    (stock misc partition; first 4096 bytes used)
-# Without them the package job stops with instructions.
+# Manual trigger only. The stock dumps are in the repo; the kernel job
+# checks them first, before any build work, so a missing dump fails fast:
+#   dumps/changxing60-stock/boot_a.img (or boot_a.bin, 64 MiB stock boot)
+#   dumps/changxing60-stock/misc-head.bin (or misc.bin; first 4096 bytes used)
+# Without them the kernel job stops with instructions.
 #
 # Layout (v3 overlay-only repo): this repo holds only the 7552N difference.
 # Each job fetches mu300-linux at the pinned revision (mu300-rev.txt) and
@@ -34,7 +33,11 @@ on:
 
 permissions:
   contents: read
-  actions: read
+  actions: write # gh cache delete (dropping corrupt cache entries) needs write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   TZ: CST-8
@@ -51,10 +54,22 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the stock dumps are present
+        run: |
+          D=dumps/changxing60-stock
+          ok=1
+          [ -f "$D/boot_a.img" ] || [ -f "$D/boot_a.bin" ] || ok=
+          [ -f "$D/misc-head.bin" ] || [ -f "$D/misc.bin" ] || ok=
+          if [ -z "$ok" ]; then
+            echo "::error::Missing stock dumps in $D (need boot_a.img or boot_a.bin, and misc-head.bin or misc.bin)"
+            ls -la "$D" || true
+            exit 1
+          fi
+          ls -la "$D"
 
       - name: Fetch mu300-linux at the pinned revision and apply the overlay
         run: |
@@ -67,6 +82,9 @@ jobs:
       # its ROOT and get sh -n here. A syntax error must fail this job,
       # not surface (or silently truncate a build) hours in.
       - name: Syntax-check scripts
+        env:
+          CHANGXING60_REQUIRE_NODE: '1'
+          CHANGXING60_WORKFLOW: ${{ github.workspace }}/.github/workflows/build-changxing60-immortalwrt.yml
         run: |
           for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh; do
             sh -n "$f" || { echo "sh -n failed: $f" >&2; exit 1; }
@@ -105,7 +123,8 @@ jobs:
       # would keep resurrecting them. The v2 prefix abandons that
       # generation instead of restoring it.
       - name: Restore the kernel build volume
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kernel-cache
+        uses: actions/cache/restore@v6
         with:
           path: ci-work/kernel-volume.tar.zst
           key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
@@ -114,6 +133,9 @@ jobs:
         continue-on-error: true
 
       - name: Unpack the kernel build volume
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
         run: |
           if [ -f ci-work/kernel-volume.tar.zst ]; then
             echo "cached kernel volume: $(du -sh ci-work/kernel-volume.tar.zst | cut -f1)"
@@ -130,6 +152,7 @@ jobs:
             else
               echo "::warning::cached kernel volume is corrupt; clearing it and cold-building"
               docker volume rm -f mu300-kernel || true
+              [ -n "$CACHE_KEY" ] && gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
             fi
             rm -f ci-work/kernel-volume.tar.zst
           else
@@ -142,13 +165,28 @@ jobs:
       # all live in this workflow file, so any change to them invalidates it.
       - name: Restore the cached static busybox
         id: busybox-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@v6
         with:
           path: work/busybox/ext/usr/bin/busybox
           key: busybox-${{ runner.os }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
 
+      - name: Verify cached static busybox
+        id: busybox-verify
+        if: steps.busybox-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: busybox-${{ runner.os }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+        run: |
+          if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64'; then
+            exit 0
+          fi
+          echo "::warning::cached static busybox is not an executable ARM aarch64 ELF; dropping the cache entry and rebuilding"
+          gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+          exit 1
+
       - name: Build a static ARM64 busybox
-        if: steps.busybox-cache.outputs.cache-hit != 'true'
+        if: steps.busybox-cache.outputs.cache-hit != 'true' || steps.busybox-verify.outcome == 'failure'
         run: |
           mkdir -p work/busybox/ext/usr/bin
           curl -fsSL -o /tmp/busybox.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
@@ -177,7 +215,7 @@ jobs:
         run: |
           test -x work/busybox/ext/usr/bin/busybox
           file work/busybox/ext/usr/bin/busybox
-          file work/busybox/ext/usr/bin/busybox | grep -q 'ARM aarch64'
+          file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64'
 
       - name: Build the vendor 5.4 kernel
         env:
@@ -194,13 +232,6 @@ jobs:
           sh kernel/build-all.sh
           ls -la out/Image out/modules/ | head -20
 
-      - name: Upload the kernel build logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: changxing60-kernel-5.4-logs
-          path: ${{ runner.temp }}/kernel-5.4-logs
-          if-no-files-found: ignore
 
       # Pack the kernel volume back to cache so the next run restores it
       # instead of rebuilding from scratch. Runs only when the kernel build
@@ -209,6 +240,7 @@ jobs:
       # 10 GB repo cache quota) must not fail the build, and neither must a
       # pack error: the volume cache is an optimisation, not a build input.
       - name: Pack the kernel build volume
+        id: pack-volume
         if: success()
         continue-on-error: true
         run: |
@@ -235,7 +267,7 @@ jobs:
 
       - name: Save the kernel build volume to cache
         if: success()
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/save@v6
         with:
           path: ci-work/kernel-volume.tar.zst
           key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
@@ -257,7 +289,7 @@ jobs:
           echo "staged $n modules"
 
       - name: Upload the kernel and modules
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-kernel
           # Single path: upload-artifact preserves the directory structure
@@ -271,22 +303,33 @@ jobs:
           if-no-files-found: error
 
       - name: Upload the static busybox
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-busybox
           path: work/busybox/ext/usr/bin/busybox
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always() && inputs.publish
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && inputs.publish }}
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-intermediates-kernel-${{ github.run_id }}
           path: |
             mu300/out/
             mu300/kernel/merge.log
             mu300/kernel/fragment-rejected.txt
+            !**/*.tar.gz
           if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload the kernel build logs
+        if: ${{ always() && (job.status != 'success' || steps.pack-volume.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: changxing60-kernel-5.4-logs
+          path: ${{ runner.temp }}/kernel-5.4-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   # ImmortalWrt rootfs (official rootfs tarball + changxing60 overlay +
   # patches). Downloads the kernel modules and busybox from the kernel job.
@@ -295,9 +338,8 @@ jobs:
     needs: [kernel]
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch mu300-linux at the pinned revision and apply the overlay
@@ -313,10 +355,26 @@ jobs:
       # run). Key is flavour + version; a version bump is a different
       # tarball, so no restore-keys fallback is needed.
       - name: Restore the cached rootfs tarball
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rootfs-cache
+        uses: actions/cache@v6
         with:
           path: mu300/openwrt/${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}-armsr-armv8-rootfs.tar.gz
           key: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+
+      - name: Verify cached rootfs tarball
+        if: steps.rootfs-cache.outputs.cache-hit == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        run: |
+          f="mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
+          if gzip -t "$f"; then
+            ls -lh "$f"
+          else
+            echo "::warning::cached rootfs tarball is corrupt; dropping it and the cache entry"
+            rm -f "$f"
+            gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+          fi
 
       - name: Install host tools
         run: |
@@ -331,18 +389,18 @@ jobs:
           sudo usermod -aG docker "$USER" || true
 
       - name: Download the kernel modules
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8
         with:
           name: changxing60-kernel
           path: kmods
 
       - name: Download the static busybox
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8
         with:
           name: changxing60-busybox
           path: work/busybox/ext/usr/bin
 
-      # download-artifact v4 drops the executable bit (all files land 644);
+      # download-artifact drops the executable bit (all files land 644);
       # build-rootfs.sh requires an executable busybox. Restore it here.
       - name: Restore the static busybox executable bit
         run: |
@@ -391,11 +449,20 @@ jobs:
           # build-rootfs.sh hard-gates eleven vendor files in
           # $CHANGXING60_INPUTS/firmware and copies them to /lib/firmware;
           # they live in inputs/firmware/ in this repo (see its README).
-          # Strip the placeholder files so only firmware ships.
+          # Strip the placeholder files so only firmware ships. SHA256SUMS
+      # stays: it is part of the firmware inputs, not a placeholder.
           mkdir -p work/inputs/firmware
           cp -a inputs/firmware/. work/inputs/firmware/
           rm -f work/inputs/firmware/.gitkeep work/inputs/firmware/README.md
           ls -la work/inputs/firmware/
+
+      - name: Restore cached ufi-tools plugin
+        uses: actions/cache@v6
+        with:
+          path: work/inputs/ufi-tools/plugin
+          key: ufi-plugin-${{ runner.os }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
+          restore-keys: |
+            ufi-plugin-${{ runner.os }}-
 
       - name: Build the ImmortalWrt rootfs
         run: |
@@ -411,25 +478,36 @@ jobs:
           # it to $GITHUB_WORKSPACE/out/ where the upload step expects it.
           # Run #12 failed here: ls $GITHUB_WORKSPACE/out/ did not exist.
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp openwrt/changxing60-immortalwrt-*.tar.gz "$GITHUB_WORKSPACE/out/"
+          set -- openwrt/changxing60-immortalwrt-*.tar.gz
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one rootfs tarball in openwrt/, found: $*"; exit 1; }
+          cp "$1" "$GITHUB_WORKSPACE/out/"
           ls -la "$GITHUB_WORKSPACE/out/"
 
+      - name: Drop cached rootfs tarball after failed build
+        if: failure() && steps.rootfs-cache.outputs.cache-hit == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        run: gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+
       - name: Upload the rootfs tarball
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-rootfs
           path: out/changxing60-immortalwrt-*.tar.gz
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always() && inputs.publish
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && inputs.publish }}
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-intermediates-rootfs-${{ github.run_id }}
           path: |
             out/
             mu300/openwrt/
+            !**/*.tar.gz
           if-no-files-found: ignore
+          retention-days: 7
 
   # Assemble and publish the openwrt-tools installer package. Downloads the
   # kernel, rootfs and busybox; the packager is changxing60/package.sh.
@@ -438,9 +516,8 @@ jobs:
     needs: [kernel, rootfs]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch mu300-linux at the pinned revision and apply the overlay
@@ -501,7 +578,7 @@ jobs:
           ls installer-bundle/
 
       - name: Download the kernel
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8
         with:
           name: changxing60-kernel
           path: kmods
@@ -518,18 +595,18 @@ jobs:
           ls kmods/ | head -5
 
       - name: Download the rootfs tarball
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8
         with:
           name: changxing60-rootfs
           path: out
 
       - name: Download the static busybox
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8
         with:
           name: changxing60-busybox
           path: work/busybox/ext/usr/bin
 
-      # download-artifact v4 drops the executable bit (all files land 644);
+      # download-artifact drops the executable bit (all files land 644);
       # the packager expects an executable busybox. Restore it here.
       - name: Restore the static busybox executable bit
         run: |
@@ -573,9 +650,11 @@ jobs:
           fi
           # The packager needs root for mke2fs/chown; it uses sudo itself
           # for those steps, so run it as the normal user here.
+          set -- out/changxing60-immortalwrt-*.tar.gz
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one rootfs tarball in out/, found: $*"; exit 1; }
           sh changxing60/package.sh \
             --kernel kmods/Image --modules kmods \
-            --rootfs out/changxing60-immortalwrt-*.tar.gz \
+            --rootfs "$1" \
             --busybox work/busybox/ext/usr/bin/busybox \
             --dumps dumps/changxing60-stock \
             --installer-bundle installer-bundle \
@@ -587,7 +666,7 @@ jobs:
 
       - name: Upload the finished package
         if: steps.dumps.outputs.present == 'true' && inputs.publish
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-package-${{ github.run_id }}
           path: |
@@ -598,11 +677,13 @@ jobs:
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always() && inputs.publish
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && inputs.publish }}
+        uses: actions/upload-artifact@v7
         with:
           name: changxing60-intermediates-package-${{ github.run_id }}
           path: |
             out/
             kmods/
+            !**/*.tar.gz
           if-no-files-found: ignore
+          retention-days: 7
