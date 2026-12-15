@@ -121,7 +121,7 @@ jobs:
           CHANGXING60_REQUIRE_NODE: '1'
           CHANGXING60_WORKFLOW: ${{ github.workspace }}/.github/workflows/build-changxing60-immortalwrt.yml
         run: |
-          for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh; do
+          for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh scripts/drop-cache.sh; do
             sh -n "$f" || { echo "sh -n failed: $f" >&2; exit 1; }
           done
           python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
@@ -173,10 +173,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
+          EXACT_KEY: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         run: |
-          echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping the matched cache entry if any and cold-building"
+          echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping the cache entry and cold-building"
           rm -f ci-work/kernel-volume.tar.zst
-          [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "${CACHE_KEY:-$EXACT_KEY}"
 
       - name: Unpack the kernel build volume
         id: unpack-volume
@@ -193,20 +194,28 @@ jobs:
             # Host zstd -t runs before anything is unpacked, so a corrupt
             # archive is rejected whole (and its cache entry dropped)
             # instead of half-extracted. An unpack failure after zstd -t
-            # passed is not proof the archive is bad (docker/apk/network/
-            # disk trouble is transient), so it only clears the volume
-            # and cold-builds, keeping the cache entry for the next run.
+            # passed drops the cache entry too, unless the exit code says
+            # the failure was transient container/apk/docker trouble, not
+            # the archive stream: exit 99 or 125 keeps the entry for the
+            # next run; any other failure means the archive is bad
+            # despite zstd -t, and keeping it would fail every later run.
             # pipefail (bash: alpine sh has none) keeps a zstd failure
             # mid-stream from being masked by the tar success.
             if ! zstd -t ci-work/kernel-volume.tar.zst; then
               echo "::warning::cached kernel volume is corrupt; clearing it, dropping the cache entry and cold-building"
               docker volume rm -f mu300-kernel || true
-              [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+              sh scripts/drop-cache.sh "$CACHE_KEY"
             elif docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
-              docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
+              docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol || true
               echo "restored=true" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::cached kernel volume failed to unpack after passing zstd -t; clearing it and cold-building, keeping the cache entry (the failure may be transient)"
+              rc=$?
+              if [ "$rc" -eq 99 ] || [ "$rc" -eq 125 ]; then
+                echo "::warning::cached kernel volume failed to unpack with transient exit $rc; clearing it and cold-building, keeping the cache entry"
+              else
+                echo "::warning::cached kernel volume failed to unpack after passing zstd -t (exit $rc); clearing it, dropping the cache entry and cold-building"
+                sh scripts/drop-cache.sh "$CACHE_KEY"
+              fi
               docker volume rm -f mu300-kernel || true
             fi
             rm -f ci-work/kernel-volume.tar.zst
@@ -234,7 +243,7 @@ jobs:
         run: |
           echo "::warning::static busybox cache restore failed; clearing the partial file and dropping the cache entry"
           rm -f work/busybox/ext/usr/bin/busybox
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Verify cached static busybox
         id: busybox-verify
@@ -248,7 +257,7 @@ jobs:
             exit 0
           fi
           echo "::warning::cached static busybox is not an executable statically linked ARM aarch64 ELF that runs; dropping the cache entry and rebuilding"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "$CACHE_KEY"
           exit 1
 
       - name: Build a static ARM64 busybox
@@ -324,7 +333,7 @@ jobs:
           CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
         run: |
           echo "::warning::kernel build failed on a restored cached volume; dropping cache entry $CACHE_KEY so the next run cold-builds"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop kernel volume cache entry $CACHE_KEY"
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       # Pack the kernel volume back to cache so the next run restores it
       # instead of rebuilding from scratch. Runs only when the kernel build
@@ -474,7 +483,7 @@ jobs:
         run: |
           echo "::warning::rootfs tarball cache restore failed; clearing the partial file and dropping the cache entry"
           rm -f "mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Verify cached rootfs tarball
         id: rootfs-verify
@@ -490,7 +499,7 @@ jobs:
             echo "::warning::cached rootfs tarball is corrupt; dropping it and the cache entry"
             rm -f "$f"
             echo "dropped=true" >> "$GITHUB_OUTPUT"
-            gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+            sh scripts/drop-cache.sh "$CACHE_KEY"
           fi
 
       - name: Install host tools
@@ -589,10 +598,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+          EXACT_KEY: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
         run: |
-          echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping the matched cache entry if any"
+          echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping the cache entry"
           rm -rf work/inputs/ufi-tools/plugin
-          [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "${CACHE_KEY:-$EXACT_KEY}"
 
       - name: Verify cached ufi-tools plugin
         id: ufi-verify
@@ -618,7 +628,7 @@ jobs:
           echo "::warning::cached ufi-tools plugin is not a clean checkout; dropping it and the cache entry"
           rm -rf "$plugin"
           echo "dropped=true" >> "$GITHUB_OUTPUT"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Build the ImmortalWrt rootfs
         id: build-rootfs
@@ -629,19 +639,34 @@ jobs:
           # tarball, verifies the usign signature, applies the fw4/wifi
           # patches, and layers the changxing60 overlay on top.
           MU300_FLAVOUR=immortalwrt CHANGXING60_REQUIRE_FIRMWARE_MANIFEST=1 CHANGXING60_INPUTS="$GITHUB_WORKSPACE/work/inputs" \
-            openwrt/build-rootfs.sh "$GITHUB_WORKSPACE/out/changxing60-immortalwrt-$MU300_WRT_VER-rootfs.tar.gz"
-          # build-rootfs.sh writes the tarball into mu300/openwrt/ (the
-          # /out Docker mount) and only uses $1 for its basename, so move
-          # it to $GITHUB_WORKSPACE/out/ where the upload step expects it.
-          # Run #12 failed here: ls $GITHUB_WORKSPACE/out/ did not exist.
+            openwrt/build-rootfs.sh "changxing60-immortalwrt-$MU300_WRT_VER-rootfs.tar.gz"
+          # OUT is a bare filename: build-rootfs.sh refuses a path and
+          # writes the tarball to openwrt/<bare name> (the /out Docker
+          # mount), so move it to $GITHUB_WORKSPACE/out/ where the
+          # upload step expects it.
           mkdir -p "$GITHUB_WORKSPACE/out"
-          set -- openwrt/changxing60-immortalwrt-*.tar.gz
-          [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one rootfs tarball in openwrt/, found: $*"; exit 1; }
-          cp "$1" "$GITHUB_WORKSPACE/out/"
+          mv "openwrt/changxing60-immortalwrt-$MU300_WRT_VER-rootfs.tar.gz" "$GITHUB_WORKSPACE/out/"
           ls -la "$GITHUB_WORKSPACE/out/"
 
-      - name: Save the rootfs tarball to cache
+      # Only cache a rootfs tarball that reads back whole: the save
+      # below runs always(), including after a failed build, and
+      # caching a truncated download would poison every later
+      # restore. tar -tzf reads the full gzip stream before saving.
+      - name: Verify rootfs tarball before saving to cache
+        id: rootfs-save-verify
         if: always() && (steps.rootfs-cache.outputs.cache-hit != 'true' || steps.rootfs-verify.outputs.dropped == 'true')
+        continue-on-error: true
+        run: |
+          f="mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
+          if [ -f "$f" ] && tar -tzf "$f" >/dev/null; then
+            echo "rootfs tarball $f reads back whole; saving to cache"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::rootfs tarball $f is missing or does not read back whole; not caching it"
+          fi
+
+      - name: Save the rootfs tarball to cache
+        if: always() && (steps.rootfs-cache.outputs.cache-hit != 'true' || steps.rootfs-verify.outputs.dropped == 'true') && steps.rootfs-save-verify.outputs.ok == 'true'
         uses: actions/cache/save@v6
         with:
           path: mu300/openwrt/${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}-armsr-armv8-rootfs.tar.gz
@@ -694,7 +719,7 @@ jobs:
           CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
         run: |
           echo "::warning::rootfs build failed with a cached tarball; dropping cache entry $CACHE_KEY so the next run re-downloads it"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop rootfs tarball cache entry $CACHE_KEY"
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       # Same poison-cache reasoning for the ufi-tools plugin: a failed
       # rootfs build on a restored plugin checkout drops that entry so
@@ -706,7 +731,7 @@ jobs:
           CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
         run: |
           echo "::warning::rootfs build failed with a cached ufi-tools plugin; dropping cache entry $CACHE_KEY so the next run re-clones it"
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || echo "::warning::failed to drop ufi-tools plugin cache entry $CACHE_KEY"
+          sh scripts/drop-cache.sh "$CACHE_KEY"
 
       - name: Upload the rootfs tarball
         uses: actions/upload-artifact@v7
