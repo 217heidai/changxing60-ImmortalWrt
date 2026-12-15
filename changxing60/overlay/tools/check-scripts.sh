@@ -253,9 +253,10 @@ check_views() {
         fi
     done < "$list"
     rm -f "$list"
-    if [ "$nviews" -eq 0 ]; then
-        fail=$((fail + 1)); echo "FAIL views (no .js under $dir)"
-    fi
+    # Zero views is valid: the changxing60 LuCI panels were deleted
+    # (ufi console only), and mu300's overlay/www tree may exist
+    # with no view JS in it. Run #74 failed on exactly that.
+    [ "$nviews" -gt 0 ] || echo "note: no LuCI view JS under $dir"
 }
 
 # The same pages, actually executed. The check above only knows the module names on its list; this runs
