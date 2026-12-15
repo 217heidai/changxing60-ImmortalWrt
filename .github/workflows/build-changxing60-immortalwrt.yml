@@ -22,6 +22,11 @@ name: Build changxing60-ImmortalWrt package
 # Packager: the package job runs changxing60/package.sh (see
 # changxing60/README.md, "Packager"). The kernel and rootfs jobs run
 # independently of it.
+#
+# Actions are pinned to movable major-version tags deliberately, not
+# to commit SHAs: fixes within a major version are picked up without
+# a bump commit here. The kernel-volume and busybox cache keys hash
+# this workflow file, so any edit to it invalidates those caches.
 
 on:
   workflow_dispatch:
@@ -33,11 +38,11 @@ on:
 
 permissions:
   contents: read
-  actions: write # gh cache delete (dropping corrupt cache entries) needs write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 env:
   TZ: CST-8
@@ -53,6 +58,9 @@ jobs:
   kernel:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # gh cache delete (dropping corrupt cache entries) needs write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,10 +70,38 @@ jobs:
         run: |
           D=dumps/changxing60-stock
           ok=1
-          [ -f "$D/boot_a.img" ] || [ -f "$D/boot_a.bin" ] || ok=
-          [ -f "$D/misc-head.bin" ] || [ -f "$D/misc.bin" ] || ok=
+          # Size-check, not just presence: a truncated dump would only
+          # fail hours later in the package job. boot_a.img/boot_a.bin
+          # must be exactly 67108864 bytes (64 MiB); misc.bin at least
+          # 4096 (only the first 4096 are used) and misc-head.bin
+          # exactly 4096. When both spellings exist they must agree.
+          for f in boot_a.img boot_a.bin; do
+            if [ -f "$D/$f" ]; then
+              sz=$(stat -c%s "$D/$f")
+              [ "$sz" -eq 67108864 ] || { echo "::error::$D/$f is $sz bytes, expected exactly 67108864 (64 MiB)"; ok=; }
+            fi
+          done
+          if [ -f "$D/boot_a.img" ] && [ -f "$D/boot_a.bin" ]; then
+            cmp "$D/boot_a.img" "$D/boot_a.bin" || { echo "::error::$D/boot_a.img and $D/boot_a.bin differ"; ok=; }
+          elif [ ! -f "$D/boot_a.img" ] && [ ! -f "$D/boot_a.bin" ]; then
+            echo "::error::Missing $D/boot_a.img (or boot_a.bin), expected exactly 67108864 bytes (64 MiB)"
+            ok=
+          fi
+          if [ -f "$D/misc.bin" ]; then
+            sz=$(stat -c%s "$D/misc.bin")
+            [ "$sz" -ge 4096 ] || { echo "::error::$D/misc.bin is $sz bytes, expected at least 4096"; ok=; }
+          fi
+          if [ -f "$D/misc-head.bin" ]; then
+            sz=$(stat -c%s "$D/misc-head.bin")
+            [ "$sz" -eq 4096 ] || { echo "::error::$D/misc-head.bin is $sz bytes, expected exactly 4096"; ok=; }
+          fi
+          if [ -f "$D/misc.bin" ] && [ -f "$D/misc-head.bin" ]; then
+            cmp -n 4096 "$D/misc.bin" "$D/misc-head.bin" || { echo "::error::first 4096 bytes of $D/misc.bin differ from $D/misc-head.bin"; ok=; }
+          elif [ ! -f "$D/misc.bin" ] && [ ! -f "$D/misc-head.bin" ]; then
+            echo "::error::Missing $D/misc-head.bin (or misc.bin), expected exactly 4096 bytes (misc.bin at least 4096)"
+            ok=
+          fi
           if [ -z "$ok" ]; then
-            echo "::error::Missing stock dumps in $D (need boot_a.img or boot_a.bin, and misc-head.bin or misc.bin)"
             ls -la "$D" || true
             exit 1
           fi
@@ -89,6 +125,7 @@ jobs:
           for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh; do
             sh -n "$f" || { echo "sh -n failed: $f" >&2; exit 1; }
           done
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
           bash mu300/tools/check-scripts.sh
 
       - name: Install host tools
@@ -96,7 +133,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y make bc bison flex libssl-dev libelf-dev dwarves \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio lz4 e2fsprogs \
-            binutils python3 gzip tar xz-utils
+            binutils python3 gzip tar xz-utils file zstd
           # Do NOT install docker.io: the runner already ships Docker, and
           # docker.io's containerd.io conflicts with the runner's
           # pre-installed containerd (run #1 failed on this, exit 100).
@@ -127,9 +164,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
           restore-keys: |
-            kernel-volume-v2-${{ runner.os }}-
+            kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-
         continue-on-error: true
 
       - name: Unpack the kernel build volume
@@ -143,16 +180,22 @@ jobs:
             # left the same bad entry to be restored (restore-keys) and
             # fail every later run. Clear the half-unpacked volume and
             # cold-build instead; the pack step re-caches a good archive.
-            # zstd -t runs before anything is unpacked, so a corrupt
-            # archive is rejected whole instead of half-extracted, and
+            # Host zstd -t runs before anything is unpacked, so a corrupt
+            # archive is rejected whole (and its cache entry dropped)
+            # instead of half-extracted. An unpack failure after zstd -t
+            # passed may be transient (Docker/tar), so that path clears
+            # the volume but keeps the cache entry for the next run.
             # pipefail (bash: alpine sh has none) keeps a zstd failure
             # mid-stream from being masked by the tar success.
-            if docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && zstd -t /backup/kernel-volume.tar.zst && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
+            if ! zstd -t ci-work/kernel-volume.tar.zst; then
+              echo "::warning::cached kernel volume is corrupt; clearing it, dropping the cache entry and cold-building"
+              docker volume rm -f mu300-kernel || true
+              [ -n "$CACHE_KEY" ] && gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
+            elif docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
               docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
             else
-              echo "::warning::cached kernel volume is corrupt; clearing it and cold-building"
+              echo "::warning::cached kernel volume failed to unpack after passing zstd -t; clearing it and cold-building, keeping the cache entry"
               docker volume rm -f mu300-kernel || true
-              [ -n "$CACHE_KEY" ] && gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
             fi
             rm -f ci-work/kernel-volume.tar.zst
           else
@@ -165,10 +208,15 @@ jobs:
       # all live in this workflow file, so any change to them invalidates it.
       - name: Restore the cached static busybox
         id: busybox-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: work/busybox/ext/usr/bin/busybox
-          key: busybox-${{ runner.os }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+        continue-on-error: true
+
+      - name: Clear half-restored cached static busybox
+        if: steps.busybox-cache.outcome == 'failure'
+        run: rm -f work/busybox/ext/usr/bin/busybox
 
       - name: Verify cached static busybox
         id: busybox-verify
@@ -176,13 +224,13 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: busybox-${{ runner.os }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+          CACHE_KEY: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
         run: |
-          if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64'; then
+          if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64' && file -b work/busybox/ext/usr/bin/busybox | grep -q 'statically linked' && work/busybox/ext/usr/bin/busybox true; then
             exit 0
           fi
-          echo "::warning::cached static busybox is not an executable ARM aarch64 ELF; dropping the cache entry and rebuilding"
-          gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+          echo "::warning::cached static busybox is not an executable statically linked ARM aarch64 ELF that runs; dropping the cache entry and rebuilding"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
           exit 1
 
       - name: Build a static ARM64 busybox
@@ -216,6 +264,16 @@ jobs:
           test -x work/busybox/ext/usr/bin/busybox
           file work/busybox/ext/usr/bin/busybox
           file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64'
+          file -b work/busybox/ext/usr/bin/busybox | grep -q 'statically linked'
+          work/busybox/ext/usr/bin/busybox true
+
+      - name: Save the static busybox to cache
+        if: steps.busybox-cache.outputs.cache-hit != 'true' || steps.busybox-verify.outcome == 'failure'
+        uses: actions/cache/save@v6
+        with:
+          path: work/busybox/ext/usr/bin/busybox
+          key: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+        continue-on-error: true
 
       - name: Build the vendor 5.4 kernel
         env:
@@ -270,7 +328,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ci-work/kernel-volume.tar.zst
-          key: kernel-volume-v2-${{ runner.os }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          key: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
         continue-on-error: true
 
       - name: Remove the packed volume archive
@@ -301,6 +359,8 @@ jobs:
           # kmods/Image, so it is redundant here.
           path: kmods
           if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Upload the static busybox
         uses: actions/upload-artifact@v7
@@ -308,6 +368,8 @@ jobs:
           name: changxing60-busybox
           path: work/busybox/ext/usr/bin/busybox
           if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Upload intermediate build outputs
         if: ${{ !cancelled() && inputs.publish }}
@@ -320,7 +382,9 @@ jobs:
             mu300/kernel/fragment-rejected.txt
             !**/*.tar.gz
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
+        continue-on-error: true
 
       - name: Upload the kernel build logs
         if: ${{ always() && (job.status != 'success' || steps.pack-volume.outcome == 'failure') }}
@@ -329,7 +393,9 @@ jobs:
           name: changxing60-kernel-5.4-logs
           path: ${{ runner.temp }}/kernel-5.4-logs
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
+        continue-on-error: true
 
   # ImmortalWrt rootfs (official rootfs tarball + changxing60 overlay +
   # patches). Downloads the kernel modules and busybox from the kernel job.
@@ -337,6 +403,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: [kernel]
     timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write # gh cache delete (dropping corrupt cache entries) needs write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -356,16 +425,22 @@ jobs:
       # tarball, so no restore-keys fallback is needed.
       - name: Restore the cached rootfs tarball
         id: rootfs-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: mu300/openwrt/${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}-armsr-armv8-rootfs.tar.gz
-          key: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+          key: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        continue-on-error: true
+
+      - name: Clear half-restored cached rootfs tarball
+        if: steps.rootfs-cache.outcome == 'failure'
+        run: rm -f "mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
 
       - name: Verify cached rootfs tarball
+        id: rootfs-verify
         if: steps.rootfs-cache.outputs.cache-hit == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
         run: |
           f="mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
           if gzip -t "$f"; then
@@ -373,7 +448,8 @@ jobs:
           else
             echo "::warning::cached rootfs tarball is corrupt; dropping it and the cache entry"
             rm -f "$f"
-            gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+            echo "dropped=true" >> "$GITHUB_OUTPUT"
+            gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
           fi
 
       - name: Install host tools
@@ -457,14 +533,39 @@ jobs:
           ls -la work/inputs/firmware/
 
       - name: Restore cached ufi-tools plugin
-        uses: actions/cache@v6
+        id: ufi-cache
+        uses: actions/cache/restore@v6
         with:
           path: work/inputs/ufi-tools/plugin
-          key: ufi-plugin-${{ runner.os }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
+          key: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
           restore-keys: |
-            ufi-plugin-${{ runner.os }}-
+            ufi-plugin-${{ runner.os }}-${{ runner.arch }}-
+        continue-on-error: true
+
+      - name: Clear half-restored cached ufi-tools plugin
+        if: steps.ufi-cache.outcome == 'failure'
+        run: rm -rf work/inputs/ufi-tools/plugin
+
+      - name: Verify cached ufi-tools plugin
+        id: ufi-verify
+        if: steps.ufi-cache.outputs.cache-matched-key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+        run: |
+          UFI_REV=$(sed -n 's/^UFI_REV=//p' changxing60/overlay/openwrt/build-rootfs.sh)
+          plugin=work/inputs/ufi-tools/plugin
+          if [ -n "$UFI_REV" ] && [ -d "$plugin/.git" ] && [ "$(git -C "$plugin" rev-parse HEAD 2>/dev/null)" = "$UFI_REV" ] && [ -z "$(git -C "$plugin" status --porcelain | grep -v '^?? vroot/target/')" ]; then
+            echo "cached ufi-tools plugin at $UFI_REV"
+            exit 0
+          fi
+          echo "::warning::cached ufi-tools plugin is not a clean checkout of $UFI_REV; dropping it and the cache entry"
+          rm -rf "$plugin"
+          echo "dropped=true" >> "$GITHUB_OUTPUT"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
 
       - name: Build the ImmortalWrt rootfs
+        id: build-rootfs
         run: |
           cd mu300
           # The overlay's build-rootfs.sh defaults to ImmortalWrt 25.12.2
@@ -483,12 +584,29 @@ jobs:
           cp "$1" "$GITHUB_WORKSPACE/out/"
           ls -la "$GITHUB_WORKSPACE/out/"
 
+      - name: Save the rootfs tarball to cache
+        if: steps.rootfs-cache.outputs.cache-hit != 'true' || steps.rootfs-verify.outputs.dropped == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: mu300/openwrt/${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}-armsr-armv8-rootfs.tar.gz
+          key: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        continue-on-error: true
+
+      - name: Save the ufi-tools plugin to cache
+        if: steps.ufi-cache.outputs.cache-hit != 'true' || steps.ufi-verify.outputs.dropped == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: work/inputs/ufi-tools/plugin
+          key: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
+        continue-on-error: true
+
       - name: Drop cached rootfs tarball after failed build
-        if: failure() && steps.rootfs-cache.outputs.cache-hit == 'true'
+        if: steps.build-rootfs.outcome == 'failure' && steps.rootfs-cache.outputs.cache-hit == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
-        run: gh cache delete "$CACHE_KEY" --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" || true
+          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --json id,key --jq ".[] | select(.key == \"$CACHE_KEY\") | .id" | while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true; done || true
 
       - name: Upload the rootfs tarball
         uses: actions/upload-artifact@v7
@@ -496,6 +614,8 @@ jobs:
           name: changxing60-rootfs
           path: out/changxing60-immortalwrt-*.tar.gz
           if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Upload intermediate build outputs
         if: ${{ !cancelled() && inputs.publish }}
@@ -507,7 +627,9 @@ jobs:
             mu300/openwrt/
             !**/*.tar.gz
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
+        continue-on-error: true
 
   # Assemble and publish the openwrt-tools installer package. Downloads the
   # kernel, rootfs and busybox; the packager is changxing60/package.sh.
@@ -515,6 +637,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: [kernel, rootfs]
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -620,20 +744,28 @@ jobs:
           # Accept the raw phone-backup files and derive what the packager
           # needs: boot_a.img is boot_a.bin renamed; misc-head.bin is the
           # first 4096 bytes of misc.bin (bootloader_control at 0x800).
-          if [ ! -f "$D/boot_a.img" ] && [ -f "$D/boot_a.bin" ]; then
-            cp "$D/boot_a.bin" "$D/boot_a.img"
+          # Always re-derive when the raw file exists, so a stale derived
+          # file cannot mask a replaced raw dump; present only on the
+          # exact sizes (boot 67108864, misc-head 4096).
+          if [ -f "$D/boot_a.bin" ]; then
+            cp -f "$D/boot_a.bin" "$D/boot_a.img"
           fi
-          if [ ! -f "$D/misc-head.bin" ] && [ -f "$D/misc.bin" ]; then
+          if [ -f "$D/misc.bin" ]; then
             dd if="$D/misc.bin" of="$D/misc-head.bin" bs=4096 count=1 status=none
           fi
-          if [ -f "$D/boot_a.img" ] && [ -f "$D/misc-head.bin" ]; then
+          boot_sz=0
+          if [ -f "$D/boot_a.img" ]; then boot_sz=$(stat -c%s "$D/boot_a.img"); fi
+          misc_sz=0
+          if [ -f "$D/misc-head.bin" ]; then misc_sz=$(stat -c%s "$D/misc-head.bin"); fi
+          if [ "$boot_sz" -eq 67108864 ] && [ "$misc_sz" -eq 4096 ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
             ls -la "$D/"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::error::Missing stock dumps. Add to this repo and re-run:"
-            echo "::error::  dumps/changxing60-stock/boot_a.bin (64 MiB stock boot from the phone backup)"
-            echo "::error::  dumps/changxing60-stock/misc.bin (stock misc partition from the phone backup)"
+            echo "::error::Missing or wrong-size stock dumps in $D (boot_a.img is $boot_sz bytes, expected exactly 67108864; misc-head.bin is $misc_sz bytes, expected exactly 4096). Add to this repo and re-run:"
+            echo "::error::  dumps/changxing60-stock/boot_a.bin (exactly 67108864 bytes, 64 MiB stock boot from the phone backup)"
+            echo "::error::  dumps/changxing60-stock/misc.bin (at least 4096 bytes, stock misc partition from the phone backup; first 4096 used)"
+            ls -la "$D" || true
             exit 1
           fi
 
@@ -664,6 +796,13 @@ jobs:
             --out out/releases
           ls -la out/releases/
 
+      - name: Check exactly one package zip
+        if: steps.dumps.outputs.present == 'true' && inputs.publish
+        run: |
+          set -- out/releases/*/changxing60-*.zip
+          [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one package zip in out/releases/, found: $*"; exit 1; }
+          ls -lh "$1"
+
       - name: Upload the finished package
         if: steps.dumps.outputs.present == 'true' && inputs.publish
         uses: actions/upload-artifact@v7
@@ -675,6 +814,8 @@ jobs:
             out/releases/*/changxing60-*.json
             out/releases/*/BUILD-RUN.json
           if-no-files-found: error
+          overwrite: true
+          retention-days: 30
 
       - name: Upload intermediate build outputs
         if: ${{ !cancelled() && inputs.publish }}
@@ -686,4 +827,6 @@ jobs:
             kmods/
             !**/*.tar.gz
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
+        continue-on-error: true
