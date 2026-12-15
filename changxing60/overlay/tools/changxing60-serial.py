@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run shell commands on the changxing60 over its USB CDC-ACM console (ttyGS0 getty).
-usage: CHANGXING60_PASS=... changxing60-serial.py [--user U --password P] 'command; command'   (stdlib only)"""
+usage: CHANGXING60_PASS=... changxing60-serial.py [--user U] 'command; command'   (stdlib only; password via env, not argv)"""
 import argparse, glob, os, select, sys, termios, time, tty
 
 def open_port():
@@ -42,7 +42,7 @@ def main():
     out = read_until(fd, [b'login:', b'$ ', b'# '], 10)
     if b'login:' in out:
         if not a.password:
-            sys.exit('login required: set CHANGXING60_PASS or pass --password (no default password)')
+            sys.exit('login required: set CHANGXING60_PASS (no default password)')
         os.write(fd, a.user.encode() + b'\r')
         read_until(fd, [b'assword:'], 10)
         os.write(fd, a.password.encode() + b'\r')

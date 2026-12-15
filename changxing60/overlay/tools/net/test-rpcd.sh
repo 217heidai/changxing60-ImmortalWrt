@@ -16,7 +16,7 @@
 #     reported as the backend's error with a detail;
 #   * fast selects --fast --json (proven from what the stub was handed, not from the reply).
 #
-# Two stages, mirroring tools/sms/test-rpcd.sh:
+# Two stages:
 #   1. the harness -- one method call at a time, the exact value it returns (rpcd-harness-net.uc);
 #   2. the real thing -- the plugin installed where rpcd reads it, a real ubusd + rpcd, calls over
 #      ubus exactly as the page's rpc.declare sends them (rpcd-ubus-check.sh, root in the image).
@@ -35,7 +35,7 @@ for f in \
 	"$ROOT/tools/net/fake-net-status" \
 	"$ROOT/tools/net/rpcd-harness-net.uc" \
 	"$ROOT/tools/net/rpcd-ubus-check.sh" \
-	"$ROOT/tools/sms/rpcd-harness.uc"; do
+	"$ROOT/tools/net/rpcd-harness.uc"; do
 	[ -e "$f" ] || { echo "missing $f" >&2; exit 2; }
 done
 

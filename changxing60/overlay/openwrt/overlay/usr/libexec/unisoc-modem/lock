@@ -15,6 +15,11 @@
 #                                           collector writes here; resolve
 #                                           it from changxing60-net-status,
 #                                           the SPENGMD serving-cell read)
+# timeout(1) is not in OpenWrt's busybox; it comes from the static busybox.
+# Without a bound, a hung net-status / lock.real hangs the plugin call (and
+# the apply lock it may hold) forever. Missing timeout must not skip work.
+export PATH="$PATH:/opt/changxing60/busybox-bin"
+if command -v timeout >/dev/null 2>&1; then TO30="timeout 30"; TO240="timeout 240"; else TO30=; TO240=; fi
 case "${1:-} ${2:-}" in
     "apply reset") exec /usr/libexec/unisoc-modem/lock.real reset ;;
     "apply vonr"|"apply volte")
@@ -22,7 +27,7 @@ case "${1:-} ${2:-}" in
         exit 1 ;;
     "apply cell")
         if [ "${3:-}" = auto ]; then
-            snap=$(/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null) || snap=
+            snap=$($TO30 /opt/changxing60/bin/changxing60-net-status --json 2>/dev/null) || snap=
             # jsonfilter (libubox), not jfilter: that is a lib.sh shell
             # function this wrapper never sources, so it never existed here.
             # A null/absent serving cell extracts as empty; anything that is
@@ -53,19 +58,34 @@ case "${1:-} ${2:-}" in
                 # diagnostic line merged into it breaks the parse of
                 # an otherwise good answer.
                 tried=1
-                last_out=$(/usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
+                # 240 s: lock.real may wait out another apply (180 s) and
+                # the radio lock (120 s); the bound is for a true hang.
+                last_out=$($TO240 /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
                 last_rc=$?
                 if [ "$last_rc" = 0 ]; then
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"
                     exit 0
                 fi
-                # A failed NR attempt may have half-applied (freq set,
-                # mode refused): reset before the LTE attempt, or the
+                # Reset only when the NR attempt may have half-applied.
+                # An explicit refusal (modem said ERROR to the single
+                # SPFORCEFRQ write, or a pre-write refusal) applied
+                # nothing, and an unconditional reset there cleared the
+                # user's existing band/mode/cell locks for no reason.
+                # Unknown failures (timeout, silence, no JSON) may have
+                # landed the write: reset before the LTE attempt, or the
                 # LTE lock ships on top of a half NR lock. If the reset
-                # itself fails, do not layer LTE over it either.
-                if [ "$rat" = nr ] &&
-                   ! /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
-                    break
+                # itself fails, say so and do not layer LTE over it.
+                if [ "$rat" = nr ]; then
+                    case $last_out in
+                        *'"The modem refused a write"'*|*'"The saved locks could not be cleared"'*|*'"No serving cell to lock to"'*)
+                            ;;
+                        *)
+                            if ! $TO240 /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
+                                printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
+                                exit 1
+                            fi
+                            ;;
+                    esac
                 fi
             done
             if [ -n "$tried" ]; then

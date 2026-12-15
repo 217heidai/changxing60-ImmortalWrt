@@ -33,13 +33,29 @@ ROOT="$(cd "$here/.." && pwd)"
 
 pass=0
 fail=0
+skipped=0
 
 # Interpreter for a file, from its shebang: the first word, and for `env X` the word after it. Returns
 # non-zero (and prints nothing) when there is no shebang to go on.
 interp() {
     head -c 2 "$1" 2>/dev/null | grep -q '#!' || return 1
     set -- $(head -n1 "$1" 2>/dev/null | sed 's/^#!//')
-    case ${1:-} in */env|env) shift ;; esac
+    case ${1:-} in */env|env)
+        shift
+        # env options and VAR=val assignments precede the interpreter:
+        # "#!/usr/bin/env -S python3 -u", "#!/usr/bin/env FOO=bar sh".
+        # Taking the next word blindly named "-S"/"FOO=bar" the
+        # interpreter and failed a valid script as unknown.
+        while [ $# -gt 0 ]; do
+            case $1 in
+                -u|-C|--unset|--chdir) shift 2 ;;
+                -*) shift ;;
+                *=*) shift ;;
+                *) break ;;
+            esac
+        done
+        ;;
+    esac
     # busybox is a multicall binary: "#!/bin/busybox sh" (boot/init) names
     # sh, not busybox -- taking the first word skipped it silently.
     case ${1:-} in */busybox|busybox) shift ;; esac
@@ -59,11 +75,14 @@ check() {
         python3|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
         # rc.common scripts are sh fragments behind a wrapper
         rc.common|*rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
-        # Allowlisted, counted, not parsed: no host parser for nft/ucode on
-        # the runner, and the one node script is the view-check harness
-        # itself. Anything else unknown FAILS -- silently skipping it is
-        # how boot/init (busybox sh) and boot/e5-gpt (ucode) went unchecked.
-        nft|ucode|node) pass=$((pass + 1)); return 0 ;;
+        # Allowlisted, not parsed: no host parser for nft/ucode on the
+        # runner, and the one node script is the view-check harness
+        # itself. ucode is counted as skipped, never as passed: crediting
+        # it as a pass hid that boot/e5-gpt is checked by nothing.
+        # Anything else unknown FAILS -- silently skipping it is how
+        # boot/init (busybox sh) went unchecked.
+        ucode) skipped=$((skipped + 1)); return 0 ;;
+        nft|node) pass=$((pass + 1)); return 0 ;;
         *) fail=$((fail + 1)); echo "FAIL $rel"; echo "       unknown interpreter: $i"; return 0 ;;
     esac
     if [ "$st" -eq 0 ] && [ -z "$out" ]; then
@@ -211,13 +230,18 @@ check_views_runtime() {
 
 # The CI workflow's inline run: blocks are scripts too, and nothing else
 # parse-checks them: a quoting slip there fails a job hours in (or, in a
-# cleanup step, never visibly). Extract every run: block (block scalar
-# or one-liner), neutralise ${{ }} expressions, and bash -n each -- the
-# runner's default shell. Located relative to ROOT in both layouts
-# (mu300 tree in CI, overlay source in this repo), or named outright by
-# CHANGXING60_WORKFLOW, in which case a missing file is a failure.
+# cleanup step, never visibly). Extract every step's run: value with a
+# real YAML parser, neutralise ${{ }} expressions, and bash -n each --
+# the runner's default shell. The old line-regex extractor missed
+# quoted one-liners (the quotes hid the syntax error), folded (>) and
+# indent-indicator (|2) block scalars, and re-extracted a "run:" line
+# inside another block scalar as a second, bogus script. Located
+# relative to ROOT in both layouts (mu300 tree in CI, overlay source in
+# this repo), or named outright by CHANGXING60_WORKFLOW, in which case a
+# missing file is a failure. Needs PyYAML; absent, this fails loudly
+# rather than passing unchecked (CI installs python3-yaml first).
 check_workflow() {
-    local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st
+    local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
         for cand in "$ROOT/../.github/workflows/build-changxing60-immortalwrt.yml" \
                     "$ROOT/../../.github/workflows/build-changxing60-immortalwrt.yml"; do
@@ -229,37 +253,57 @@ check_workflow() {
         fail=$((fail + 1)); echo "FAIL workflow (not found: $wf)"; return
     fi
     tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL workflow (mktemp)"; return; }
-    n=$(python3 - "$wf" "$tmp" <<'PYEOF'
+    n=$(python3 - "$wf" "$tmp" <<'PYEOF' 2>&1
 import re, sys
 from pathlib import Path
-lines = Path(sys.argv[1]).read_text().splitlines()
-out, i, n = Path(sys.argv[2]), 0, 0
-while i < len(lines):
-    m = re.match(r'^(\s*)(?:-\s+)?run:\s*(.*)$', lines[i])
-    if not m:
-        i += 1
-        continue
-    indent, val, start = len(m.group(1)), m.group(2).strip(), i + 1
-    i += 1
-    if val in ('|', '>', '|-', '>-', '|+', '>+'):
-        block = []
-        while i < len(lines):
-            ln = lines[i]
-            if ln.strip() and len(ln) - len(ln.lstrip()) <= indent:
-                break
-            block.append(ln)
-            i += 1
-        ind = min((len(l) - len(l.lstrip()) for l in block if l.strip()), default=0)
-        script = '\n'.join(l[ind:] if l.strip() else '' for l in block)
-    else:
-        script = val
-    script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', script)
-    (out / ('%d.sh' % start)).write_text(script + '\n')
-    n += 1
+try:
+    import yaml
+except ImportError:
+    sys.exit('PyYAML not available (install python3-yaml); workflow run: blocks unchecked')
+try:
+    doc = yaml.compose(Path(sys.argv[1]).read_text())
+except yaml.YAMLError as e:
+    sys.exit('workflow YAML does not parse: %s' % e)
+out, n = Path(sys.argv[2]), 0
+
+def get(node, key):
+    if isinstance(node, yaml.MappingNode):
+        for k, v in node.value:
+            if isinstance(k, yaml.ScalarNode) and k.value == key:
+                return v
+    return None
+
+# Only jobs.<job>.steps[].run is a script: a run: key anywhere else
+# (an action input, a line inside a block scalar) is data, and the
+# parser has already resolved one-liner, quoted, folded and literal
+# forms to the exact string the runner will execute.
+jobs = get(doc, 'jobs')
+if isinstance(jobs, yaml.MappingNode):
+    for _job, job in jobs.value:
+        steps = get(job, 'steps')
+        if not isinstance(steps, yaml.SequenceNode):
+            continue
+        for step in steps.value:
+            shell = get(step, 'shell')
+            if isinstance(shell, yaml.ScalarNode) and shell.value not in ('bash', 'sh'):
+                continue
+            if not isinstance(step, yaml.MappingNode):
+                continue
+            for k, v in step.value:
+                if (isinstance(k, yaml.ScalarNode) and k.value == 'run'
+                        and isinstance(v, yaml.ScalarNode)):
+                    script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', v.value, flags=re.S)
+                    (out / ('%d_%d.sh' % (n, v.start_mark.line + 1))).write_text(script + '\n')
+                    n += 1
 print(n)
 PYEOF
-) || n=
-    if [ -z "$n" ] || [ "$n" -eq 0 ]; then
+)
+    case $n in ''|*[!0-9]*)
+        fail=$((fail + 1)); echo "FAIL workflow (extraction failed for $wf)"
+        printf '%s\n' "$n" | sed 's/^/       /'
+        rm -rf "$tmp"; return ;;
+    esac
+    if [ "$n" -eq 0 ]; then
         fail=$((fail + 1)); echo "FAIL workflow (no run: blocks extracted from $wf)"
         rm -rf "$tmp"; return
     fi
@@ -268,8 +312,9 @@ PYEOF
         if [ "$st" -eq 0 ] && [ -z "$out" ]; then
             pass=$((pass + 1))
         else
+            base=$(basename "$f" .sh)
             fail=$((fail + 1))
-            echo "FAIL workflow run: block at line $(basename "$f" .sh) of $wf"
+            echo "FAIL workflow run: block at line ${base##*_} of $wf"
             [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/       /'
         fi
     done
@@ -298,7 +343,7 @@ check_views_runtime
 check_workflow
 
 echo
-echo "$pass passed, $fail failed"
+echo "$pass passed, $fail failed, $skipped skipped (ucode: no host parser)"
 # Zero checked is not a pass: it means ROOT is not the tree this script
 # thinks it is, which is exactly the false green CI must not ship on.
 [ "$pass" -gt 0 ] || { echo "FAIL: no scripts were checked (ROOT=$ROOT)"; exit 1; }

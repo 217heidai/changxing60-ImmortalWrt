@@ -23,7 +23,7 @@ import * as fs from 'fs';
 import { popen } from 'fs';
 
 const REPO = '/repo';
-const HARNESS = REPO + '/tools/sms/rpcd-harness.uc';
+const HARNESS = REPO + '/tools/net/rpcd-harness.uc';
 const PLUGIN = REPO + '/openwrt/overlay/usr/share/rpcd/ucode/changxing60net.uc';
 const STUB = '/work/bin/changxing60-net-status';
 // the reply files the stub serves, one per case, written by this test as it goes

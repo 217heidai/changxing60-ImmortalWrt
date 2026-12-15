@@ -481,28 +481,67 @@ static void sig_parse(char *buf)
 	const char *srv = strstr(buf, "\"serving\"");
 	const char *sig = strstr(buf, "\"sig\":");
 	if (!srv) return;
+	/* Pick ONE serving object first -- NR when it is non-null, else LTE --
+	 * and read every field from that object only. First-match over the
+	 * whole serving block mixed the two in NSA (LTE band/pci/rsrp with
+	 * NR arfcn/bw), since net-status prints lte before nr. */
+	const char *lte = strstr(srv, "\"lte\":");
+	const char *nr = strstr(srv, "\"nr\":");
+	if (sig) {
+		if (lte && lte > sig) lte = NULL;
+		if (nr && nr > sig) nr = NULL;
+	}
+	const char *cell = NULL, *cell_end = sig;
+	if (nr) {
+		const char *p = nr + 5;
+		while (*p == ' ' || *p == '\t') p++;
+		if (*p == '{') cell = nr;
+	}
+	if (!cell && lte) {
+		const char *p = lte + 6;
+		while (*p == ' ' || *p == '\t') p++;
+		if (*p == '{') { cell = lte; if (nr && nr > lte) cell_end = nr; }
+	}
+	if (!cell) return;
+	/* no stale fields from the other RAT / an earlier snapshot */
+	sig_rsrp = sig_rsrq = sig_sinr = 0;
+	sig_band = sig_pci = sig_arfcn = sig_bw = 0;
+	sig_mcs_ul = sig_mcs_dl = -1;
+	sig_bler_ul = sig_bler_dl = -1;
+	snprintf(sig_gnb, sizeof sig_gnb, "-");
+	snprintf(sig_cid, sizeof sig_cid, "-");
 	double v;
-	if (json_num_in(srv, sig, "rsrp", &v)) { sig_rsrp = v; sig_ok = 1; }
-	if (json_num_in(srv, sig, "rsrq", &v)) sig_rsrq = v;
-	if (json_num_in(srv, sig, "sinr", &v)) sig_sinr = v;
-	if (json_num_in(srv, sig, "band", &v)) sig_band = (int)v;
-	if (json_num_in(srv, sig, "pci", &v)) sig_pci = (int)v;
+	if (json_num_in(cell, cell_end, "rsrp", &v)) { sig_rsrp = v; sig_ok = 1; }
+	if (json_num_in(cell, cell_end, "rsrq", &v)) sig_rsrq = v;
+	if (json_num_in(cell, cell_end, "sinr", &v)) sig_sinr = v;
+	if (json_num_in(cell, cell_end, "band", &v)) sig_band = (int)v;
+	if (json_num_in(cell, cell_end, "pci", &v)) sig_pci = (int)v;
 	const char *ops = strstr(buf, "\"ops\"");
 	if (ops) {
 		json_str_in(ops, sig, "plmn", sig_plmn, sizeof sig_plmn);
 		if (json_num_in(ops, sig, "act", &v)) sig_act = (int)v;
 	}
-	/* serving.lte: earfcn + bw; serving.nr: arfcn + bw_mhz (net-status --json) */
-	if (json_num_in(srv, sig, "arfcn", &v) || json_num_in(srv, sig, "earfcn", &v)) sig_arfcn = (int)v;
-	if (json_num_in(srv, sig, "bw_mhz", &v) || json_num_in(srv, sig, "bw", &v)) sig_bw = (int)v;
-	if (json_num_in(srv, sig, "ul_mcs", &v)) sig_mcs_ul = (int)v;
-	if (json_num_in(srv, sig, "dl_mcs", &v)) sig_mcs_dl = (int)v;
-	json_str_in(srv, sig, "gnb", sig_gnb, sizeof sig_gnb);
-	json_str_in(srv, sig, "cid", sig_cid, sizeof sig_cid);
+	/* serving.lte: earfcn + bw ("10M", CA "10M+20M" -- a string, so the
+	 * numeric read gave atof("\"10M\"") = 0); serving.nr: arfcn + bw_mhz */
+	if (json_num_in(cell, cell_end, "arfcn", &v) || json_num_in(cell, cell_end, "earfcn", &v)) sig_arfcn = (int)v;
+	if (json_num_in(cell, cell_end, "bw_mhz", &v)) sig_bw = (int)v;
+	else {
+		char bws[32];
+		if (json_str_in(cell, cell_end, "bw", bws, sizeof bws)) {
+			int sum = 0;
+			for (const char *p = bws; *p; p++)
+				if (*p >= '0' && *p <= '9') { sum += strtol(p, (char **)&p, 10); p--; }
+			sig_bw = sum;
+		}
+	}
+	if (json_num_in(cell, cell_end, "ul_mcs", &v)) sig_mcs_ul = (int)v;
+	if (json_num_in(cell, cell_end, "dl_mcs", &v)) sig_mcs_dl = (int)v;
+	json_str_in(cell, cell_end, "gnb", sig_gnb, sizeof sig_gnb);
+	json_str_in(cell, cell_end, "cid", sig_cid, sizeof sig_cid);
 	const char *reg = strstr(buf, "\"reg\"");
 	if (reg) json_str_in(reg, sig, "tac", sig_tac, sizeof sig_tac);
-	if (json_num_in(srv, sig, "ul_bler", &v)) sig_bler_ul = v;
-	if (json_num_in(srv, sig, "dl_bler", &v)) sig_bler_dl = v;
+	if (json_num_in(cell, cell_end, "ul_bler", &v)) sig_bler_ul = v;
+	if (json_num_in(cell, cell_end, "dl_bler", &v)) sig_bler_dl = v;
 	const char *nb = strstr(buf, "\"neighbours\"");
 	sig_neigh = 0;
 	nb_n = 0;

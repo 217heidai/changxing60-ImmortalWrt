@@ -30,9 +30,11 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 # trusty-ipc before sprd-drm: the DRM module contains disp_trusty.o, which links against the TIPC
 # channel API, so the symbol has to exist by the time sprd-drm is insmod'ed. Its own dependency,
 # trusty, is already up from the boot module set.
+rc=0
 for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
     if [ ! -f "$MODDIR/$m.ko" ]; then
         echo "MISSING $m.ko in $MODDIR"
+        rc=1
         continue
     fi
     if loaded "$m"; then
@@ -43,6 +45,7 @@ for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm
         echo "loaded $m"
     else
         echo "FAILED $m: $(cat /tmp/changxing60-$m.err)"
+        rc=1
     fi
 done
 
@@ -50,4 +53,6 @@ if [ -e /dev/dri/card0 ]; then
     echo "OK /dev/dri/card0 present"
 else
     echo "NO /dev/dri/card0"
+    rc=1
 fi
+exit $rc

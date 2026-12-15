@@ -63,8 +63,11 @@ step() {
     eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
     if [ -z "$ours" ] && [ -f "$STATE_DIR/$name" ]; then
         read -r ours ceil < "$STATE_DIR/$name" 2>/dev/null || { ours=; ceil=; }
+        # A partly corrupt state (cap ok, ceil junk/empty) must not be
+        # half-trusted: without a ceil, raising is unbounded and walks
+        # past the limit that was there before we capped. Void it whole.
         case $ours in ''|*[!0-9]*) ours=; ceil= ;; esac
-        case $ceil in ''|*[!0-9]*) ceil= ;; esac
+        case $ceil in ''|*[!0-9]*) ours=; ceil= ;; esac
         eval "cap_$name=$ours"; eval "ceil_$name=$ceil"
     fi
     read -r cur < "$p/scaling_max_freq" 2>/dev/null || return 0
@@ -102,8 +105,14 @@ step() {
         else
             mkdir -p "$STATE_DIR" 2>/dev/null &&
                 printf '%s %s\n' "$next" "$ceil" > "$STATE_DIR/$name.tmp" &&
-                mv "$STATE_DIR/$name.tmp" "$STATE_DIR/$name"
+                mv "$STATE_DIR/$name.tmp" "$STATE_DIR/$name" ||
+                { eval "[ -n \"\${warned_$name:-}\" ]" ||
+                  { eval "warned_$name=1"; logger -t thermal-guard "cannot save cap state for $name in $STATE_DIR; a restart will not restore this cap"; }; }
         fi
+    else
+        # warn once per policy, not every 5 s tick
+        eval "[ -n \"\${warned_$name:-}\" ]" ||
+            { eval "warned_$name=1"; logger -t thermal-guard "cannot write $p/scaling_max_freq=$next"; }
     fi
 }
 

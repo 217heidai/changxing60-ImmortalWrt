@@ -1,12 +1,15 @@
 #!/bin/sh
 # Load the internal-panel display modules on the 5.4 kernel, in dependency order.
-# The USB-C DisplayPort set this used to modprobe is no longer built or shipped:
-# changxing60-dp-enable and sc27xx_pd only came from kernel/build-display.sh (the DP
-# path, not run by build-all.sh -- build-internal-display.sh is), and
-# sprd_typec_displayport is removed by build-rootfs.sh slimming. The full six-module
-# S95 load is display-modules; this stays as the minimal manual/service entry.
+# Same six, same order as display-modules (the S95 load): loading only
+# unisoc-iommu + sprd-drm left the panel in deferred probe (no bias rails,
+# no vpu power domain, no PWM backlight, no trusty-ipc symbols), and the
+# old loop reported FAIL in the log but still exited 0.
 exec > /var/log/changxing60-display-load.log 2>&1
-for m in unisoc-iommu sprd-drm; do
-    echo "== $m"; modprobe "$m" && echo ok || echo FAIL
+rc=0
+for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
+    echo "== $m"
+    if modprobe "$m"; then echo ok; else echo FAIL; rc=1; fi
 done
-ls -la /dev/dri
+ls -la /dev/dri || rc=1
+[ -e /dev/dri/card0 ] || { echo "NO /dev/dri/card0"; rc=1; }
+exit $rc

@@ -43,6 +43,24 @@ if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-root
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
+# Every input reaches the container as a docker -v "$path:/in/...:ro"
+# mount, and docker splits that string on colons: a colon in the
+# checkout or inputs path silently mounts the wrong source (or fails
+# with a message naming neither path). Refuse it up front.
+case $TOP in *:*) echo "build-rootfs: checkout path contains a colon, docker -v mounts would misparse: $TOP" >&2; exit 1 ;; esac
+case $IN in *:*) echo "build-rootfs: inputs path contains a colon, docker -v mounts would misparse: $IN" >&2; exit 1 ;; esac
+# Temp state cleaned on every exit path, not just the happy one: a
+# killed download used to leave its .part beside the cache, and the
+# mktemp dirs leaked with it. PART/SUMS/REGDB are set where used.
+PART= SUMS= REGDB=
+cleanup_tmp() {
+    [ -n "$PART" ] && rm -f "$PART"
+    [ -n "$SUMS" ] && rm -rf "$SUMS"
+    [ -n "$REGDB" ] && rm -rf "$REGDB"
+    return 0
+}
+trap cleanup_tmp EXIT
+trap 'exit 1' INT TERM
 
 # Kernel release for /lib/modules/<release>, read out of the modules
 # themselves (same approach as the mainline-modules block in the container
@@ -112,11 +130,35 @@ echo "vendor firmware: $fw_have/11 files in $IN/firmware"
 # swapped blob fails here instead of on the device. A device-pulled
 # local set carries no manifest (its pskey is device-specific) and
 # skips this; the manifest itself never ships (removed in the image).
-if [ -f "$IN/firmware/SHA256SUMS" ]; then
-    for f in $FW_FILES; do
-        grep -q "  $f\$" "$IN/firmware/SHA256SUMS" || {
-            echo "build-rootfs: $f not listed in $IN/firmware/SHA256SUMS" >&2; exit 1; }
-    done
+if [ -e "$IN/firmware/SHA256SUMS" ] || [ -L "$IN/firmware/SHA256SUMS" ]; then
+    # Present but not a regular file -- a directory, a dangling symlink
+    # -- used to fail the old [ -f ] test and skip this whole gate
+    # silently, shipping unverified blobs. Present means verified.
+    { [ -f "$IN/firmware/SHA256SUMS" ] && [ ! -L "$IN/firmware/SHA256SUMS" ]; } || {
+        echo "build-rootfs: $IN/firmware/SHA256SUMS is not a regular file" >&2; exit 1; }
+    # Exactly the eleven gated files, one "<64 hex>  <name>" line each
+    # (two spaces, the sha256sum format). The old grep for "  $f$"
+    # passed a short hash, a duplicate line, an extra entry naming a
+    # path outside firmware/, and treated the dots in $f as regex.
+    awk -v want="$FW_FILES" '
+        BEGIN { n = split(want, a); for (i = 1; i <= n; i++) need[a[i]] = 1 }
+        {
+            if ($0 !~ /^[0-9a-f][0-9a-f]*  [^ ]+$/ || length($1) != 64) bad = 1
+            else if (!($2 in need) || seen[$2]++) bad = 1
+            else seen[$2] = 1
+        }
+        END { for (f in need) if (!seen[f]) bad = 1; exit bad }
+    ' "$IN/firmware/SHA256SUMS" || {
+        echo "build-rootfs: $IN/firmware/SHA256SUMS must list exactly the 11 firmware files, one '<sha256>  <name>' line each" >&2; exit 1; }
+    # The committed pskey ships to every device, so its device_addr
+    # must stay zeroed (bluetooth-start supplies the per-device BDADDR
+    # at runtime); a real address here clones one identity onto all.
+    # Scoped to the manifest set: a device-pulled local set carries no
+    # manifest and its pskey is that device's own.
+    [ "$(grep -c '^device_addr[[:space:]]*=' "$IN/firmware/bt_configure_pskey.ini")" -eq 1 ] &&
+    grep -qE '^device_addr[[:space:]]*=[[:space:]]*(0x0+|0)([[:space:]]*,[[:space:]]*(0x0+|0)){5}[[:space:]]*$' \
+        "$IN/firmware/bt_configure_pskey.ini" || {
+        echo "build-rootfs: bt_configure_pskey.ini device_addr is not all zero (exactly one all-zero device_addr line required)" >&2; exit 1; }
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$IN/firmware" && sha256sum -c SHA256SUMS >/dev/null) || {
             echo "build-rootfs: vendor firmware sha256 mismatch in $IN/firmware" >&2; exit 1; }
@@ -157,12 +199,20 @@ curl -fsL -o "$SUMS/sha256sums" "$URL/sha256sums" && curl -fsL -o "$SUMS/sha256s
     { echo "cannot download $URL/sha256sums and its signature" >&2; rm -rf "$SUMS"; exit 1; }
 python3 "$TOP/tools/usign-verify.py" "$TOP/openwrt/keys/usign/$USIGN_KEY" "$SUMS/sha256sums.sig" "$SUMS/sha256sums" >/dev/null ||
     { echo "$URL/sha256sums: no valid signature by $FLAVOUR's key $USIGN_KEY" >&2; rm -rf "$SUMS"; exit 1; }
-want=$(sed -n "s/^\([0-9a-f]\{64\}\) \*$TARBALL$/\1/p" "$SUMS/sha256sums")
-rm -rf "$SUMS"
-[ -n "$want" ] || { echo "$TARBALL is not in the signed sha256sums" >&2; exit 1; }
+# Exact field match, not a regex built from $TARBALL (its dots matched
+# any character, and a duplicate entry yielded a multi-line $want).
+# Both sha256sum spellings count: "<hash> *<name>" and "<hash>  <name>".
+want=$(awk -v f="$TARBALL" '($2 == f || $2 == "*" f) && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { print $1 }' "$SUMS/sha256sums")
+rm -rf "$SUMS"; SUMS=
+[ -n "$want" ] && [ "$(printf '%s\n' "$want" | wc -l)" -eq 1 ] ||
+    { echo "$TARBALL is not listed exactly once in the signed sha256sums" >&2; exit 1; }
 if [ ! -f "openwrt/$TARBALL" ]; then
     # Per-process .part name: two concurrent builds sharing one fixed
-    # .part path truncate and checksum each other.
+    # .part path truncate and checksum each other. Stale parts from a
+    # killed run (SIGKILL leaves what the EXIT trap cannot) are
+    # dropped first; a concurrent download of the same tarball is
+    # already racing this cache, and its mv fails loudly.
+    rm -f openwrt/"$TARBALL".part.*
     PART="openwrt/$TARBALL.part.$$"
     rm -f "$PART"
     curl -fL -o "$PART" "$URL/$TARBALL" ||
@@ -597,15 +647,9 @@ if [ -d /in/display ]; then
     cp /in/display/*.ko $M/
 fi
 [ -e /in/display ] && echo "display modules: $(ls /in/display/*.ko | wc -l)"
-# Hard gate, not optional: display-modules loads exactly these six at S95
-# and only logs MISSING per module, so an absent /in/display (or a short
-# set) shipped a dark panel with every job green. Four come from
-# build-internal-display.sh via /in/display; unisoc-iommu and
-# zte_lcdbl_vsp_vsn come with the boot module set -- gate the image.
-for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
-    test -f $M/$m.ko && test -s $M/$m.ko || { echo "build-rootfs: display module missing or empty in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
-done
-echo "display modules included: 6/6 in /lib/modules/$KREL"
+# The six-module hard gate runs after the slimming pass below, with
+# the audio gate: gating here, before slimming, could not see a
+# slimming entry that removes a display module.
 [ -d /in/screen-tools ] && for b in changxing60-screen keyinject wifimac; do
     [ -e /in/screen-tools/$b ] && { cp /in/screen-tools/$b $R/usr/bin/$b; chmod 755 $R/usr/bin/$b; }
 done
@@ -838,6 +882,21 @@ if [ -n "$keys" ]; then
     echo "$keys" >&2
     exit 1
 fi
+# Display module hard gate, after the slimming pass: display-modules
+# loads exactly these six at S95 and only logs MISSING per module, so
+# an absent /in/display (or a short set, or a slimming entry naming
+# one) shipped a dark panel with every job green. Four come from
+# build-internal-display.sh via /in/display; unisoc-iommu and
+# zte_lcdbl_vsp_vsn come with the boot module set. Non-empty regular
+# files, not symlinks, and each vermagic must equal $KREL: the copy
+# above checked the /in/display set as a whole, never these six in
+# the image, and the two boot-set modules were checked by nobody.
+for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
+    test -f $M/$m.ko && test -s $M/$m.ko && test ! -L $M/$m.ko || { echo "build-rootfs: display module missing, empty or a symlink in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
+    drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" $M/$m.ko | cut -d= -f2 | sort -u)
+    [ "$drel" = "$KREL" ] || { echo "build-rootfs: display module $m.ko vermagic $drel != $KREL" >&2; exit 1; }
+done
+echo "display modules included: 6/6 in /lib/modules/$KREL"
 # Audio module list gate: every module changxing60-audio-load loads by name
 # must be in the image module dir. The list is read out of the loader itself
 # (single source), so a renamed or dropped .ko fails here instead of as a
@@ -847,13 +906,23 @@ audio_mods=$(sed -n "/^MODULES=/,/^\"$/p" $R/opt/changxing60/bin/changxing60-aud
 [ -n "$audio_mods" ] || { echo "build-rootfs: could not read MODULES list from changxing60-audio-load" >&2; exit 1; }
 for m in $audio_mods; do
     test -f $M/$m.ko || { echo "build-rootfs: audio module missing from image: $m.ko" >&2; exit 1; }
+    test -s $M/$m.ko || { echo "build-rootfs: audio module is empty: $m.ko" >&2; exit 1; }
     test ! -L $M/$m.ko || { echo "build-rootfs: audio module is a symlink: $m.ko" >&2; exit 1; }
 done
 echo "audio modules: $(echo $audio_mods | wc -w) in image"
 # Overlay marker: proves this image actually carries the changxing60
 # overlay (package.sh refuses a rootfs tarball without it, so a vanilla
-# or stale rootfs cannot be packaged as a changxing60 release).
-grep -q "^changxing60-overlay" $R/etc/changxing60/overlay-marker 2>/dev/null || { echo "build-rootfs: overlay marker missing or wrong: etc/changxing60/overlay-marker" >&2; exit 1; }
+# or stale rootfs cannot be packaged as a changxing60 release). Whole
+# line, exactly as package.sh checks it: a prefix grep here passed a
+# marker package.sh then rejected, hours later.
+{ test -f $R/etc/changxing60/overlay-marker && test ! -L $R/etc/changxing60/overlay-marker &&
+  grep -qx "changxing60-overlay v1" $R/etc/changxing60/overlay-marker; } 2>/dev/null || { echo "build-rootfs: overlay marker missing or wrong: etc/changxing60/overlay-marker" >&2; exit 1; }
+# sysupgrade.conf keeps the Bluetooth identity across upgrades; the
+# overlay copy is the only source, and nothing else gated it landing
+# in the image. Content, not just presence: both identity paths.
+{ test -f $R/etc/sysupgrade.conf && test ! -L $R/etc/sysupgrade.conf && test -s $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/changxing60/bdaddr" $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/changxing60/bluetooth.conf" $R/etc/sysupgrade.conf; } 2>/dev/null || { echo "build-rootfs: etc/sysupgrade.conf missing or does not keep the Bluetooth identity" >&2; exit 1; }
 # ufi-tools hard gate: runtime, console, init and the backend shims must ship.
 test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
 test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }

@@ -22,7 +22,7 @@ WORK=$TOP/mu300
 # First run has no manifest and just records one.
 MANIFEST="$WORK/.changxing60-overlay-files"
 new_list=$(mktemp)
-trap 'rm -f "$new_list"' EXIT INT TERM
+trap 'rm -f "$new_list" "$new_list.raw" "$MANIFEST.part.$$"' EXIT INT TERM
 # find to a file first, rc checked: piped into sed/sort, a find that
 # could not walk part of the overlay would report sort's rc and record
 # a partial manifest, and the next run would delete the missing paths.
@@ -71,7 +71,11 @@ if [ -f "$MANIFEST" ]; then
 fi
 # Manifest lands (atomically) BEFORE the copy: killed mid-copy, the
 # next run still knows the full overlay set and simply re-copies;
-# with the old order it cleaned up against a stale manifest.
+# with the old order it cleaned up against a stale manifest. Stale
+# .part files from a killed run are dropped first (the trap above
+# covers this run's own): left behind, they sit in the work tree
+# root forever and count as changed files in the summary below.
+rm -f "$MANIFEST".part.*
 cp "$new_list" "$MANIFEST.part.$$" && mv "$MANIFEST.part.$$" "$MANIFEST"
 cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
 

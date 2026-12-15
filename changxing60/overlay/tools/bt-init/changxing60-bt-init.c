@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -57,6 +58,7 @@ static int verbose;
 static int load_ini(const char *path, const struct field *f, uint32_t vals[][16])
 {
 	char line[1024];
+	int seen = 0;
 	FILE *fp = fopen(path, "r");
 	if (!fp) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); return -1; }
 	while (fgets(line, sizeof(line), fp)) {
@@ -69,12 +71,35 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 			if (strcmp(f[i].name, name)) continue;
 			int n = 0;
 			for (tok = strtok_r(eq + 1, ", \t\r\n#", &save); tok && n < f[i].count;
-			     tok = strtok_r(NULL, ", \t\r\n#", &save))
+			     tok = strtok_r(NULL, ", \t\r\n#", &save)) {
 				vals[i][n++] = strtoul(tok, NULL, 0);
+				seen++;
+			}
 		}
 	}
 	fclose(fp);
+	/* An empty (or field-less) ini used to upload an all-zero block and
+	 * report success; bluetooth-start already refuses empty files. */
+	if (!seen) { fprintf(stderr, "%s: no recognised fields (empty ini?)\n", path); return -1; }
 	return 0;
+}
+
+static int nonempty_file(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+/* Both files, non-empty, in ONE directory -- the same rule bluetooth-start
+ * applies. Per-file fallback mixed a pskey from one directory with an rf
+ * from the other, and an empty file in the first directory pinned it. */
+static int fw_dir_ok(const char *dir)
+{
+	char path[512];
+	snprintf(path, sizeof path, "%s/bt_configure_pskey.ini", dir);
+	if (!nonempty_file(path)) return 0;
+	snprintf(path, sizeof path, "%s/bt_configure_rf.ini", dir);
+	return nonempty_file(path);
 }
 
 static int field_index(const struct field *f, const char *name)
@@ -169,13 +194,46 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (!pskey_given && access(pskey, R_OK) != 0 &&
-	    access("/usr/lib/firmware/bt_configure_pskey.ini", R_OK) == 0)
-		pskey = "/usr/lib/firmware/bt_configure_pskey.ini";
-	if (!rf_given && access(rf, R_OK) != 0 &&
-	    access("/usr/lib/firmware/bt_configure_rf.ini", R_OK) == 0)
-		rf = "/usr/lib/firmware/bt_configure_rf.ini";
+	static char pskey_buf[512], rf_buf[512];
+	if (!pskey_given && !rf_given) {
+		const char *dir = fw_dir_ok("/lib/firmware") ? "/lib/firmware" :
+		                  fw_dir_ok("/usr/lib/firmware") ? "/usr/lib/firmware" : NULL;
+		if (!dir) {
+			fprintf(stderr, "no directory with non-empty bt_configure_pskey.ini + bt_configure_rf.ini "
+			                "(/lib/firmware, /usr/lib/firmware)\n");
+			return 1;
+		}
+		snprintf(pskey_buf, sizeof pskey_buf, "%s/bt_configure_pskey.ini", dir);
+		snprintf(rf_buf, sizeof rf_buf, "%s/bt_configure_rf.ini", dir);
+		pskey = pskey_buf; rf = rf_buf;
+	} else if (pskey_given != rf_given) {
+		/* one explicit file: the other comes from the same directory */
+		const char *given = pskey_given ? pskey : rf;
+		const char *slash = strrchr(given, '/');
+		int dlen = slash ? (int)(slash - given) : 1;
+		if (!slash) given = ".";
+		if (!pskey_given) {
+			snprintf(pskey_buf, sizeof pskey_buf, "%.*s/bt_configure_pskey.ini", dlen, given);
+			pskey = pskey_buf;
+		} else {
+			snprintf(rf_buf, sizeof rf_buf, "%.*s/bt_configure_rf.ini", dlen, given);
+			rf = rf_buf;
+		}
+	}
+	if (!nonempty_file(pskey)) { fprintf(stderr, "%s: missing or empty\n", pskey); return 1; }
+	if (!nonempty_file(rf)) { fprintf(stderr, "%s: missing or empty\n", rf); return 1; }
 	if (load_ini(pskey, pskey_fields, pv) || load_ini(rf, rf_fields, rv)) return 1;
+	/* an all-zero block is a broken ini, not a configuration */
+	{
+		int nz = 0;
+		for (int i = 0; pskey_fields[i].name; i++)
+			for (int j = 0; j < pskey_fields[i].count; j++) nz |= pv[i][j] != 0;
+		if (!nz) { fprintf(stderr, "%s: all values zero\n", pskey); return 1; }
+		nz = 0;
+		for (int i = 0; rf_fields[i].name; i++)
+			for (int j = 0; j < rf_fields[i].count; j++) nz |= rv[i][j] != 0;
+		if (!nz) { fprintf(stderr, "%s: all values zero\n", rf); return 1; }
+	}
 	if (addr) {
 		unsigned int m[6];
 		int ai = field_index(pskey_fields, "device_addr");
@@ -191,6 +249,15 @@ int main(int argc, char **argv)
 			return 2;
 		}
 		for (int i = 0; i < 6; i++) pv[ai][5 - i] = m[i];   /* little endian on the wire */
+	}
+	{
+		int ai = field_index(pskey_fields, "device_addr"), nz = 0;
+		for (int i = 0; i < 6; i++) nz |= pv[ai][i] != 0;
+		if (!nz) {
+			fprintf(stderr, "BD address is all zero (%s); pass -a AA:BB:CC:DD:EE:FF\n",
+			        addr ? addr : "no -a and ini device_addr unset");
+			return 1;
+		}
 	}
 
 	int fd = open(dev, O_RDWR | O_NOCTTY);

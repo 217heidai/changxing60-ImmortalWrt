@@ -5,6 +5,7 @@
 # off, replay is a no-op. Backgrounded and bounded by the adapter; a lock
 # replay must never hold up boot or the hotspot.
 START=96
+export PATH="$PATH:/opt/changxing60/busybox-bin"
 
 start() {
     [ -x /usr/libexec/unisoc-modem/lock ] || return 0

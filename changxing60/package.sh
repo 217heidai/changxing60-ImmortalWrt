@@ -97,18 +97,34 @@ done
 [ -n "$OUT" ] || die "missing --out"
 [ -z "$PROFILE" ] && PROFILE=changxing60/files/device-profile.json
 
-# A previous run's verified stamp must not survive this run: delete it
-# as soon as the output directory is known, before any check below can
-# fail and leave BUILD-RUN.json claiming state=verified for a package
-# this run never produced. An explicit --version (the CI path) needs
-# nothing else to locate it; the default version derives from the
-# mu300 rev, so that path deletes right after the rev is read. The new
-# stamp is written last, after validation (end of this script).
+# A previous run's package must not survive this run: as soon as the
+# version is known -- before any check below can fail -- take the
+# exclusive OUTDIR lock and delete the old trio and verified stamp, so
+# no failure leaves BUILD-RUN.json claiming state=verified (or a zip
+# an upload step picks up) for a package this run never produced. An
+# explicit --version (the CI path) needs nothing else to locate it;
+# the default version derives from the mu300 rev, so that path locks
+# and deletes right after the rev is read. The lock is held to exit
+# (fd 9): a second run on the same OUTDIR dies here instead of the
+# two deleting and rewriting each other's outputs. Stale .part files
+# from a killed run are dropped under the lock, where no live run
+# can own them. The new stamp is written last, after validation.
+lock_outdir() {
+    PKGNAME="changxing60-$VERSION"
+    OUTDIR="$OUT/$VERSION"
+    mkdir -p "$OUTDIR" || die "cannot create output directory: $OUTDIR"
+    command -v flock >/dev/null 2>&1 || die "missing host tool: flock"
+    exec 9>"$OUTDIR/.package.lock"
+    flock -n 9 || die "another package.sh run holds $OUTDIR"
+    rm -f "$OUTDIR"/.*.part.* \
+        "$OUTDIR/$PKGNAME.zip" "$OUTDIR/$PKGNAME.zip.sha256" \
+        "$OUTDIR/$PKGNAME.json" "$OUTDIR/BUILD-RUN.json"
+}
 if [ -n "$VERSION" ]; then
     # Dot-leading (., .., .hidden) rejected too: the version becomes a
     # directory under --out, and .. would escape it.
     case "$VERSION" in .*|*[!A-Za-z0-9._-]*) die "bad --version: $VERSION";; esac
-    rm -f "$OUT/$VERSION/BUILD-RUN.json"
+    lock_outdir
 fi
 MU300_REV=$(cat "$TOP/mu300-rev.txt") || die "cannot read $TOP/mu300-rev.txt"
 # Exactly one full commit id: a short rev, a branch name or trailing
@@ -123,22 +139,21 @@ case "$E5_REV" in *[!0-9a-f]*|'') die "bad e5-rev.txt (want 40 lowercase hex): $
 if [ -z "$VERSION" ]; then
     VERSION="$(date -u +%Y%m%d)-immortalwrt-$WRT_VER-${MU300_REV%"${MU300_REV#???????}"}"
     case "$VERSION" in .*|*[!A-Za-z0-9._-]*|'') die "bad --version: $VERSION";; esac
-    rm -f "$OUT/$VERSION/BUILD-RUN.json"
+    lock_outdir
 fi
 # A quoted rootfs glob must resolve to exactly one tarball here, not
 # pick the first of several stale ones (or die later as a missing file
 # named with a literal *): the workflow gates its glob the same way.
-case "$ROOTFS" in *[*?[]*)
-    set -- $ROOTFS
-    [ $# -eq 1 ] && [ -f "$1" ] || die "--rootfs glob must match exactly one file, got: $*"
-    ROOTFS=$1 ;;
-esac
-PKGNAME="changxing60-$VERSION"
-OUTDIR="$OUT/$VERSION"
-# A failed run must not leave the previous run's package trio at the
-# release path for an upload step to pick up as this run's output
-# (BUILD-RUN.json is deleted above for the same reason).
-rm -f "$OUTDIR/$PKGNAME.zip" "$OUTDIR/$PKGNAME.zip.sha256" "$OUTDIR/$PKGNAME.json"
+# A literal existing path wins first, so a tarball whose name holds
+# brackets is not glob-expanded away; IFS= keeps a pattern whose
+# directory holds spaces one word while it expands.
+if [ ! -f "$ROOTFS" ]; then
+    case "$ROOTFS" in *[*?[]*)
+        _ifs=$IFS; IFS=; set -- $ROOTFS; IFS=$_ifs
+        [ $# -eq 1 ] && [ -f "$1" ] || die "--rootfs glob must match exactly one file, got: $*"
+        ROOTFS=$1 ;;
+    esac
+fi
 # The mu300 tree the boot material is taken from must be the pinned
 # revision the package stamps claim (build-rootfs.sh gates its tree
 # the same way); a tree at another HEAD would ship unpinned boot code
@@ -149,6 +164,11 @@ MU300_HEAD=$(git -C "$MU300_TREE" rev-parse HEAD 2>/dev/null) || \
 [ "$MU300_HEAD" = "$MU300_REV" ] || \
     die "mu300 tree HEAD $MU300_HEAD is not the pinned mu300-rev.txt $MU300_REV"
 
+# Host tools first: file/od below are used by the architecture gates,
+# and a missing one used to surface as a misleading gate failure.
+for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od flock; do
+    command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
+done
 need_file "$KERNEL"
 need_dir "$MODULES"
 need_file "$ROOTFS"
@@ -161,6 +181,10 @@ check_arm64() {
     file -b "$1" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "not an ARM64 binary: $1"
 }
 check_arm64 "$BUSYBOX"
+# Static, like logdw below: the boot ramdisk and installer run it
+# where no loader exists, so a dynamically linked busybox passes the
+# architecture gate and fails only on the device.
+file -b "$BUSYBOX" | grep -q 'dynamically linked' && die "busybox is dynamically linked (must be static): $BUSYBOX"
 need_dir "$DUMPS"
 need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
@@ -185,21 +209,22 @@ done
 # The modules dir must hold every module the boot image's module-order lists.
 n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 [ "$n_ko" -gt 0 ] || die "no .ko files in --modules $MODULES"
-# Spot-check architecture early: a wrong-arch Image/.ko set (x86_64
-# build output, another board) passes every existence check and only
-# fails on the device. The arm64 Image header magic is "ARMd" at
-# offset 56; .ko are ELF, so check_arm64 applies to a sample one.
+# Architecture early: a wrong-arch Image/.ko set (x86_64 build
+# output, another board) passes every existence check and only fails
+# on the device. The arm64 Image header magic is "ARMd" at offset
+# 56; every .ko is checked, not a sample -- one wrong-arch module in
+# an otherwise arm64 set is exactly what a sample misses.
 [ "$(od -An -tx1 -j 56 -N 4 "$KERNEL" 2>/dev/null | tr -d ' \n')" = 41524d64 ] ||
     die "kernel is not an ARM64 Image (no ARMd magic at offset 56): $KERNEL"
-for ko in "$MODULES"/*.ko; do check_arm64 "$ko"; break; done
+for ko in "$MODULES"/*.ko; do
+    [ -f "$ko" ] && [ ! -L "$ko" ] || die "module is not a regular file: $ko"
+    check_arm64 "$ko"
+done
 
 # Root (or sudo) is needed: mke2fs -d populates the image from the rootfs
 # tree, and the tree must be owned by root:root inside the image.
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
-for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od; do
-    command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
-done
 
 WORK=$(mktemp -d)
 trap '$SUDO rm -rf "$WORK"' EXIT INT TERM
@@ -580,8 +605,16 @@ with zipfile.ZipFile(archive) as z:
         assert req in names, 'missing in zip: ' + req
     sums = {}
     for line in z.read('files/SHA256SUMS').decode().splitlines():
-        digest, name = line.split(None, 1)
-        sums[name.strip()] = digest
+        # Exact "<64 hex>  <relative path>": a loose split accepted a
+        # short digest, a duplicate name silently overwriting the
+        # first, and absolute or parent-escaping paths.
+        m = re.fullmatch(r'([0-9a-f]{64})  (\S+)', line)
+        assert m, 'bad SHA256SUMS line: ' + line
+        digest, name = m.groups()
+        assert not name.startswith('/') and '..' not in name.split('/'), \
+            'bad SHA256SUMS path: ' + name
+        assert name not in sums, 'duplicate SHA256SUMS entry: ' + name
+        sums[name] = digest
     for name, digest in sums.items():
         assert name in names, 'SHA256SUMS entry not in zip: ' + name
         assert hashlib.sha256(z.read(name)).hexdigest() == digest, 'SHA256SUMS mismatch: ' + name
