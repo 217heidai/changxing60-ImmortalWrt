@@ -36,10 +36,10 @@ that delay is kept here too.
 
 --- a/sprd/machine/sprd_card/sprd-asoc-card-utils-hook.c
 +++ b/sprd/machine/sprd_card/sprd-asoc-card-utils-hook.c
-@@ -20,6 +20,12 @@
+@@ -20,6 +20,13 @@
  #include <linux/spinlock.h>
  #include <linux/kallsyms.h>
-
+ 
 +/*
 + * Exported by the aw87xxx speaker amplifier driver (snd-soc-sprd-pa-aw87xxx).
 + * Weak on purpose: the card must load and every non-speaker path must work
@@ -49,7 +49,7 @@ that delay is kept here too.
 +
  #include "sprd-asoc-card-utils.h"
  #include "sprd-asoc-common.h"
-
+ 
 @@ -135,6 +141,30 @@ static void hook_gpio_pulse_control(unsigned int gpio, unsigned int mode)
  static int hook_general_spk(int id, int on)
  {
