@@ -174,7 +174,7 @@ static int group_rank(const char *n)
 static char *find_obj(char *buf, const char *name)
 {
 	/* name is decoded; the document carries it JSON-escaped */
-	char esc[512], pat[560];
+	char esc[768], pat[832];
 	jsonesc(name, esc, sizeof esc);
 	snprintf(pat, sizeof pat, "\"%s\":{", esc);
 	return strstr(buf, pat);
@@ -267,6 +267,34 @@ static char *strval(char *p, const char *key, char *out, int n)
 	return json_decode(p + strlen(pat), out, n);
 }
 
+static char *obj_end(char *p)
+{
+	char *o = strchr(p, '{');
+	if (!o) return p + strlen(p);
+	int depth = 0, in_str = 0, esc = 0;
+	for (char *q = o; *q; q++) {
+		if (in_str) {
+			if (esc) esc = 0;
+			else if (*q == '\\') esc = 1;
+			else if (*q == '"') in_str = 0;
+			continue;
+		}
+		if (*q == '"') in_str = 1;
+		else if (*q == '{') depth++;
+		else if (*q == '}' && --depth == 0) return q + 1;
+	}
+	return o + strlen(o);
+}
+static char *strval_in(char *p, char *end, const char *key, char *out, int n)
+{
+	char pat[64];
+	snprintf(pat, sizeof pat, "\"%s\":\"", key);
+	char *q = strstr(p, pat);
+	if (!q || q >= end) return NULL;
+	char *r = json_decode(q + strlen(pat), out, n);
+	return r && r <= end ? r : NULL;
+}
+
 int main(void)
 {
 	const char *env = getenv("CLASH_PORT");
@@ -290,7 +318,7 @@ int main(void)
 	if (http("GET", "/proxies", NULL, buf, 1 << 20) < 0) return 2;
 
 	/* Main Selector: prefer the config's 节点选择 over mihomo's built-in GLOBAL. */
-	char group[128] = "";
+	char group[256] = "";
 	int best_rank = -1;
 	char *p = buf;
 	while ((p = strstr(p, "\"type\":\"Selector\""))) {
@@ -303,7 +331,7 @@ int main(void)
 			scan += 8;
 		}
 		if (last) {
-			char g[128] = "";
+			char g[256] = "";
 			strval(last, "name", g, sizeof g);
 			int rank = group_rank(g);
 			if (g[0] && rank > best_rank) { best_rank = rank; snprintf(group, sizeof group, "%s", g); }
@@ -317,22 +345,33 @@ int main(void)
 	 * top group would only re-pick a sub-group; the useful target is the URLTest/Selector the
 	 * panel actually resolves ("节点选择" -> "♻️ 自动选择" -> 🇯🇵 …), so test that group's
 	 * members and pin the fastest one. */
+	/* Only a Selector accepts the PUT. Walking into a URLTest/
+	 * Fallback and PUTting there was refused by mihomo, so the
+	 * target is the last Selector on the chain: test its members
+	 * (sub-groups included, their delay is their current node's)
+	 * and PUT the winner back to that same Selector. */
+	char target[256] = "";
+	snprintf(target, sizeof target, "%s", group);
 	for (int depth = 0; depth < 8; depth++) {
 		char *obj = find_obj(buf, group);
 		if (!obj) break;
-		char t[32] = "", now[128] = "";
-		strval(obj, "type", t, sizeof t);
+		char *oend = obj_end(obj);
+		char t[32] = "", now[256] = "";
+		strval_in(obj, oend, "type", t, sizeof t);
+		if (!strcmp(t, "Selector"))
+			snprintf(target, sizeof target, "%s", group);
 		if (!is_group(t)) break;
-		if (!strval(obj, "now", now, sizeof now) || !now[0]) break;
+		if (!strval_in(obj, oend, "now", now, sizeof now) || !now[0]) break;
 		char *nobj = find_obj(buf, now);
 		if (!nobj) break;
 		char nt[32] = "";
-		strval(nobj, "type", nt, sizeof nt);
-		if (!is_group(nt)) break;      /* now is a leaf: this group is the right target */
+		strval_in(nobj, obj_end(nobj), "type", nt, sizeof nt);
+		if (!is_group(nt)) break;      /* now is a leaf */
 		snprintf(group, sizeof group, "%s", now);
 	}
+	snprintf(group, sizeof group, "%s", target);
 
-	char enc[512];
+	char enc[768];
 	urlenc(group, enc, sizeof enc);
 	char path[1024];
 	snprintf(path, sizeof path,

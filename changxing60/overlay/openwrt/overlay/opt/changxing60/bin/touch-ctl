@@ -31,6 +31,12 @@ LOAD="spi-sprd lcd_state_notify zte_tpd"
 
 loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 
+# Serialize on/off: concurrent runs raced insmod/rmmod and the flag.
+if command -v flock >/dev/null 2>&1; then
+	exec 9>>/run/changxing60-touch-ctl.lock
+	flock -w 30 9 || { echo "touch-ctl: another run is in progress"; exit 1; }
+fi
+
 case "${1:-status}" in
 on)
 	fail=0
@@ -63,23 +69,27 @@ on)
 		echo "no axs_ts input device: dmesg | grep -i tpd for why"
 		fail=1
 	fi
-	# flag only on success: a failed load must not persist as if touch were on
-	if [ "$fail" = 0 ]; then mkdir -p /etc/changxing60; echo on > $FLAG; fi
+	# flag only on success: a failed load must not persist as if touch were on.
+	# A flag write that fails is a failure, not a success report.
+	if [ "$fail" = 0 ]; then
+		mkdir -p /etc/changxing60 2>/dev/null
+		echo on > $FLAG 2>/dev/null || { echo "FAILED to write $FLAG"; fail=1; }
+	fi
 	exit $fail
 	;;
 off)
 	fail=0
 	# flag first: even if an rmmod below fails (module busy), touch must
 	# stay off at the next boot -- that is what the user just asked for
-	mkdir -p /etc/changxing60
-	echo off > $FLAG
+	mkdir -p /etc/changxing60 2>/dev/null
+	echo off > $FLAG 2>/dev/null || { echo "FAILED to write $FLAG (touch will return at boot)"; fail=1; }
 	# reverse order: the framework releases the bus before the bus goes away (no tac: busybox
 	# builds differ in whether they ship it, this does not)
 	rev=
 	for m in $LOAD; do rev="$m $rev"; done
 	for m in $rev; do
 		loaded "$m" || { echo "$m not loaded"; continue; }
-		rmmod "$m" 2>/tmp/changxing60-touch-$m.err && echo "unloaded $m" || \
+		$TO rmmod "$m" 2>/tmp/changxing60-touch-$m.err && echo "unloaded $m" || \
 			{ echo "FAILED to unload $m: $(cat /tmp/changxing60-touch-$m.err)"; fail=1; }
 	done
 	[ "$fail" = 0 ] && echo "touch off (flag=off, stays off at boot)"

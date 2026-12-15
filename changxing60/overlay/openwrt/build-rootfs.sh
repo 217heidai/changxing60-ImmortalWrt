@@ -69,6 +69,18 @@ case $OUT in "$FLAVOUR-$VER-armsr-armv8-rootfs.tar.gz"|build-rootfs.sh|.changxin
     echo "build-rootfs: OUT is a reserved name in openwrt/: $OUT" >&2; exit 1 ;;
 esac
 TOP=$(cd "$(dirname "$0")/.." && pwd)
+# OUT colliding with a directory (or a symlink to one) in openwrt/:
+# the final mv would drop the tarball INSIDE that directory and the
+# caller would look for openwrt/$OUT and find a directory. Same for
+# the container output subdir. Refuse before any download/build.
+for _d in "$TOP/openwrt/$OUT" "$TOP/openwrt/.out/$OUT" "$TOP/openwrt/.out/.$OUT.part"; do
+    if [ -d "$_d" ] || [ -L "$_d" ]; then
+        echo "build-rootfs: OUT collides with a directory/symlink: $_d" >&2; exit 1
+    fi
+done
+if [ -L "$TOP/openwrt/.out" ]; then
+    echo "build-rootfs: openwrt/.out is a symlink" >&2; exit 1
+fi
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
 # Absolutise now, while the cwd is still the caller's: a relative
@@ -235,6 +247,30 @@ if [ -e "$IN/firmware/SHA256SUMS" ] || [ -L "$IN/firmware/SHA256SUMS" ]; then
         echo "build-rootfs: no sha256sum/shasum to verify $IN/firmware/SHA256SUMS" >&2; exit 1
     fi
     echo "vendor firmware: sha256 manifest verified (11 files)"
+    # No extra files in the manifest set: a stray/renamed blob beside
+    # the eleven means the staging is not the pinned set (the copy
+    # below takes exactly the eleven, so an extra would otherwise be
+    # silently ignored while the file it was meant to replace ships
+    # stale). README.md/.gitkeep are the repo placeholders CI strips.
+    python3 - "$IN/firmware" $FW_FILES <<'PYEOF' || exit 1
+import os, sys
+root, want = sys.argv[1], set(sys.argv[2:]) | {'SHA256SUMS', 'README.md', '.gitkeep'}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    if name not in want:
+        sys.exit('build-rootfs: extra file in firmware inputs: %s '
+                 '(want exactly the 11 gated files + SHA256SUMS)' % path)
+    if os.path.islink(path) or not os.path.isfile(path):
+        sys.exit('build-rootfs: firmware input is not a regular file: ' + path)
+PYEOF
+    # wifi_board_config_aa.ini and wifi_board_config_aa.xpe.ini are
+    # byte-identical on the 7552N (same sha256 in the manifest): if
+    # they ever differ, one of them was copied from the wrong variant
+    # (_ab/.xpe of another board) and Wi-Fi board config is wrong.
+    _aa=$(awk '$2 == "wifi_board_config_aa.ini" {print $1}' "$IN/firmware/SHA256SUMS")
+    _aax=$(awk '$2 == "wifi_board_config_aa.xpe.ini" {print $1}' "$IN/firmware/SHA256SUMS")
+    [ -n "$_aa" ] && [ "$_aa" = "$_aax" ] || {
+        echo "build-rootfs: wifi_board_config_aa.ini and wifi_board_config_aa.xpe.ini hashes differ ($_aa != $_aax); on the 7552N they are identical" >&2; exit 1; }
 fi
 
 # Staleness of the module set. install.sh refreshes $IN/out/modules from $KOUT/modules on every run,
@@ -547,6 +583,37 @@ grep -q '/opt/changxing60/bin/mobile-data' "$UFI_DIR/lib.sh" || {
 chmod 755 "$UFI_DIR/lock.real"
 echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/dev/null || stat -f%z "$UFI_DIR/ufi-vroot") bytes"
 
+# Overlay content hash for the rootfs marker: bind the marker to the
+# overlay bytes that ship, not just rev/flavour/version, so a rootfs
+# built before an overlay edit cannot package as current. Same
+# algorithm as changxing60/package.sh; keep the two in sync.
+OVERLAY_SHA=$(python3 - "$TOP/openwrt/overlay" "$TOP/rootfs/overlay/opt/changxing60" <<'PYEOF'
+import hashlib, os, sys
+h = hashlib.sha256()
+for label, root in zip(('openwrt/overlay', 'rootfs/overlay/opt/changxing60'), sys.argv[1:]):
+    if not os.path.isdir(root):
+        sys.exit('overlay tree missing: ' + root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            path = os.path.join(dirpath, name)
+            rel = label + '/' + os.path.relpath(path, root)
+            if os.path.islink(path):
+                h.update(rel.encode() + b'\0l\0' + os.readlink(path).encode() + b'\0')
+            elif os.path.isdir(path):
+                h.update(rel.encode() + b'\0d\0')
+            elif os.path.isfile(path):
+                h.update(rel.encode() + b'\0f' + (b'x' if os.access(path, os.X_OK) else b'-') + b'\0')
+                h.update(hashlib.sha256(open(path, 'rb').read()).digest())
+            else:
+                sys.exit('overlay entry of unsupported type: ' + path)
+print(h.hexdigest())
+PYEOF
+) || { echo "build-rootfs: cannot hash overlay content under $TOP" >&2; exit 1; }
+case "$OVERLAY_SHA" in *[!0-9a-f]*|'') echo "build-rootfs: bad overlay content hash: $OVERLAY_SHA" >&2; exit 1 ;; esac
+[ "${#OVERLAY_SHA}" -eq 64 ] || { echo "build-rootfs: bad overlay content hash: $OVERLAY_SHA" >&2; exit 1; }
+echo "overlay content sha256: $OVERLAY_SHA"
+
 # Dedicated output subdir: the container gets write access to this alone,
 # not to the whole openwrt/ tree (overlay, patches, keys, the cached base
 # tarball). It writes .$OUT.part there and renames it to $OUT inside the
@@ -582,7 +649,7 @@ docker run --rm --platform linux/arm64 \
   "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
   -e "KREL=$KREL" -e "VMAGIC=$VMAGIC" -e OUT="$OUT" -e "MU300_REV=$MU300_REV" \
-  -e "FW_FILES=$FW_FILES" -e "FLAVOUR=$FLAVOUR" -e "VER=$VER" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
+  -e "FW_FILES=$FW_FILES" -e "FLAVOUR=$FLAVOUR" -e "VER=$VER" -e "OVERLAY_SHA=$OVERLAY_SHA" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
 # and the outer script stops parsing. That is not hypothetical: exactly that happened to a comment
@@ -1074,9 +1141,9 @@ done
 # key grants its holder root on every device. Check only, never delete.
 # Capture first and check the find rc: piped into grep, a find that could
 # not walk part of the image reported the grep rc and passed as clean.
-keys=$(find $R -name authorized_keys) || { echo "build-rootfs: authorized_keys scan failed" >&2; exit 1; }
+keys=$(find $R \( -name authorized_keys -o -name "*host_key*" -o -name "*.key" \)) || { echo "build-rootfs: key scan failed" >&2; exit 1; }
 if [ -n "$keys" ]; then
-    echo "build-rootfs: authorized_keys present in image:" >&2
+    echo "build-rootfs: authorized_keys/host key/private .key present in image (none may ship):" >&2
     echo "$keys" >&2
     exit 1
 fi
@@ -1192,8 +1259,12 @@ echo "modules: $ko_count ARM64 ET_REL, vermagic $VMAGIC"
 # WRT_VER into RELEASE.json, and a marker without them let an openwrt
 # (or older-version) rootfs package as immortalwrt $VER.
 [ -n "${FLAVOUR:-}" ] && [ -n "${VER:-}" ] || { echo "build-rootfs: FLAVOUR/VER not passed into the container" >&2; exit 1; }
-echo "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER" > $R/etc/changxing60/overlay-marker
-grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER" $R/etc/changxing60/overlay-marker || { echo "build-rootfs: overlay marker rev stamp failed" >&2; exit 1; }
+# Overlay content hash in the marker too: rev/flavour/version alone
+# let a rootfs built before an overlay edit (same mu300 rev) package
+# as current. package.sh recomputes the hash from its mu300 tree.
+[ -n "${OVERLAY_SHA:-}" ] || { echo "build-rootfs: OVERLAY_SHA not passed into the container" >&2; exit 1; }
+echo "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER $OVERLAY_SHA" > $R/etc/changxing60/overlay-marker
+grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER $OVERLAY_SHA" $R/etc/changxing60/overlay-marker || { echo "build-rootfs: overlay marker rev stamp failed" >&2; exit 1; }
 # sysupgrade.conf keeps the Bluetooth identity across upgrades; the
 # overlay copy is the only source, and nothing else gated it landing
 # in the image. Content, not just presence: both identity paths.
@@ -1216,7 +1287,16 @@ grep -q changxing60-at $R/usr/libexec/unisoc-modem/at || { echo "build-rootfs: u
 grep -q "LTE_TABLE_F50=1,3,5,7,8,34,39,40,41" $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: lock.real band table not patched" >&2; exit 1; }
 grep -q /opt/changxing60/bin/mobile-data $R/usr/share/unisoc-modem/lib.sh || { echo "build-rootfs: lib.sh radio lock path not patched" >&2; exit 1; }
 test -e $R/usr/share/doc/ufi-tools/LICENSE || { echo "build-rootfs: ufi-tools LICENSE missing" >&2; exit 1; }
+# Dedup first, like dbus/bluetoothd above: the plugin may ship its
+# own rc.d link at another START, and ln -sf at S92 would then leave
+# two links and start the console twice. Exactly one, gated.
+rm -f $R/etc/rc.d/*ufi-tools
 ln -sf ../init.d/ufi-tools $R/etc/rc.d/S92ufi-tools
+set -- $R/etc/rc.d/S*ufi-tools
+if [ $# -ne 1 ] || [ ! -L "$1" ] || [ "$(readlink "$1")" != "../init.d/ufi-tools" ]; then
+    echo "build-rootfs: ufi-tools must have exactly one rc.d link to ../init.d/ufi-tools (found: $*)" >&2
+    exit 1
+fi
 # The ufi-tools console replaces the changxing60 LuCI panels (user decision
 # 2026-12-13): remove panel UI -- menu, ACL and views for boot/net/sms/
 # usb/voice/fwd plus their i18n -- and the rpcd ucode objects behind them:

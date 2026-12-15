@@ -47,6 +47,9 @@
 #                                  the DSP; add the host-side ones the ALSA route needs.
 #   audio-sprd-card-dummy-on-defer A codec that never arrives must not take the whole
 #                                  card down.
+#   audio-sprd-card-aw87xxx-hook   Speaker PA via the exported aw87xxx_set_profile
+#                                  (weak import), not the gpio fallback this board
+#                                  has no gpio for.
 # NOT applied, because this phone does not need them (their mu300 F50 board did):
 #   audio-mem-fixed-region   Our DT already describes audio-mem@af700000 (0x300000) and
 #                            audiodsp-mem@afa00000 (0x600000) via memory-region phandles.
@@ -62,13 +65,19 @@ cd /src/zte-u30air
 rm -rf "$A"
 cp -a /mnt/audio "$A"
 
-apply() { # apply PATCH_DIR MARKER...
+apply() { # apply PATCH_NAME MARKER
     p=$1; mark=$2; shift 2
-    if grep -rq "$mark" $A/sprd_audio/mcdt $A/sprd/platform $A/sprd/dai $A/sprd/machine $A/sprd_audio/agdsp_access 2>/dev/null; then
+    [ -s /work/patches/$p.patch ] || { echo "patch $p: missing or empty /work/patches/$p.patch" >&2; exit 1; }
+    if grep -rqF "$mark" $A/sprd_audio/mcdt $A/sprd/platform $A/sprd/dai $A/sprd/machine $A/sprd_audio/agdsp_access 2>/dev/null; then
         echo "patch $p: already applied"
         return 0
     fi
     (cd $A && patch -p1 -s -f < /work/patches/$p.patch) || { echo "patch $p FAILED" >&2; exit 1; }
+    # Marker readback: patch exiting 0 is not proof the change landed
+    # (a fuzzed/partial apply, or the marker naming a different file
+    # than the hunk touched, shipped silently before).
+    grep -rqF "$mark" $A/sprd_audio/mcdt $A/sprd/platform $A/sprd/dai $A/sprd/machine $A/sprd_audio/agdsp_access 2>/dev/null || {
+        echo "patch $p: marker not found after apply: $mark" >&2; exit 1; }
     echo "patch $p: applied"
 }
 
@@ -78,6 +87,7 @@ apply audio-pcm-pointer-agcp-access last_pointer
 apply audio-pcm-prealloc-guard "exceeds preallocated"
 apply audio-fe-dai-formats fe_dai_uses_mcdt
 apply audio-sprd-card-dummy-on-defer dummy_on_defer
+apply audio-sprd-card-aw87xxx-hook "aw87xxx i2c pa"
 
 # ---- what gets built, and why the set looks like it does -------------------
 # Android runs 27 audio .ko on this phone (the vendor_boot ramdisk /lib/modules set =
@@ -146,10 +156,26 @@ for pass in 1 2 3; do
     for d in $DIRS; do build "$d"; done
 done
 
+# Output gate: every DIRS entry with a Kbuild must have produced a
+# module, and no two modules may share a basename (the flat copy
+# below silently overwrote the first with the second). A directory
+# that never built used to pass as a shorter module set.
+missing=
+for d in $DIRS; do
+    [ -f "$A/$d/Kbuild" ] || continue
+    ls "$A/$d"/*.ko >/dev/null 2>&1 || missing="$missing $d"
+done
+[ -z "$missing" ] || { echo "build-audio: no module produced by:$missing" >&2; exit 1; }
+dup=$(find $A -name "*.ko" -exec basename {} \; | sort | uniq -d)
+[ -z "$dup" ] || { echo "build-audio: duplicate module basenames would overwrite each other: $dup" >&2; exit 1; }
 mkdir -p /work/out
 # No stale module from an earlier build may ride along: /work/out is
 # copied wholesale into the module set by the caller.
 rm -f /work/out/*.ko
 find $A -name "*.ko" -exec cp {} /work/out/ \;
+ls /work/out/*.ko >/dev/null 2>&1 || { echo "build-audio: no audio modules produced" >&2; exit 1; }
+for ko in /work/out/*.ko; do
+    [ -s "$ko" ] || { echo "build-audio: empty module produced: $ko" >&2; exit 1; }
+done
 llvm-strip --strip-debug /work/out/*.ko 2>/dev/null || true
 echo "$(ls /work/out/*.ko | wc -l) audio modules"

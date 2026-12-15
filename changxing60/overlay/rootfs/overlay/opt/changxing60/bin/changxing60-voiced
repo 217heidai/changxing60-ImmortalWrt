@@ -54,7 +54,9 @@ say() { echo "changxing60-voiced: $*" | mask; }
 # can show and the buttons can end. So its absence is logged once per call and never treated as a failure.
 audio() {
     [ -x "$AUDIO" ] || return 0
-    "$AUDIO" "$1" >/dev/null 2>&1 || { say "the audio hook refused to $1"; return 1; }
+    # Bounded: a hung hook froze poll/heartbeat for the whole call.
+    if command -v timeout >/dev/null 2>&1; then _to="timeout 5"; else _to=; fi
+    $_to "$AUDIO" "$1" >/dev/null 2>&1 || { say "the audio hook refused to $1"; return 1; }
 }
 # audio_start: only success sets audio_on; a refusal is retried on later
 # polls (the AGDSP stack may still be loading), capped so a hook that
@@ -200,6 +202,25 @@ poll() {
     if [ "$cur" != idle ] && [ -n "$curidx" ] && [ "$new_idx" != "$curidx" ]; then
         case $lstate in ringing|dialing|alerting) finalize ;; esac
     fi
+    # idx is reused: the old call can end and a new one take the same
+    # idx between polls, so the two-miss rule and the idx test both
+    # miss it. An early state after active/held, a direction flip in
+    # an early state, or a different number while active is a new
+    # call whatever the idx says.
+    if [ "$cur" != idle ]; then
+        case "$cur:$lstate" in
+            active:ringing|active:dialing|active:alerting|\
+            held:ringing|held:dialing|held:alerting) finalize ;;
+            ringing:*|dialing:*|alerting:*)
+                case $lstate in
+                    ringing|dialing|alerting)
+                        [ -n "$curdir" ] && [ "$ldir" != "$curdir" ] && finalize ;;
+                esac ;;
+        esac
+    fi
+    if [ "$cur" = active ] && [ -n "$new_num" ] && [ -n "$curnum" ] && [ "$new_num" != "$curnum" ]; then
+        finalize
+    fi
 
     # The number: the modem's, and the URC's when the modem reports none (a withheld number stays empty).
     lnum=$new_num
@@ -219,11 +240,13 @@ poll() {
             [ "$cur" = idle ] && { curdir=$ldir; since=$(date +%s); talk=; curname=$(contact_name "$lnum"); }
             ;;
         active)
+            [ "$cur" = idle ] && { curdir=$ldir; since=$(date +%s); curname=$(contact_name "$lnum"); }
             if [ -z "$talk" ]; then talk=$(date +%s); fi
             audio_start
             ;;
         held)
-            : ;;
+            [ "$cur" = idle ] && { curdir=$ldir; since=$(date +%s); curname=$(contact_name "$lnum"); }
+            ;;
     esac
 
     # The number can arrive after the call does (a withheld +CLIP, then the modem reporting it): the name
@@ -295,7 +318,12 @@ ring_num=; ringing=0
 read_urcs() {
     ring_num=; ringing=0
     urc=$(urc_tail "$VURCDIR/stty_nr0.log" "$VDIR/mark.nr0")
-    urc="$urc$(urc_tail "$VURCDIR/stty_nr1.log" "$VDIR/mark.nr1")"
+    _u1=$(urc_tail "$VURCDIR/stty_nr1.log" "$VDIR/mark.nr1")
+    # Join with a newline: command substitution strips trailing
+    # newlines, so direct concatenation merged nr0's last line with
+    # nr1's first -- a RING/+CLIP there was lost.
+    [ -n "$_u1" ] && urc="$urc
+$_u1"
     [ -n "$urc" ] || return 0
     _n=$(printf '%s\n' "$urc" | clip_number)
     [ -n "$_n" ] && ring_num=$_n

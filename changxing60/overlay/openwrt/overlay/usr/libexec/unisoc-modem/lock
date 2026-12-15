@@ -42,12 +42,54 @@ DEADLINE=$(( $(uptime_s) + TOTAL ))
 # the applet); fail when the total budget is already spent, so a
 # later step never starts a fresh multi-minute wait.
 budget() {
-    TO=
+    TO_SECS=0
     [ -n "$HAVE_TO" ] || return 0
     _left=$(( DEADLINE - $(uptime_s) ))
     [ "$_left" -gt 0 ] || return 1
     [ "$_left" -gt "$1" ] && _left=$1
-    TO="timeout $_left"
+    TO_SECS=$_left
+}
+# run_to SECS CMD...: timeout that kills the whole process group.
+# timeout(1) kills only its direct child; lock.real's children (the
+# AT client mid-write) kept mutating locks after the caller was told
+# it timed out. setsid + kill -- -pid ends the tree; rc 124 as before.
+run_to() {
+    _secs=$1; shift
+    if [ "$_secs" -le 0 ] || ! command -v setsid >/dev/null 2>&1; then
+        "$@"
+        return $?
+    fi
+    setsid "$@" &
+    _pid=$!
+    _end=$(( $(uptime_s) + _secs ))
+    while kill -0 "$_pid" 2>/dev/null; do
+        if [ "$(uptime_s)" -ge "$_end" ]; then
+            kill -TERM -"$_pid" 2>/dev/null
+            sleep 2
+            kill -KILL -"$_pid" 2>/dev/null
+            wait "$_pid" 2>/dev/null
+            return 124
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    wait "$_pid"
+    return $?
+}
+# Serialize lock.real applies/replays in the wrapper: lock.real's own
+# apply lock is upstream's, and two wrappers racing it (console +
+# boot replay) interleaved writes. Status stays unserialized.
+LOCK_HELD=
+lock_real() {
+    if [ -z "$LOCK_HELD" ]; then
+        LOCK_HELD=1
+        if command -v flock >/dev/null 2>&1; then
+            exec 8>>/run/unisoc-lock-apply.lock
+            _left=$(( DEADLINE - $(uptime_s) ))
+            [ "$_left" -gt 0 ] || _left=1
+            flock -w "$_left" 8 || { printf '{"ok":0,"error":"another lock apply is running"}\n'; return 1; }
+        fi
+    fi
+    run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@"
 }
 # JSON-escape a string for embedding in an error object: backslash, quote
 # and every control character (a raw newline/tab in snap_err used to break
@@ -71,14 +113,14 @@ if [ "${1:-} ${2:-}" = "apply reset" ] && [ $# -eq 3 ] && [ "$3" != auto ]; then
     exit 1
 fi
 case "${1:-} ${2:-}" in
-    "apply reset") budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }; exec $TO /usr/libexec/unisoc-modem/lock.real reset ;;
+    "apply reset") budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }; lock_real reset; exit $? ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
         exit 1 ;;
     "apply cell")
         if [ "${3:-}" = auto ]; then
             budget 45 || { printf '{"ok":0,"error":"cell lock timed out resolving the serving cell"}\n'; exit 1; }
-            snap=$($TO /opt/changxing60/bin/changxing60-net-status --json 2>/dev/null); snap_rc=$?
+            snap=$(run_to "$TO_SECS" /opt/changxing60/bin/changxing60-net-status --json 2>/dev/null); snap_rc=$?
             # A killed collector (124) reports timeout first: whatever
             # partial output it printed before the kill is not an
             # answer, and passing its error field through dressed a
@@ -134,7 +176,7 @@ case "${1:-} ${2:-}" in
                     exit 1
                 fi
                 tried=1
-                last_out=$($TO /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
+                last_out=$(lock_real apply cell "$rat:$fr,$pc")
                 last_rc=$?
                 if [ "$last_rc" = 0 ]; then
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"
@@ -163,7 +205,7 @@ case "${1:-} ${2:-}" in
                         *'"The modem refused a write"'*|*'"The saved locks could not be cleared"'*|*'"No serving cell to lock to"'*)
                             ;;
                         *)
-                            if ! budget $TOTAL || ! $TO /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
+                            if ! budget $TOTAL || ! lock_real reset >/dev/null 2>&1; then
                                 printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
                                 exit 1
                             fi
@@ -196,7 +238,7 @@ esac
 case "${1:-} ${2:-}" in
     "apply band"|"apply mode"|"apply cell")
         budget $TOTAL || { printf '{"ok":0,"error":"lock apply timed out before starting"}\n'; exit 1; }
-        out=$($TO /usr/libexec/unisoc-modem/lock.real "$@"); rc=$?
+        out=$(lock_real "$@"); rc=$?
         if [ "$rc" = 124 ]; then
             printf '{"ok":0,"error":"lock apply timed out; do not retry immediately, it may still be queued"}\n'
             exit 1
@@ -208,4 +250,5 @@ esac
 # passthrough hung the plugin call (and uhttpd's script slot) for ever.
 if [ "${1:-}" = replay ]; then _cap=90; else _cap=60; fi
 budget $_cap || { printf '{"ok":0,"error":"lock command timed out before starting"}\n'; exit 1; }
-exec $TO /usr/libexec/unisoc-modem/lock.real "$@"
+if [ "${1:-}" = replay ]; then lock_real "$@"; else run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@"; fi
+exit $?

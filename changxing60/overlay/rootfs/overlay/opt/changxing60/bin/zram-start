@@ -1,21 +1,26 @@
 #!/bin/sh
 # Compressed swap in RAM: about half of RAM as lz4-compressed zram, preferred over any other swap.
-set -e
+# No set -e: a zram hiccup must not fail the boot script that calls this.
 # timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
 # if it is absent run the load directly -- a missing timeout must not skip the module.
 PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 # OpenWrt's modprobe (ubox kmodloader) ignores module parameters, so ask for the module by name and
 # let it default to one device.
-[ -e /sys/block/zram0 ] || $TO modprobe zram
+[ -e /sys/block/zram0 ] || $TO modprobe zram 2>/dev/null
+[ -e /sys/block/zram0 ] || { echo "zram-start: no zram0 (module failed?)" >&2; exit 0; }
 # busybox swapon has no --show, and re-running this script must not reset a zram that is already
 # swapping: /proc/swaps is the portable check.
 if ! grep -q "^/dev/zram0 " /proc/swaps; then
     size=$(awk '/MemTotal/ {printf "%d", $2 / 2}' /proc/meminfo)
     echo 1 > /sys/block/zram0/reset 2>/dev/null || true
     echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-    echo "${size}K" > /sys/block/zram0/disksize
-    mkswap /dev/zram0 >/dev/null
-    swapon -p 100 /dev/zram0
+    # disksize write fails EBUSY if already sized (re-run after a
+    # failed mkswap): only size an unsized device.
+    if [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = 0 ]; then
+        echo "${size}K" > /sys/block/zram0/disksize 2>/dev/null || { echo "zram-start: disksize write failed" >&2; exit 0; }
+    fi
+    mkswap /dev/zram0 >/dev/null 2>&1 || { echo "zram-start: mkswap failed" >&2; exit 0; }
+    swapon -p 100 /dev/zram0 2>/dev/null || echo "zram-start: swapon failed" >&2
 fi
-sysctl -qw vm.swappiness=100 vm.page-cluster=0
+sysctl -qw vm.swappiness=100 vm.page-cluster=0 2>/dev/null || true

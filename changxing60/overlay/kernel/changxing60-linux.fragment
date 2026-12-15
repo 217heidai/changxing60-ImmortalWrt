@@ -232,3 +232,15 @@ CONFIG_SAR_PARA="default"
 # uses the SQC stack above (CONFIG_VENDOR_SQC_BQ2560X=m) and device.config
 # leaves this off -- two drivers for one charger chip must not both ship.
 # CONFIG_CHARGER_BQ2560X is not set
+
+# Select-forced by the enables above (NFS/CIFS, nftables, checkpoint
+# restore, crypto): device.config has these off, olddefconfig flips
+# them on. Named here so the device.config diff gate in
+# build-linux.sh records the intent instead of failing the build.
+CONFIG_DNS_RESOLVER=m
+CONFIG_NET_L3_MASTER_DEV=y
+CONFIG_PROC_CHILDREN=y
+CONFIG_SECURITY_PATH=y
+CONFIG_CRYPTO_DH=y
+CONFIG_CRYPTO_MD4=m
+CONFIG_CRC_ITU_T=y

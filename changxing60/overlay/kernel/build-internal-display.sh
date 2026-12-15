@@ -35,6 +35,13 @@ rm -rf $D && cp -r $K/drivers/gpu/drm/sprd $D
 # The in-tree Makefile points -I at $(srctree)/$(src)/../../../devfreq/apsys, which is not where the
 # external copy sits; repoint both include paths at absolute locations inside the build container.
 sed -i "s#-I \$(srctree)/\$(src)/../../../devfreq/apsys/#-I $K/drivers/devfreq/apsys/#; s#-I \$(srctree)/\$(src)\$#-I $D#" $D/Makefile
+# sed succeeds silently when a pattern no longer matches (upstream
+# Makefile drift): read both rewrites back, and the old paths gone.
+grep -qF -- "-I $K/drivers/devfreq/apsys/" $D/Makefile || { echo "build-internal-display: apsys include rewrite did not apply" >&2; exit 1; }
+grep -qF -- "-I $D" $D/Makefile || { echo "build-internal-display: self include rewrite did not apply" >&2; exit 1; }
+if grep -qF 'devfreq/apsys' $D/Makefile && ! grep -qF -- "-I $K/drivers/devfreq/apsys/" $D/Makefile; then
+    echo "build-internal-display: stale apsys include path remains" >&2; exit 1
+fi
 
 # The device tree also carries the DPU1/DPTX external-display path, and dpu1@31880000 is
 # status=okay on this board. The component master matches it as a crtc port, but this build has no
@@ -52,6 +59,7 @@ patch -p1 -N -s -d $D < /work/patches/drm-skip-unbuilt-display-components.patch
 # which would put a voltage-voting subsystem next to the display power domain.)
 cp -r /work/ext-dpu-dvfs-stub $D/stub
 sed -i "/^obj-\$(CONFIG_DRM_SPRD) += sprd-drm.o/i sprd-drm-y += stub/dpu_dvfs_stub.o" $D/Makefile
+grep -qxF 'sprd-drm-y += stub/dpu_dvfs_stub.o' $D/Makefile || { echo "build-internal-display: dpu_dvfs stub line was not inserted (obj-\$(CONFIG_DRM_SPRD) anchor moved?)" >&2; exit 1; }
 
 cd $K
 $M M=$D \

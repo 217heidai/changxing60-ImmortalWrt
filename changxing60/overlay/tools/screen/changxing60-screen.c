@@ -214,24 +214,50 @@ static int run_cmd_all(const char *cmd, char *out, size_t n)
 }
 
 /* ---------- DRM ---------- */
-static int drm_open_card(void)
+static int drm_card_is_sprd(int i)
 {
-	for (int i = 0; i < 8; i++) {
-		char path[32];
-		snprintf(path, sizeof path, "/dev/dri/card%d", i);
-		int fd = open(path, O_RDWR | O_CLOEXEC);
-		if (fd >= 0) {
-			fprintf(stderr, "changxing60-screen: using %s\n", path);
-			return fd;
-		}
-	}
-	return -1;
+	char path[128], link[256];
+	snprintf(path, sizeof path, "/sys/class/drm/card%d/device/driver", i);
+	ssize_t n = readlink(path, link, sizeof link - 1);
+	if (n < 0) return 0;
+	link[n] = 0;
+	return strstr(link, "sprd") != NULL;
 }
+
+static int drm_init_card(int fd);
 
 static int drm_init(void)
 {
-	drm_fd = drm_open_card();
-	if (drm_fd < 0) { fprintf(stderr, "changxing60-screen: no /dev/dri/card*: %s\n", strerror(errno)); return -1; }
+	/* Every card, sprd-bound first: the first openable card may be the
+	 * GPU with no connector, and giving up there left the panel dark
+	 * while the sprd card sat at card1. */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < 8; i++) {
+			if ((pass == 0) != (drm_card_is_sprd(i) != 0)) continue;
+			char path[32];
+			snprintf(path, sizeof path, "/dev/dri/card%d", i);
+			int fd = open(path, O_RDWR | O_CLOEXEC);
+			if (fd < 0) continue;
+			drm_fd = fd;
+			if (drm_init_card(fd) == 0) {
+				fprintf(stderr, "changxing60-screen: using %s\n", path);
+				return 0;
+			}
+			fprintf(stderr, "changxing60-screen: %s unusable, trying next card\n", path);
+			for (int b = 0; b < 2; b++)
+				if (fb_buf[b]) { munmap(fb_buf[b], fb_size); fb_buf[b] = NULL; }
+			fb = NULL;
+			close(fd);
+			drm_fd = -1;
+		}
+	}
+	fprintf(stderr, "changxing60-screen: no usable /dev/dri/card*\n");
+	return -1;
+}
+
+static int drm_init_card(int fd)
+{
+	(void)fd;
 
 	struct drm_mode_card_res res;
 	memset(&res, 0, sizeof res);
@@ -392,26 +418,32 @@ static int drm_init(void)
  * the visible partial frame from "the whole repaint" to a single fast blit. */
 static int flip_wait(int ms)
 {
-	fd_set rfds;
-	struct timeval tv;
-	FD_ZERO(&rfds);
-	FD_SET(drm_fd, &rfds);
-	tv.tv_sec = ms / 1000;
-	tv.tv_usec = (ms % 1000) * 1000;
-	if (select(drm_fd + 1, &rfds, NULL, NULL, &tv) <= 0) return -1;
-
-	char buf[256];
-	ssize_t n = read(drm_fd, buf, sizeof buf);
-	for (ssize_t off = 0; off + (ssize_t)sizeof(struct drm_event) <= n; ) {
-		struct drm_event *e = (struct drm_event *)(buf + off);
-		if (e->type == DRM_EVENT_FLIP_COMPLETE) return 0;
-		if (e->length < sizeof(struct drm_event)) break;
-		off += e->length;
+	long deadline = mono_ms() + ms;
+	for (;;) {
+		long left = deadline - mono_ms();
+		if (left <= 0) return -1;
+		fd_set rfds;
+		struct timeval tv = { left / 1000, (left % 1000) * 1000 };
+		FD_ZERO(&rfds);
+		FD_SET(drm_fd, &rfds);
+		int r = select(drm_fd + 1, &rfds, NULL, NULL, &tv);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) return -1;
+		char buf[256];
+		ssize_t n = read(drm_fd, buf, sizeof buf);
+		if (n <= 0) return -1;
+		for (ssize_t off = 0; off + (ssize_t)sizeof(struct drm_event) <= n; ) {
+			struct drm_event *e = (struct drm_event *)(buf + off);
+			if (e->type == DRM_EVENT_FLIP_COMPLETE) return 0;
+			if (e->length < sizeof(struct drm_event)) break;
+			off += e->length;
+		}
+		/* another event (vblank) first: keep waiting to the deadline */
 	}
-	return -1;
 }
 
-static int flip_pending = 0;       /* a flip ioctl succeeded but its event has not landed yet */
+static int flip_pending = 0;
+static long flip_since_ms = 0;       /* a flip ioctl succeeded but its event has not landed yet */
 
 /* Drain a pending flip. Returns 1 when no flip is outstanding (scan_buf/fb
  * are then consistent again), 0 when it is still in flight -- the caller
@@ -420,7 +452,18 @@ static int flip_pending = 0;       /* a flip ioctl succeeded but its event has n
 static int flip_drain(int ms)
 {
 	if (!flip_pending) return 1;
-	if (flip_wait(ms) != 0) return 0;
+	if (flip_wait(ms) != 0) {
+		/* A flip that never completes froze the panel for good:
+		 * render() kept refusing to draw into the pending target.
+		 * After 2 s give up on flips and copy the finished frame
+		 * over the still-scanned buffer; stay in copy mode. */
+		if (mono_ms() - flip_since_ms < 2000) return 0;
+		fprintf(stderr, "changxing60-screen: page flip never completed, switching to buffer copy\n");
+		flip_pending = 0;
+		flip_mode = 0;
+		memcpy(fb_buf[scan_buf], fb_buf[scan_buf ^ 1], fb_size);
+		return 1;
+	}
 	flip_pending = 0;
 	scan_buf ^= 1;
 	fb = fb_buf[scan_buf ^ 1];
@@ -444,6 +487,7 @@ static void present(void)
 		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
 		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
 			flip_pending = 1;
+			flip_since_ms = mono_ms();
 			flip_drain(500);   /* usually completes at the next vblank */
 			return;
 		}
@@ -610,7 +654,7 @@ static void idle_tick(void)
 struct wifi_sta { char mac[18]; int signal; };
 struct wifi_sta sta[16];
 static int sta_n = 0;
-static char ssid[64] = "?", psk[64] = "-", wifi_addr[18] = "-", wifi_ch[16] = "-";
+static char ssid[64] = "?", psk[80] = "-"   /* 64-hex raw PSK + NUL does not fit 64 */, wifi_addr[18] = "-", wifi_ch[16] = "-";
 static int wifi_clients = 0;
 static char wan_if[24] = "sipa_eth0", wan_ip[40] = "-", wan_mask[8] = "-", wan_state[12] = "-";
 static unsigned long long wan_rx = 0, wan_tx = 0, wlan_rx = 0, wlan_tx = 0;
@@ -688,6 +732,7 @@ static void read_voice(void)
 	/* Freshness: voiced heartbeats the file while alive; a state older
 	 * than 30 s is a dead daemon's leftover, not a call still up. */
 	if (stat(vc_state_file, &vst) != 0 || time(NULL) - vst.st_mtime > 30 ||
+	    vst.st_mtime > time(NULL) + 5 ||
 	    read_file_all(vc_state_file, buf, sizeof buf) < 0) {
 		snprintf(vc_state, sizeof vc_state, "idle");
 		vc_dir[0] = vc_number[0] = vc_name[0] = 0;
@@ -721,7 +766,7 @@ static void fmt_dur(long long secs, char *out, size_t n)
  * seconds -- changxing60-at alone waits up to 90 s for it -- while this program repaints every two
  * seconds. Run one in the foreground and the panel freezes on the very page whose job is to show
  * what the call is doing. setsid so a restart of this process does not take the command with it,
- * and the child reaps itself (SIGCHLD is ignored in main).
+ * Double-forked so it is reaped by init without SIGCHLD=SIG_IGN.
  *
  * CHANGXING60_SCREEN_DRYRUN records the subcommand instead of running it, which is how the host test
  * checks which key does what without a modem. */
@@ -738,14 +783,25 @@ static void voice_cmd_run(const char *sub)
 		fprintf(stderr, "changxing60-screen: %s %s: fork: %s\n", vc_bin, sub, strerror(errno));
 		return;
 	}
-	if (pid == 0) {
+	if (pid > 0) {
+		/* Reap the intermediate child at once; the grandchild is
+		 * reparented and reaped by init. SIGCHLD must stay default:
+		 * SIG_IGN made run_cmd_t's waitpid fail with ECHILD, so a
+		 * failed command read as exit 0 and kill(-pid) could hit a
+		 * recycled process group. */
+		int st;
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+		fprintf(stderr, "changxing60-screen: %s %s\n", vc_bin, sub);
+		return;
+	}
+	if (fork() != 0) _exit(0);
+	{
 		setsid();
 		int fd = open("/dev/null", O_RDWR);
 		if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
 		execl(vc_bin, vc_bin, sub, (char *)NULL);
 		_exit(127);
 	}
-	fprintf(stderr, "changxing60-screen: %s %s (pid %d)\n", vc_bin, sub, (int)pid);
 }
 
 static void draw_centred(int y, int scale, u32 color, const char *s)
@@ -1073,10 +1129,18 @@ static void read_system(void)
 		struct dirent *e;
 		while ((e = readdir(d))) {
 			if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
-			char p[160];
+			char p[160], ty[64] = "";
+			snprintf(p, sizeof p, "/sys/class/thermal/%.60s/type", e->d_name);
+			read_file_str(p, ty, sizeof ty);
+			/* Not every zone is the SoC: battery/charger/virtual/
+			 * GPU readings fed the "System" temperature. */
+			if (strstr(ty, "batt") || strstr(ty, "charg") || strstr(ty, "virtual") ||
+			    strstr(ty, "gpu") || strstr(ty, "GPU") || strstr(ty, "mali") ||
+			    strstr(ty, "modem") || strstr(ty, "pmic") || strstr(ty, "sc27xx"))
+				continue;
 			snprintf(p, sizeof p, "/sys/class/thermal/%.60s/temp", e->d_name);
 			long long t = read_file_ll(p);
-			if (t > 0 && t < 200000 && (int)t > temp_max) temp_max = (int)t;
+			if (t > -20000 && t < 125000 && (int)t > temp_max) temp_max = (int)t;
 		}
 		closedir(d);
 	}
@@ -1104,7 +1168,10 @@ static void read_system(void)
 			snprintf(batt_status, sizeof batt_status, "%.15s", b);
 		snprintf(p, sizeof p, "/sys/class/power_supply/%.30s/voltage_now", ps[i]);
 		long long v = read_file_ll(p);
-		if (v > 0 && batt_volt == 0) batt_volt = (int)(v / 1000);
+		/* Cell voltage only: a charger node's VBUS (5/9 V) is not
+		 * the battery. uV normally, mV on some drivers. */
+		if (batt_volt == 0 && v >= 2500000 && v <= 5000000) batt_volt = (int)(v / 1000);
+		else if (batt_volt == 0 && v >= 2500 && v <= 5000) batt_volt = (int)v;
 	}
 	if (batt_status[0] == '-') snprintf(batt_status, sizeof batt_status, "Unknown");
 }
@@ -1718,6 +1785,15 @@ static int dump_ppm(const char *path)
 int main(int argc, char **argv)
 {
 	int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
+	if (argc > 1 && !once && strcmp(argv[1], "--shot") != 0 &&
+	    strcmp(argv[1], "--dump") != 0 && strcmp(argv[1], "--bootlog") != 0) {
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		return 2;
+	}
+	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3)) {
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		return 2;
+	}
 	/* --shot FILE: one modeset + one render, then write the scanout buffer out as a PPM. Same
 	 * path as --once but it hands back what the panel is actually being fed, so the layout can
 	 * be checked from the host (over ssh) instead of by looking at the device. */
@@ -1725,10 +1801,8 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGPIPE, SIG_IGN);
-	/* voice_cmd_run() forks and never waits: the child is the voice CLI, which outlives nothing in
-	 * particular and reports through the state file. Without this every answer and hang-up would
-	 * leave a zombie behind for the life of the boot. */
-	signal(SIGCHLD, SIG_IGN);
+	/* No SIGCHLD=SIG_IGN: run_cmd_t() needs waitpid() for the real exit
+	 * status; voice_cmd_run() double-forks instead. */
 
 	if (argc > 2 && strcmp(argv[1], "--dump") == 0) {
 		/* No DRM, no panel: build a frame in ordinary memory from a representative sample of
@@ -1758,7 +1832,7 @@ int main(int argc, char **argv)
 		return dump_ppm(argv[2]) == 0 ? 0 : 1;
 	}
 
-	if (once || shot) present_enabled = 0;   /* both dump the drawn buffer, not the panel */
+	if (shot) present_enabled = 0;   /* --shot dumps the drawn buffer; --once must present it */
 
 	if (drm_init() < 0) return 1;
 	if (backlight_find() == 0) {
@@ -1800,8 +1874,12 @@ int main(int argc, char **argv)
 		for (int i = 0; r > 0 && i < in_n; i++) {
 			if (!FD_ISSET(in_fd[i], &rfds)) continue;
 			struct input_event ev;
-			ssize_t got;
-			while ((got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev) {
+			ssize_t got = 0;
+			/* Cap per tick: a touch stream refills the queue as
+			 * fast as it drains, and an unbounded drain starved
+			 * the repaint (and spun this loop). */
+			for (int budget = 64; budget > 0 &&
+			     (got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev; budget--) {
 				if (ev.type == EV_KEY && ev.value == 1) {
 					/* Press only, monotonic: releases used to eat the
 					 * debounce window and swallow the next press, and a
@@ -1819,8 +1897,15 @@ int main(int argc, char **argv)
 		}
 		/* cheap, and it keeps the key path alive across renumbering: a device that appeared
 		 * after startup is picked up here rather than being missed until the next restart */
-		if (input_scan())
-			fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
+		{
+			static long last_scan_ms = 0;
+			long scan_now = mono_ms();
+			if (scan_now - last_scan_ms >= 2000) {
+				last_scan_ms = scan_now;
+				if (input_scan())
+					fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
+			}
+		}
 		/* Read the call state before the dark check below, because a call is the one thing that
 		 * must not wait for a key press to be seen: this panel is the only display, and an
 		 * incoming call left behind a dark backlight is a call nobody answers. It also has to be

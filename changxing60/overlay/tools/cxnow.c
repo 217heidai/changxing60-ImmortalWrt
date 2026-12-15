@@ -16,25 +16,59 @@
 #include <arpa/inet.h>
 #include <strings.h>
 #include <sys/time.h>
+#include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 
 static int port = 9999;
+/* Whole-run deadline, as cxpick: per-read timeouts alone let a
+ * trickling controller hold cxnow (and the panel refresh) unbounded. */
+static long deadline_ms;
+static long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static long left_ms(void) { return deadline_ms - now_ms(); }
 
 /* One HTTP exchange with 3 s socket timeouts, a checked 2xx status and
  * truncation detection: a wedged controller used to hang the panel helper
  * for ever, and a 404/500 body was parsed as if it were data. */
 static int http(const char *path, char *out, int outsz)
 {
+	if (left_ms() <= 0) return -1;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
-	struct timeval tv = { 3, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+	/* Non-blocking connect bounded by the deadline, as cxpick:
+	 * SO_SNDTIMEO does not bound a blocking connect(). */
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return -1; }
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+		if (errno != EINPROGRESS) { close(fd); return -1; }
+		long left = left_ms();
+		struct pollfd pfd = { fd, POLLOUT, 0 };
+		int err = 0; socklen_t elen = sizeof err;
+		if (left <= 0 || poll(&pfd, 1, (int)(left < 3000 ? left : 3000)) <= 0 ||
+		    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err) {
+			close(fd); return -1;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) < 0) { close(fd); return -1; }
+	{
+		long left = left_ms();
+		if (left <= 0) { close(fd); return -1; }
+		long cap = left < 3000 ? left : 3000;
+		struct timeval tv = { cap / 1000, (cap % 1000) * 1000 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	}
 
 	char req[1024];
 	int n = snprintf(req, sizeof req,
@@ -43,6 +77,11 @@ static int http(const char *path, char *out, int outsz)
 	if (write(fd, req, n) != n) { close(fd); return -1; }
 	int total = 0, truncated = 0;
 	for (;;) {
+		long left = left_ms();
+		if (left <= 0) { close(fd); return -1; }
+		long cap = left < 3000 ? left : 3000;
+		struct timeval tv = { cap / 1000, (cap % 1000) * 1000 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 		if (total >= outsz - 1) {
 			char extra;
 			if (read(fd, &extra, 1) > 0) truncated = 1;
@@ -161,6 +200,38 @@ static char *strval(char *p, const char *key, char *out, int n)
 	return json_decode(p + strlen(pat), out, n);
 }
 
+/* End of the JSON object starting at p (its '{' may be preceded by
+ * "\"name\":"): brace matching that skips strings. Searches for
+ * type/now/history must stay inside the node's own object -- an
+ * unbounded strstr borrowed the next node's history/type. */
+static char *obj_end(char *p)
+{
+	char *o = strchr(p, '{');
+	if (!o) return p + strlen(p);
+	int depth = 0, in_str = 0, esc = 0;
+	for (char *q = o; *q; q++) {
+		if (in_str) {
+			if (esc) esc = 0;
+			else if (*q == '\\') esc = 1;
+			else if (*q == '"') in_str = 0;
+			continue;
+		}
+		if (*q == '"') in_str = 1;
+		else if (*q == '{') depth++;
+		else if (*q == '}' && --depth == 0) return q + 1;
+	}
+	return o + strlen(o);
+}
+static char *strval_in(char *p, char *end, const char *key, char *out, int n)
+{
+	char pat[64];
+	snprintf(pat, sizeof pat, "\"%s\":\"", key);
+	char *q = strstr(p, pat);
+	if (!q || q >= end) return NULL;
+	char *r = json_decode(q + strlen(pat), out, n);
+	return r && r <= end ? r : NULL;
+}
+
 /* Ranking for the selector to start from: 3 = the config's main selector, 0 = mihomo's built-in
  * GLOBAL (only used when nothing else exists), 1 = a manual-switch selector, 2 = anything else. */
 static int group_rank(const char *n)
@@ -186,7 +257,7 @@ static int is_group(const char *t)
 static char *find_obj(char *buf, const char *name)
 {
 	/* name is decoded; the document carries it JSON-escaped */
-	char pat[560];
+	char pat[832];
 	int o = snprintf(pat, sizeof pat, "\"");
 	for (const char *s = name; *s && o < (int)sizeof pat - 8; s++) {
 		unsigned char c = (unsigned char)*s;
@@ -257,7 +328,19 @@ static void display_name(const char *in, char *out, int n)
 int main(void)
 {
 	const char *env = getenv("CLASH_PORT");
-	if (env) port = atoi(env);
+	if (env) {
+		/* Same validation as cxpick: atoi turned junk/>65535 into
+		 * some other service's port. */
+		char *end = NULL;
+		errno = 0;
+		long v = strtol(env, &end, 10);
+		if (errno || end == env || *end || v < 1 || v > 65535) {
+			fprintf(stderr, "cxnow: bad CLASH_PORT '%s'\n", env);
+			return 2;
+		}
+		port = (int)v;
+	}
+	deadline_ms = now_ms() + 10000;
 
 	char *buf = malloc(1 << 20);
 	if (!buf) return 1;
@@ -267,7 +350,7 @@ int main(void)
 	 * first, and GLOBAL is a selector too -- walking from it lands on whatever GLOBAL happens to
 	 * hold ("🛑 广告拦截" -> DIRECT), not on the node carrying traffic. Prefer the config's main
 	 * group by name; fall back to the first selector that is not one of the built-ins. */
-	char group[128] = "";
+	char group[256] = "";
 	int best = -1;
 	char *p = buf;
 	while ((p = strstr(p, "\"type\":\"Selector\""))) {
@@ -276,7 +359,7 @@ int main(void)
 		char *last = NULL, *scan = start;
 		while ((scan = strstr(scan, "\"name\":\"")) && scan < p) { last = scan; scan += 8; }
 		if (last) {
-			char g[128] = "";
+			char g[256] = "";
 			strval(last, "name", g, sizeof g);
 			int rank = group_rank(g);
 			if (g[0] && rank > best) { best = rank; snprintf(group, sizeof group, "%s", g); }
@@ -286,33 +369,37 @@ int main(void)
 	}
 	if (!group[0]) { free(buf); return 3; }
 
-	char cur[128];
+	char cur[256];
 	snprintf(cur, sizeof cur, "%s", group);
 	char *obj = NULL;
+	char *objend = NULL;
 	for (int depth = 0; depth < 8; depth++) {
 		obj = find_obj(buf, cur);
 		if (!obj) break;
-		char t[32] = "", nxt[128] = "";
-		strval(obj, "type", t, sizeof t);
+		objend = obj_end(obj);
+		char t[32] = "", nxt[256] = "";
+		strval_in(obj, objend, "type", t, sizeof t);
 		if (!is_group(t)) break;
-		if (!strval(obj, "now", nxt, sizeof nxt) || !nxt[0]) break;
+		if (!strval_in(obj, objend, "now", nxt, sizeof nxt) || !nxt[0]) break;
 		snprintf(cur, sizeof cur, "%s", nxt);
 	}
 
 	int delay = -1;
-	if (obj) {
+	if (obj && objend) {
+		/* This node's history only, inside its own object. */
 		char *h = strstr(obj, "\"history\":[");
-		if (h) {
+		if (h && h < objend) {
 			char *end = strchr(h, ']');
+			if (!end || end > objend) end = objend;
 			char *q = h;
-			while ((q = strstr(q, "\"delay\":")) && (!end || q < end)) {
+			while ((q = strstr(q, "\"delay\":")) && q < end) {
 				delay = atoi(q + 8);
 				q += 8;
 			}
 		}
 	}
 
-	char label[160];
+	char label[320];
 	display_name(cur, label, sizeof label);
 	FILE *f = fopen("/tmp/sc-now", "w");
 	if (f) { fprintf(f, "%s\n", label); fclose(f); }

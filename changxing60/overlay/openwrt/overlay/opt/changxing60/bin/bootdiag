@@ -84,24 +84,28 @@ dump() {
 	echo "--- deferred"; cat /sys/kernel/debug/devices_deferred 2>&1
 	echo "--- usb gadget"; cat $G/UDC 2>&1; ls $G 2>&1 | tr '\n' ' '; echo
 	echo "--- net"; ip -br addr 2>&1; ip route 2>&1
-	echo "--- wifi"; iw dev 2>&1 | head -30
-	echo "--- wireless status"; ubus call network.wireless status 2>&1 | head -60
+	echo "--- wifi"; timeout 5 iw dev 2>&1 | head -30
+	echo "--- wireless status"; timeout 5 ubus call network.wireless status 2>&1 | head -60
 	echo "--- wifi iface"; ubus list 2>/dev/null | grep -i 'wifi\|hostapd\|wireless' | tr '\n' ' '; echo
-	echo "--- wan"; ubus call network.interface.wan status 2>&1 | head -40
+	echo "--- wan"; timeout 5 ubus call network.interface.wan status 2>&1 | head -40
 	echo "--- sipa"; cat /sys/kernel/debug/sipa/rm_res 2>&1 | head -20; cat /tmp/changxing60-wan-health 2>&1
 	# The one line that says *why* the previous boot ended, written by whoever called reboot (see the
 	# note() in mobile-data / hotspot-watch). It lives on the ext4, so it survives the reboot that the
 	# volatile logger ring does not.
 	echo "--- selfheal"; tail -n 10 /root/selfheal.log 2>&1
 	echo "--- ip rules"; ip rule 2>&1; ip -6 route 2>&1 | head -10
-	echo "--- logread"; logread 2>&1 | tail -c 120000
-	echo "--- dmesg"; dmesg 2>&1 | tail -c 200000
+	echo "--- logread"; timeout 10 logread 2>&1 | tail -c 120000
+	echo "--- dmesg"; timeout 10 dmesg 2>&1 | tail -c 200000
 	echo "--- ps"; ps 2>&1 | head -40
 	echo "=== bootdiag end"
 }
 
 mkdir -p $D 2>/dev/null
 chmod 700 $D 2>/dev/null
+# Cron runs this every minute; a dump whose ubus/logread hangs used
+# to stack overlapping copies racing the count and the prune.
+exec 9>/tmp/bootdiag.lock
+flock -n 9 || exit 0
 u=$(up)
 
 # Dumps: the per-boot count must live somewhere volatile -- /tmp -- and not in the dump directory
@@ -122,9 +126,16 @@ n=$(cat /tmp/bootdiag.dumps 2>/dev/null || echo 0)
 case "$n" in ''|*[!0-9]*) n=0 ;; esac
 if [ "$u" -lt "$MAXUPTIME" ] && [ "$n" -lt "$MAXDUMPS" ]; then
 	echo $((n + 1)) > /tmp/bootdiag.dumps
-	dump > $D/$(printf '%05d' "$u")s.log 2>&1
-	ls -t $D/*.log 2>/dev/null | tail -n +$((MAXKEEP + 1)) | while read -r f; do rm -f "$f"; done
+	# tmp + rename: a reader (or the prune) never sees a half dump,
+	# and a killed dump leaves no truncated .log as evidence.
+	tmp=$D/.tmp.$$
+	dump > "$tmp" 2>&1 && mv "$tmp" $D/$(printf '%05d' "$u")s.log || rm -f "$tmp"
 fi
+# Prune every run, not only while dumping: after MAXUPTIME the old
+# dumps otherwise sat past MAXKEEP for the rest of the boot. Stale
+# tmp files from killed runs go too.
+rm -f $D/.tmp.* 2>/dev/null
+ls -t $D/*.log 2>/dev/null | tail -n +$((MAXKEEP + 1)) | while read -r f; do rm -f "$f"; done
 
 # USB: worth retrying for a while after boot, then stop touching the hardware
 [ "$u" -lt "$MAXUPTIME" ] && usb_recover

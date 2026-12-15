@@ -13,6 +13,12 @@ subdirectories) and commit them. `.gitkeep` and this README are stripped
 again when CI stages the directory. `SHA256SUMS` pins all eleven files:
 `build-rootfs.sh` verifies it when present (the CI staging carries it)
 and keeps it out of the image; regenerate it whenever a blob changes.
+`wifi_board_config_aa.ini` and `wifi_board_config_aa.xpe.ini` are
+byte-identical on the 7552N (same sha256 in `SHA256SUMS`, confirmed
+against the committed set); `openwrt/build-rootfs.sh` gates that
+equality, so a copy from another variant fails the build. No other
+files belong in this directory: the build rejects extras beside the
+eleven plus `SHA256SUMS` (this README and `.gitkeep` excepted).
 The committed `bt_configure_pskey.ini` has `device_addr` zeroed --
 `bluetooth-start` supplies the per-device BDADDR at runtime, so no
 real device address belongs in this repo.

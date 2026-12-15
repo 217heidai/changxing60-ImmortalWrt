@@ -54,17 +54,22 @@ contact_name() {
     [ -s "$VCONTACTS" ] || return 0
     _q=$(digits "${1:-}")
     [ -n "$_q" ] || return 0
+    # Two passes in one awk: an exact match anywhere in the file beats
+    # a suffix match earlier in it (the old single pass returned the
+    # first suffix hit and never reached a later exact entry).
     awk -F'|' -v q="$_q" '
         {
             n = $1; gsub(/[^0-9]/, "", n)
             if (n == "") next
-            if (n == q) { print $2; exit }
-            if (length(n) >= 7 && length(q) >= 7) {
+            name = $2; for (i = 3; i <= NF; i++) name = name "|" $i
+            if (n == q) { print name; exact = 1; exit }
+            if (cand == "" && length(n) >= 7 && length(q) >= 7) {
                 if (length(n) > length(q)) {
-                    if (substr(n, length(n) - length(q) + 1) == q) { print $2; exit }
-                } else if (substr(q, length(q) - length(n) + 1) == n) { print $2; exit }
+                    if (substr(n, length(n) - length(q) + 1) == q) cand = name
+                } else if (substr(q, length(q) - length(n) + 1) == n) cand = name
             }
-        }' "$VCONTACTS"
+        }
+        END { if (!exact && cand != "") print cand }' "$VCONTACTS"
 }
 
 # state_read KEY: one field of the state file. Absent file, absent key and empty value all read as empty,

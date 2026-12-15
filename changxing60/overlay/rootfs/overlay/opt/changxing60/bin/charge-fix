@@ -79,6 +79,22 @@
 # Delete the file to remove the cap entirely.
 R=/sys/class/power_supply/bq2560x_charger/device/registers
 
+# Singleton: boot run + per-minute cron overlapped register writes.
+if command -v flock >/dev/null 2>&1; then
+	exec 9>>/run/changxing60-charge-fix.lock
+	flock -n 9 || exit 0
+fi
+rc=0
+# write_reg REG VAL: write, then read back; a silent failed write
+# used to be reported as fixed every minute.
+write_reg() {
+	echo "0 $1 $2" > "$R" 2>/dev/null || { echo "charge-fix: write REG$1=$2 failed"; rc=1; return 1; }
+	[ "$(reg "${1#0x}")" = "$2" ] || { echo "charge-fix: REG$1 readback $(reg "${1#0x}") != $2"; rc=1; return 1; }
+}
+# Only well-formed register reads are acted on: an empty/garbage read
+# (node present, register absent) triggered blind writes of all regs.
+reg_ok() { case $1 in 0x[0-9a-f][0-9a-f]) return 0 ;; *) return 1 ;; esac; }
+
 # S99 runs long before the vendor modules are all in; wait for the node to appear.
 i=0
 while [ $i -lt 60 ]; do
@@ -98,28 +114,38 @@ reg() { awk -v r="Reg[$1]" '$1 == r { print $3 }' "$R" 2>/dev/null; }
 val=$(reg 03)
 if [ "$val" = "0x2f" ]; then
 	echo "charge-fix: ITERM 960mA -> 180mA (REG0x03 $val -> 0x22)"
-	echo "0 0x03 0x22" > "$R"
+	write_reg 0x03 0x22
 fi
 
 # Input current limit: pin at 1.2 A whatever USB detection picked.
 val=$(reg 00)
-if [ "$val" != "0x0b" ]; then
-	echo "charge-fix: input limit REG0x00 $val -> 0x0b (IINLIM -> 1200 mA)"
-	echo "0 0x00 0x0b" > "$R"
+if reg_ok "$val"; then
+	# IINLIM is the low 6 bits; keep the rest of the register.
+	new=$(printf '0x%02x' $(( (val & 0xc0) | 0x0b )))
+	if [ "$val" != "$new" ]; then
+		echo "charge-fix: input limit REG0x00 $val -> $new (IINLIM -> 1200 mA)"
+		write_reg 0x00 "$new"
+	fi
 fi
 
 # Fast-charge current: a conservative 960 mA ceiling (not a spec; see header + power.md §10).
 val=$(reg 02)
-if [ "$val" != "0x90" ]; then
-	echo "charge-fix: charge current REG0x02 $val -> 0x90 (ICHG -> 960 mA)"
-	echo "0 0x02 0x90" > "$R"
+if reg_ok "$val"; then
+	new=$(printf '0x%02x' $(( (val & 0x80) | 0x10 )))   # keep BOOST_LIM, ICHG=16
+	if [ "$val" != "$new" ]; then
+		echo "charge-fix: charge current REG0x02 $val -> $new (ICHG -> 960 mA)"
+		write_reg 0x02 "$new"
+	fi
 fi
 
 # Charge-voltage ceiling: the vendor's own value for this pack.
 val=$(reg 04)
-if [ "$val" != "0x80" ]; then
-	echo "charge-fix: charge voltage REG0x04 $val -> 0x80 (VREG -> 4368 mV)"
-	echo "0 0x04 0x80" > "$R"
+if reg_ok "$val"; then
+	new=$(printf '0x%02x' $(( (val & 0x07) | 0x80 )))   # VREG[7:3]=16, keep low bits
+	if [ "$val" != "$new" ]; then
+		echo "charge-fix: charge voltage REG0x04 $val -> $new (VREG -> 4368 mV)"
+		write_reg 0x04 "$new"
+	fi
 fi
 
 # Optional top-off cap. 0x9a = probe value with charging on; 0x8a = same with
@@ -128,25 +154,38 @@ cap=$(cat /opt/changxing60/charge-cap 2>/dev/null)
 case "$cap" in
 ""|*[!0-9]*) cap="" ;;
 esac
+# Per-mille cap must be in range: 0 kept charging off for ever,
+# 99999 never capped, <40 made the hysteresis threshold negative.
+if [ -n "$cap" ] && { [ "$cap" -lt 100 ] || [ "$cap" -gt 1000 ]; }; then
+	echo "charge-fix: charge-cap $cap out of range (100-1000 per-mille); ignoring"
+	cap=""
+fi
 val=$(reg 01)
+reg_ok "$val" || val=""
 if [ -z "$cap" ]; then
 	# No cap configured: make sure a previously capped state is undone.
-	if [ "$val" = "0x8a" ]; then
-		echo "charge-fix: no charge-cap, charge on (REG0x01 -> 0x9a)"
-		echo "0 0x01 0x9a" > "$R"
+	# CHG_CONFIG is bit 4; toggle only it, keep the rest of REG0x01.
+	if [ -n "$val" ] && [ $((val & ~0x10)) -eq 0x0a ] && [ $((val & 0x10)) -eq 0 ]; then
+		new=$(printf '0x%02x' $((val | 0x10)))
+		echo "charge-fix: no charge-cap, charge on (REG0x01 $val -> $new)"
+		write_reg 0x01 "$new"
 	fi
 else
 	soc=$(cat /sys/class/power_supply/sc27xx-fgu/capacity 2>/dev/null)
 	case "$soc" in
 	""|*[!0-9]*) soc="" ;;
 	esac
-	if [ -n "$soc" ]; then
-		if [ "$soc" -ge "$cap" ] && [ "$val" != "0x8a" ]; then
-			echo "charge-fix: soc ${soc} >= cap $cap -> charge off (REG0x01 $val -> 0x8a)"
-			echo "0 0x01 0x8a" > "$R"
-		elif [ "$soc" -le $((cap - 40)) ] && [ "$val" != "0x9a" ]; then
-			echo "charge-fix: soc ${soc} <= $((cap - 40)) -> charge on (REG0x01 $val -> 0x9a)"
-			echo "0 0x01 0x9a" > "$R"
+	[ -n "$soc" ] && [ "$soc" -gt 1000 ] && soc=""
+	if [ -n "$soc" ] && [ -n "$val" ]; then
+		if [ "$soc" -ge "$cap" ] && [ $((val & 0x10)) -ne 0 ]; then
+			new=$(printf '0x%02x' $((val & ~0x10)))
+			echo "charge-fix: soc ${soc} >= cap $cap -> charge off (REG0x01 $val -> $new)"
+			write_reg 0x01 "$new"
+		elif [ "$soc" -le $((cap - 40)) ] && [ $((val & 0x10)) -eq 0 ]; then
+			new=$(printf '0x%02x' $((val | 0x10)))
+			echo "charge-fix: soc ${soc} <= $((cap - 40)) -> charge on (REG0x01 $val -> $new)"
+			write_reg 0x01 "$new"
 		fi
 	fi
 fi
+exit $rc

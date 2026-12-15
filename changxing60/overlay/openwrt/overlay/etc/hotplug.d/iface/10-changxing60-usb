@@ -4,17 +4,30 @@
 [ "$ACTION" = ifup ] && [ "$INTERFACE" = lan ] || exit 0
 stamp=/tmp/changxing60-usb-rebound
 now=$(cut -d. -f1 /proc/uptime)
-[ -e $stamp ] && [ $((now - $(cat $stamp))) -lt 20 ] && exit 0
-echo "$now" > $stamp
+# Serialize: two ifups raced the stamp check and double-rebound.
+exec 9>>/tmp/changxing60-usb-rebound.lock
+flock -n 9 || exit 0
+last=$(cat $stamp 2>/dev/null)
+case $last in ''|*[!0-9]*) last=0 ;; esac
+[ $((now - last)) -lt 20 ] && exit 0
 C=/sys/kernel/config
 grep -q " $C configfs" /proc/mounts || mount -t configfs configfs $C 2>/dev/null
 g=$C/usb_gadget/linux
 [ -e $g/UDC ] || exit 0
-udc=$(cat $g/UDC)
-[ -n "$udc" ] || udc=$(ls /sys/class/udc | head -1)
+udc=$(cat $g/UDC 2>/dev/null)
+[ -n "$udc" ] || udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+# No UDC: do not stamp -- stamping a failed attempt suppressed the
+# retry for 20 s after the UDC actually appeared.
+[ -n "$udc" ] || exit 0
+echo "$now" > $stamp
 (
 	sleep 2
 	echo "" > $g/UDC 2>/dev/null
 	sleep 1
-	echo "$udc" > $g/UDC && logger -t changxing60 "usb gadget re-enumerated on $udc"
+	if echo "$udc" > $g/UDC 2>/dev/null; then
+		logger -t changxing60 "usb gadget re-enumerated on $udc"
+	else
+		logger -t changxing60 "usb gadget re-enumerate FAILED on $udc"
+		rm -f $stamp
+	fi
 ) &

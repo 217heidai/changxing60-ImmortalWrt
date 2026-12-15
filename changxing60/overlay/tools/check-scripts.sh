@@ -72,7 +72,16 @@ check() {
     # to a regular file is parsed through the link.
     if [ -L "$f" ] && [ ! -f "$f" ]; then fail=$((fail + 1)); echo "FAIL symlink to non-file: $rel"; return 0; fi
     if [ ! -r "$f" ]; then fail=$((fail + 1)); echo "FAIL unreadable: $rel"; return 0; fi
-    i=$(interp "$f") || return 0
+    if ! i=$(interp "$f"); then
+        # No shebang is not unchecked: a .sh file claims sh by name
+        # (boot/storage.sh et al. shipped syntax errors green), and
+        # www JS is served as-is, so node --check it.
+        case $f in
+            *.sh) i=sh ;;
+            */www/*.js) i=node ;;
+            *) return 0 ;;
+        esac
+    fi
     # Judge the exit code, not just the output: a checker that fails
     # silently (or is missing) used to count as a pass. Python is checked
     # with compile() rather than py_compile, which drops __pycache__ in
@@ -202,7 +211,7 @@ check_embedded() {
 # boundary, and require a match for every name used. Comment lines are skipped, so prose that happens
 # to say "the request." does not trip it.
 check_views() {
-    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view f rel req miss g list
+    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view f rel req miss g list hits
     [ -d "$dir" ] || return 0
     # find/sort to a temp file, rc checked: in a process substitution
     # both failures were lost and zero views read as all-pass.
@@ -231,8 +240,11 @@ check_views() {
         req=$(grep -o "'require [a-z]*'" "$f" | sed "s/'require //;s/'//" | tr '\n' ' ')
         miss=
         for g in $mods; do
-            grep -vE '^[[:space:]]*(//|/\*|\*)' "$f" \
-                | grep -qE "(^|[^A-Za-z0-9_.\$])$g\." || continue
+            # Capture, do not pipe into grep -q: under pipefail the
+            # first grep dies of SIGPIPE when -q exits on an early
+            # match, and the pipeline reports failure despite the hit.
+            hits=$(grep -E "(^|[^A-Za-z0-9_.\$])$g\." "$f" | grep -vE '^[[:space:]]*(//|/\*|\*)' || true)
+            [ -n "$hits" ] || continue
             case " $req " in *" $g "*) ;; *) miss="$miss$g " ;; esac
         done
         if [ -z "$miss" ]; then
@@ -256,7 +268,7 @@ check_views() {
     # Zero views is valid: the changxing60 LuCI panels were deleted
     # (ufi console only), and mu300's overlay/www tree may exist
     # with no view JS in it. Run #74 failed on exactly that.
-    [ "$nviews" -gt 0 ] || echo "note: no LuCI view JS under $dir"
+    [ "$nviews" -gt 0 ] || echo "::warning::no LuCI view JS under $dir (panels deleted; if views should exist, they vanished)"
 }
 
 # The same pages, actually executed. The check above only knows the module names on its list; this runs
@@ -353,53 +365,40 @@ try:
 except ImportError:
     sys.exit('PyYAML not available (install python3-yaml); workflow run: blocks unchecked')
 try:
-    doc = yaml.compose(Path(sys.argv[1]).read_text())
+    # safe_load, not compose: anchors/aliases/merge keys must resolve
+    # to the steps the runner will execute; compose left an aliased
+    # step invisible to this check.
+    doc = yaml.safe_load(Path(sys.argv[1]).read_text())
 except yaml.YAMLError as e:
     sys.exit('workflow YAML does not parse: %s' % e)
 out, n = Path(sys.argv[2]), 0
 
-def get(node, key):
-    if isinstance(node, yaml.MappingNode):
-        for k, v in node.value:
-            if isinstance(k, yaml.ScalarNode) and k.value == key:
-                return v
+def default_shell(node):
+    if isinstance(node, dict):
+        run = (node.get('defaults') or {}).get('run') or {}
+        if isinstance(run, dict) and isinstance(run.get('shell'), str):
+            return run['shell']
     return None
 
-# Only jobs.<job>.steps[].run is a script: a run: key anywhere else
-# (an action input, a line inside a block scalar) is data, and the
-# parser has already resolved one-liner, quoted, folded and literal
-# forms to the exact string the runner will execute. The shell is the
-# step's own, else defaults.run.shell (job, then workflow), else the
-# runner default bash; a custom command (bash -e {0}) names its
-# interpreter first. An interpreter with no checker here is written
-# as .unknown and failed below, never skipped: skipping shell: steps
-# is how a whole step went unchecked.
-def default_shell(node):
-    run = get(get(node, 'defaults'), 'run')
-    shell = get(run, 'shell')
-    return shell.value if isinstance(shell, yaml.ScalarNode) else None
-
 wf_shell = default_shell(doc)
-jobs = get(doc, 'jobs')
-if isinstance(jobs, yaml.MappingNode):
-    for _job, job in jobs.value:
-        steps = get(job, 'steps')
-        if not isinstance(steps, yaml.SequenceNode):
+jobs = doc.get('jobs') if isinstance(doc, dict) else None
+if isinstance(jobs, dict):
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            continue
+        steps = job.get('steps')
+        if not isinstance(steps, list):
             continue
         job_shell = default_shell(job) or wf_shell
-        for step in steps.value:
-            if not isinstance(step, yaml.MappingNode):
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict) or not isinstance(step.get('run'), str):
                 continue
-            shell = get(step, 'shell')
-            raw = shell.value if isinstance(shell, yaml.ScalarNode) else job_shell
+            raw = step.get('shell') if isinstance(step.get('shell'), str) else job_shell
             interp = (raw or 'bash').split()[0].rsplit('/', 1)[-1]
             ext = interp if interp in ('bash', 'sh', 'python') else 'unknown'
-            for k, v in step.value:
-                if (isinstance(k, yaml.ScalarNode) and k.value == 'run'
-                        and isinstance(v, yaml.ScalarNode)):
-                    script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', v.value, flags=re.S)
-                    (out / ('%d_%d.%s' % (n, v.start_mark.line + 1, ext))).write_text(script + '\n')
-                    n += 1
+            script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', step['run'], flags=re.S)
+            (out / ('%d_step%d.%s' % (n, idx, ext))).write_text(script + '\n')
+            n += 1
 print(n)
 PYEOF
 )
@@ -426,7 +425,7 @@ PYEOF
         else
             base=$(basename "$f"); base=${base%.*}
             fail=$((fail + 1))
-            echo "FAIL workflow run: block at line ${base##*_} of $wf"
+            echo "FAIL workflow run: block ${base##*_} of $wf"
             [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/       /'
         fi
     done
@@ -446,7 +445,6 @@ if ! find "$ROOT" \
     -path "$ROOT/upstream" -prune -o \
     -path '*/__pycache__' -prune -o \
     -path '*/node_modules' -prune -o \
-    -path "$ROOT/openwrt/overlay/www" -prune -o \
     \( -type f -o -type l \) -print0 > "$list_tmp.raw"; then
     echo "FAIL: find could not walk $ROOT"; exit 1
 fi

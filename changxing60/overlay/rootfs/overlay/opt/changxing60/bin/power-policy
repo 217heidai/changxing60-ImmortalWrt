@@ -42,7 +42,12 @@ read_config() {
 		k=$(printf '%s' "$k" | tr -d ' \t\r')
 		v=$(printf '%s' "${v:-}" | sed 's/^[ \t]*//;s/[ \t\r]*$//')
 		case "$k" in
-		governor) [ -n "$v" ] && GOV=$v ;;
+		'#'*) ;;
+		governor)
+			# Inline comment and junk values are not governor names
+			v=${v%%[[:space:]#]*}
+			case $v in ''|*[!A-Za-z0-9_-]*) echo "power-policy: ignoring bad governor '$v' in $CONF" >&2 ;;
+			*) GOV=$v ;; esac ;;
 		esac
 	done < "$CONF"
 }
@@ -92,11 +97,12 @@ status() {
 	local p
 	echo "config      $CONF (governor=$GOV, default=$DEFAULT_GOV)"
 	for p in $(policies); do
-		printf 'policy %-28s gov=%-12s min=%-9s max=%-9s avail=%s\n' "$(basename "$p")" \
+		printf 'policy %-28s gov=%-12s min=%-9s max=%-9s cpuinfo_max=%-9s avail_gov=%s\n' "$(basename "$p")" \
 			"$(cat "$p/scaling_governor" 2>/dev/null)" \
 			"$(cat "$p/scaling_min_freq" 2>/dev/null)" \
 			"$(cat "$p/scaling_max_freq" 2>/dev/null)" \
-			"$(cat "$p/cpuinfo_max_freq" 2>/dev/null)"
+			"$(cat "$p/cpuinfo_max_freq" 2>/dev/null)" \
+			"$(cat "$p/scaling_available_governors" 2>/dev/null)"
 	done
 	echo "thermal     hottest $(hottest_die 2>/dev/null || echo '-') mC"
 	# The three below are if/fi, not `[ ... ] && echo`: as the last statement of a function the
@@ -115,10 +121,16 @@ status() {
 }
 
 hottest_die() {
-	local max= t
+	local max= t ty
 	for z in "$THERMAL"/thermal_zone*/temp; do
+		# CPU zones only: battery/charger/virtual/GPU zones fed the
+		# "hottest die" number. Unknown names still count (fallback
+		# naming), known non-CPU ones do not.
+		ty=$(cat "${z%/temp}/type" 2>/dev/null)
+		case $ty in *batt*|*charg*|*virtual*|*gpu*|*GPU*|*mali*|*modem*|*pmic*|*sc27xx*) continue ;; esac
 		read -r t < "$z" 2>/dev/null || continue
 		case ${t#-} in ''|*[!0-9]*) continue ;; esac
+		[ "$t" -gt -20000 ] && [ "$t" -lt 125000 ] || continue
 		[ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
 	done
 	# No reading is '-', not a fabricated 0 mC.
@@ -126,6 +138,7 @@ hottest_die() {
 	echo "$max"
 }
 
+[ "$#" -le 1 ] || { echo "usage: power-policy [apply|status]" >&2; exit 2; }
 case "${1:-status}" in
 apply) apply ;;
 status) status ;;

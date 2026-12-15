@@ -46,7 +46,7 @@ src = src.replace(old, """\t\t{
 \t\tin_fd[in_n] = fd;""", 1)
 
 # 5. touch events: track position, tap on lift
-old = "\t\t\twhile ((got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev) {"
+old = "\t\t\tfor (int budget = 64; budget > 0 &&\n\t\t\t     (got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev; budget--) {"
 assert old in src
 src = src.replace(old, old + """
 \t\t\t\tif (ev.type == EV_ABS) {

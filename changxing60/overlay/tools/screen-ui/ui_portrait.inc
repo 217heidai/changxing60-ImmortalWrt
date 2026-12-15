@@ -44,6 +44,7 @@ static double rate_rx_bps = 0, rate_tx_bps = 0;
 enum { A_NONE = 0, A_BRIGHT, A_REBOOT, A_ANDROID, A_SCUPD, A_SCRF, A_SCTEST, A_ANDROID_OK, A_CANCEL, A_REBOOT_OK };
 static int confirm_android = 0;
 static int confirm_reboot = 0;
+static time_t confirm_since = 0;   /* overlay expires: a stale yes must not reboot hours later */
 static int ov_yes[4], ov_no[4];
 static void confirm_overlay(int P, int CW);
 struct btn { int x, y, w, h; const char *cn; int action; };
@@ -478,6 +479,7 @@ static void usage_refresh(void)
  * box (it queries the modem). Run it in a child and parse the answer on a later tick: blocking the
  * UI loop for that long is exactly what made page switches stall. */
 static pid_t sig_pid = -1;
+static long sig_deadline_ms = 0;
 static int sig_fd = -1;
 static char sig_abuf[8192];
 static size_t sig_alen = 0;
@@ -597,6 +599,7 @@ static void sig_fetch_start(void)
 	if (pipe(fds) != 0) return;
 	pid_t pid = fork();
 	if (pid == 0) {
+		setsid();
 		dup2(fds[1], 1);
 		close(fds[0]); close(fds[1]);
 		execl("/bin/sh", "sh", "-c", "/opt/changxing60/bin/changxing60-net-status --json", (char *)NULL);
@@ -606,11 +609,22 @@ static void sig_fetch_start(void)
 	if (pid < 0) { close(fds[0]); return; }
 	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
 	sig_pid = pid; sig_fd = fds[0]; sig_alen = 0;
+	sig_deadline_ms = mono_ms() + 15000;
 }
 
 static int sig_fetch_poll(void)
 {
 	if (sig_pid <= 0) return 0;
+	if (mono_ms() > sig_deadline_ms) {
+		/* A hung net-status held sig_pid for ever: no refresh ever
+		 * again, and its zombie/pipe with it. Kill the group. */
+		kill(-sig_pid, SIGKILL);
+		kill(sig_pid, SIGKILL);
+		int st;
+		while (waitpid(sig_pid, &st, 0) < 0 && errno == EINTR) {}
+		close(sig_fd); sig_fd = -1; sig_pid = -1; sig_alen = 0;
+		return 0;
+	}
 	for (;;) {
 		ssize_t r = read(sig_fd, sig_abuf + sig_alen, sizeof sig_abuf - sig_alen - 1);
 		if (r > 0) { sig_alen += r; continue; }
@@ -623,7 +637,19 @@ static int sig_fetch_poll(void)
 		break;
 	}
 	close(sig_fd); sig_fd = -1;
-	waitpid(sig_pid, NULL, WNOHANG);
+	/* EOF is not exit: a child that closed stdout and hung left a
+	 * zombie (WNOHANG) and held the AT lock. Bounded reap, then kill. */
+	{
+		int st, reaped = 0;
+		for (int i = 0; i < 50; i++) {
+			if (waitpid(sig_pid, &st, WNOHANG) == sig_pid) { reaped = 1; break; }
+			usleep(10000);
+		}
+		if (!reaped) {
+			kill(-sig_pid, SIGKILL);
+			while (waitpid(sig_pid, &st, 0) < 0 && errno == EINTR) {}
+		}
+	}
 	sig_pid = -1;
 	sig_abuf[sig_alen] = 0;
 	return sig_alen > 0;
@@ -860,13 +886,13 @@ static void do_action(int action)
 	} else if (action == A_SCUPD) {
 		system("/usr/bin/changxing60-sc-update >/dev/null 2>&1 &");
 	} else if (action == A_REBOOT) {
-		confirm_reboot = 1;   /* same overlay as the Android switch: no one-tap reboot */
+		confirm_reboot = 1; confirm_since = time(NULL);   /* same overlay as the Android switch: no one-tap reboot */
 		render();
 	} else if (action == A_REBOOT_OK) {
 		confirm_reboot = 0;
 		system("sync; reboot");
 	} else if (action == A_ANDROID) {
-		confirm_android = 1;
+		confirm_android = 1; confirm_since = time(NULL);
 		render();
 	} else if (action == A_CANCEL) {
 		confirm_android = 0;
@@ -1772,6 +1798,7 @@ static void touch_tap(void)
 	if (touch_max_y > 0) y = touch_y * fb_h / touch_max_y;
 	if (x < 0 || y < 0) return;
 	if (confirm_android || confirm_reboot) {
+		if (time(NULL) - confirm_since > 15) { do_action(A_CANCEL); return; }
 		if (hit_rect(x, y, ov_yes)) do_action(confirm_reboot ? A_REBOOT_OK : A_ANDROID_OK);
 		else if (hit_rect(x, y, ov_no)) do_action(A_CANCEL);
 		return;

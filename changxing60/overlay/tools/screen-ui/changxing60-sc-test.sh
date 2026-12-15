@@ -17,7 +17,8 @@ flock -n 9 || { echo "changxing60-sc-test: another panel test is running" >&2; e
 command -v timeout >/dev/null 2>&1 && TO="timeout 30" || TO=
 
 touch /tmp/sc-testing
-trap 'rm -f /tmp/sc-testing' EXIT INT TERM
+trap 'rm -f /tmp/sc-testing' EXIT
+trap 'exit 143' INT TERM
 rm -f /tmp/sc-delay
 start=$(cut -d' ' -f1 /proc/uptime)
 if http_proxy="http://127.0.0.1:$PORT" https_proxy="http://127.0.0.1:$PORT" \

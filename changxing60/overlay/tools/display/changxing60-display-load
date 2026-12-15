@@ -4,7 +4,12 @@
 # unisoc-iommu + sprd-drm left the panel in deferred probe (no bias rails,
 # no vpu power domain, no PWM backlight, no trusty-ipc symbols), and the
 # old loop reported FAIL in the log but still exited 0.
-exec > /var/log/changxing60-display-load.log 2>&1
+# Append with a header, rotate at 64 KiB: truncating every run erased
+# the previous boot's failure, which is the one worth reading.
+LOG=/var/log/changxing60-display-load.log
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 65536 ] && mv "$LOG" "$LOG.1" 2>/dev/null
+exec >> "$LOG" 2>&1
+echo "=== display-load $(date 2>/dev/null) uptime $(cut -d. -f1 /proc/uptime)s"
 # A wedged modprobe must not hang the oneshot (and everything After= it).
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 rc=0; drm_loaded=
@@ -27,7 +32,14 @@ done
 # exists too; and card0 alone is not proof -- another DRM device
 # (GPU) can own card0 while sprd-drm never probed.
 if [ -n "$drm_loaded" ] || [ -d /sys/bus/platform/drivers/sprd-drm ]; then
-    for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
+    # Wait for the sprd card, not card0: card0 may be the GPU while
+    # sprd-drm is still probing into card1.
+    for n in $(seq 1 10); do
+        for c in /sys/class/drm/card[0-9]*; do
+            case $(readlink "$c/device/driver" 2>/dev/null) in *sprd*) break 2 ;; esac
+        done
+        sleep 1
+    done
 fi
 ls -la /dev/dri || rc=1
 sprd_card=
@@ -43,4 +55,5 @@ else
     echo "NO sprd-drm card (card0 present: $([ -e /dev/dri/card0 ] && echo yes || echo no))"
     rc=1
 fi
+echo "=== display-load rc=$rc"
 exit $rc

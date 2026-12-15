@@ -18,10 +18,11 @@ proto_changxing60cell_init_config() {
 
 proto_changxing60cell_setup() {
 	local config="$1"
-	local apn peerdns ipv6 out ifname ip prefix dns1 dns2
+	local apn peerdns ipv6 out ifname ip prefix dns1 dns2 dns
 	json_get_vars apn peerdns ipv6
+	json_get_values dns dns
 
-	out=$(CHANGXING60_NETIFD=1 /opt/changxing60/bin/mobile-data up $apn 2>/tmp/changxing60cell.err)
+	out=$(CHANGXING60_NETIFD=1 /opt/changxing60/bin/mobile-data up "$apn" 2>/tmp/changxing60cell.err)
 	if [ $? = 3 ]; then
 		logger -t changxing60cell "$(cat /tmp/changxing60cell.err)"
 		proto_notify_error "$config" NO_MODEM
@@ -32,14 +33,35 @@ proto_changxing60cell_setup() {
 	if [ -z "$ip" ]; then
 		logger -t changxing60cell "attach failed: $(cat /tmp/changxing60cell.err)"
 		proto_notify_error "$config" ATTACH_FAILED
-		sleep 20
+		# No sleep here: setup runs in netifd's handler and 20 s
+		# blocked every other interface; netifd paces restarts.
 		proto_setup_failed "$config"
 		return 1
 	fi
-	ifname=$(echo "$out" | sed -n 's/^IFACE=//p')
-	prefix=$(echo "$out" | sed -n 's/^PREFIX=//p')
-	dns1=$(echo "$out" | sed -n 's/^DNS1=//p')
-	dns2=$(echo "$out" | sed -n 's/^DNS2=//p')
+	ifname=$(echo "$out" | sed -n 's/^IFACE=//p' | head -1)
+	prefix=$(echo "$out" | sed -n 's/^PREFIX=//p' | head -1)
+	dns1=$(echo "$out" | sed -n 's/^DNS1=//p' | head -1)
+	dns2=$(echo "$out" | sed -n 's/^DNS2=//p' | head -1)
+	# IFACE is used in /proc paths and ip commands: validate it (and
+	# the address fields) instead of trusting the attach output.
+	case $ifname in ''|*[!A-Za-z0-9_.-]*)
+		logger -t changxing60cell "attach gave bad IFACE '$ifname'"
+		proto_notify_error "$config" ATTACH_FAILED
+		proto_setup_failed "$config"
+		return 1 ;;
+	esac
+	[ -d "/sys/class/net/$ifname" ] || {
+		logger -t changxing60cell "attach IFACE $ifname does not exist"
+		proto_notify_error "$config" ATTACH_FAILED
+		proto_setup_failed "$config"
+		return 1
+	}
+	case $prefix in ''|*[!0-9]*) prefix=32 ;; esac
+	[ "$prefix" -le 32 ] || prefix=32
+	case $dns1 in *[!0-9.]*|'') dns1= ;; esac
+	case $dns2 in *[!0-9.]*|'') dns2= ;; esac
+	# Teardown must clean the interface setup actually used.
+	echo "$ifname" > /tmp/changxing60cell.iface
 
 	ip link set "$ifname" up
 	# Parity with the standalone path in mobile-data, which turns RX checksum offloading off
@@ -97,6 +119,13 @@ proto_changxing60cell_setup() {
 		[ -n "$dns1" ] && proto_add_dns_server "$dns1"
 		[ -n "$dns2" ] && proto_add_dns_server "$dns2"
 	fi
+	# Configured dns list: read at last (it was declared in
+	# init_config but never consumed, so `option dns` did nothing).
+	# With peerdns on it supplements; with peerdns 0 it is the list.
+	for _d in $dns; do
+		case $_d in *[!0-9A-Fa-f:.]*|'') continue ;; esac
+		proto_add_dns_server "$_d"
+	done
 	proto_send_update "$config"
 	[ -w /sys/class/leds/sc27xx:blue/brightness ] && echo 255 > /sys/class/leds/sc27xx:blue/brightness
 	logger -t changxing60cell "connected: $ip/${prefix:-32} on $ifname"
@@ -104,15 +133,20 @@ proto_changxing60cell_setup() {
 
 proto_changxing60cell_teardown() {
 	local config="$1"
+	local ifname
+	ifname=$(cat /tmp/changxing60cell.iface 2>/dev/null)
+	case $ifname in ''|*[!A-Za-z0-9_.-]*) ifname=sipa_eth0 ;; esac
+	rm -f /tmp/changxing60cell.iface
 	/opt/changxing60/bin/mobile-data down >/dev/null 2>&1
 	proto_kill_command "$config"
+	[ -w /sys/class/leds/sc27xx:blue/brightness ] && echo 0 > /sys/class/leds/sc27xx:blue/brightness
 	# The bearer is the only one this hardware has. Clean it in both families: the carrier's
 	# advertisement gives the address an infinite lifetime, so an SLAAC address left here would
 	# survive every redial and stack up (see the setup path).
-	ip -4 addr flush dev sipa_eth0 scope global 2>/dev/null || true
-	ip -4 route del default dev sipa_eth0 2>/dev/null || true
-	ip -6 addr flush dev sipa_eth0 scope global 2>/dev/null || true
-	ip -6 route flush dev sipa_eth0 2>/dev/null || true
+	ip -4 addr flush dev "$ifname" scope global 2>/dev/null || true
+	ip -4 route del default dev "$ifname" 2>/dev/null || true
+	ip -6 addr flush dev "$ifname" scope global 2>/dev/null || true
+	ip -6 route flush dev "$ifname" 2>/dev/null || true
 }
 
 [ -n "$INCLUDE_ONLY" ] || add_protocol changxing60cell

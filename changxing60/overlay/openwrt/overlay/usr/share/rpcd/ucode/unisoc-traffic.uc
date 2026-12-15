@@ -52,7 +52,12 @@ function valid_bucket(b) {
 }
 function load_state() {
 	let run = read_json(RUN_STATE), etc = read_json(ETC_STATE);
-	let st = run || etc;
+	// An /etc ledger newer than the /run copy is an external edit or
+	// reset (console/user): it wins, or the next sync overwrote the
+	// reset with the stale /run state. Normally /run is newer (it is
+	// written every round, /etc every 600 s).
+	let rs = fs.stat(RUN_STATE), es = fs.stat(ETC_STATE);
+	let st = (etc && es && (!rs || es.mtime > rs.mtime)) ? etc : (run || etc);
 	if (!st || type(st) != 'object' || type(st) == 'array')
 		st = {};
 	let days = {}, months = {};
@@ -136,7 +141,9 @@ function save_state(st, force) {
 		return;
 	write_atomic(RUN_STATE, sprintf('%J', st));
 	let etc = fs.stat(ETC_STATE);
-	if (force || !etc || time() - etc.mtime >= 600) {
+	// A future mtime (clock stepped back) made time()-mtime negative
+	// for ever: the /etc sync never ran again.
+	if (force || !etc || etc.mtime > time() + 60 || time() - etc.mtime >= 600) {
 		fs.mkdir('/etc/unisoc-modem', 0o755);
 		fs.mkdir('/etc/unisoc-modem/traffic', 0o755);
 		if (lock_mine())
@@ -219,11 +226,12 @@ function lock_acquire() {
 				continue;
 			if (fs.readfile(trash + '/token') != seen_token ||
 			    fs.readfile(trash + '/since') != since) {
-				if (!fs.rename(trash, LOCKDIR)) {
-					fs.unlink(trash + '/since');
-					fs.unlink(trash + '/token');
-					fs.rmdir(trash);
-				}
+				// Not the stale lock observed: put it back. If
+				// the rename back fails a fresh lock already
+				// sits at LOCKDIR -- deleting trash then
+				// destroyed the moved holder's lock record;
+				// leave it (in /run, bounded, rare) instead.
+				fs.rename(trash, LOCKDIR);
 				continue;
 			}
 			fs.unlink(trash + '/since');
@@ -250,9 +258,12 @@ function lock_release() {
 	fs.rmdir(trash);
 	if (!fs.rename(LOCKDIR, trash))
 		return;
-	if (fs.readfile(trash + '/token') != mine &&
-	    fs.rename(trash, LOCKDIR))
+	if (fs.readfile(trash + '/token') != mine) {
+		// Someone else's lock: rename back, and on failure leave
+		// trash alone rather than deleting their lock record.
+		fs.rename(trash, LOCKDIR);
 		return;
+	}
 	fs.unlink(trash + '/since');
 	fs.unlink(trash + '/token');
 	fs.rmdir(trash);
@@ -284,6 +295,13 @@ function sample_locked(may_save) {
 	// delta is not lost: st.last stays put, so the first post-NTP round
 	// counts those bytes under the right day.
 	let clock_ok = now.year >= 2020;
+	// A clock stepped far into the future booked under future dates
+	// and the 400-day prune then deleted all real history. A jump of
+	// more than the prune horizon since the last save is a clock
+	// fault, not 400 idle days: record nothing this round.
+	if (clock_ok && type(st.saved) == 'int' && st.saved > 0 &&
+	    time() - st.saved > 400 * 86400)
+		clock_ok = false;
 	if (cur && clock_ok) {
 		let last = st.last || {};
 		// A counter that went backwards is a device reset/re-dial: the
@@ -307,6 +325,7 @@ function sample_locked(may_save) {
 			if (k < cut_day) delete st.days[k];
 		for (let k in st.months)
 			if (k < cut_mon) delete st.months[k];
+		st.saved = time();
 		if (may_save)
 			save_state(st, false);
 	}

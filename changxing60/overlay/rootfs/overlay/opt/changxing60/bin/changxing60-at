@@ -48,6 +48,9 @@ fi
 # accepts (1-99). A wider range here would be a parser differential: the daemon used to read "120 /run/... AT" as a
 # request without a timeout and send all of it to the modem (kanoqwq/mu300-linux@25f8d0c).
 case $T in [1-9]|[1-9][0-9]) ;; *) echo "changxing60-at: the timeout is 1 to 99 seconds, not '$T'" >&2; exit 2 ;; esac
+# Exactly one command argument: extras were silently ignored, so
+# `changxing60-at AT+CSQ AT+CFUN=0` ran only the first and said ok.
+[ "$#" -eq 1 ] || { echo "usage: changxing60-at [-t SECONDS] \"AT+COMMAND\" (or - and the command on stdin)" >&2; exit 2; }
 cmd=${1:-}
 if [ "$cmd" = - ]; then
     cmd=
@@ -72,6 +75,9 @@ one_request() {  # one_request CMD: true when CMD is exactly one modem command
 }
 one_request "$cmd" || { echo "changxing60-at: one command per call (no line feed, and a CR only in AT+CMGS=N<CR>PDU<Ctrl-Z>)" >&2; exit 2; }
 # the static busybox next to us sleeps fractions of a second; the image's /bin/sleep does not (see below)
+# Deadlines on uptime, not wall clock (NTP steps); lock.until is
+# written and read in the same uptime frame.
+now_s() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || date +%s; }
 bb=${CHANGXING60_BUSYBOX:-/opt/changxing60/bin/busybox}
 nap() {  # nap SECONDS: a fraction where some sleep can do it, else a whole second
     if [ -x "$bb" ]; then "$bb" sleep "$1" 2>/dev/null || sleep 1
@@ -146,7 +152,7 @@ if [ -p "$DIR/cmd" ]; then
     esac
     # The wait is in seconds of the clock, not in rounds: a round is meant to be 0.1 s, but where no sleep takes a
     # fraction each one is a whole second, and the 90 s wait became 900 s (kanoqwq/mu300-linux@25f8d0c)
-    lock_end=$(( $(date +%s) + wait ))
+    lock_end=$(( $(now_s) + wait ))
     # A directory at $lock is the pre-flock lock of an older version (or, from before the owner/lock split,
     # a daemon's ownership directory, which it will never release): wait out a live client holder, clear
     # anything else, so the flock file can take its place.
@@ -156,7 +162,7 @@ if [ -p "$DIR/cmd" ]; then
            { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd; then
             rm -rf "$lock" 2>/dev/null && break
         fi
-        [ "$(date +%s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
+        [ "$(now_s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
         nap 0.1
     done
     if [ "$held" = 0 ]; then
@@ -170,7 +176,7 @@ if [ -p "$DIR/cmd" ]; then
             owner=$(cat "$lock" 2>/dev/null || true)
             due=$(cat "$lock.until" 2>/dev/null || true)
             case $due in ''|*[!0-9]*) ;; *)
-                if [ -n "$owner" ] && [ "$(date +%s)" -gt "$due" ] &&
+                if [ -n "$owner" ] && [ "$(now_s)" -gt "$due" ] &&
                    { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -qE 'changxing60-at( |$)'; then
                     # Re-read at the last moment: the holder may have
                     # finished and a new one taken the lock (or the pid
@@ -185,11 +191,11 @@ if [ -p "$DIR/cmd" ]; then
                     fi
                 fi ;;
             esac
-            [ "$(date +%s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
+            [ "$(now_s)" -ge "$lock_end" ] && { echo "changxing60-at: busy" >&2; exit 1; }
             nap 0.1
         done
         echo $$ > "$lock" 2>/dev/null || true
-        echo $(( $(date +%s) + budget + 10 )) > "$lock.until" 2>/dev/null || true
+        echo $(( $(now_s) + budget + 10 )) > "$lock.until" 2>/dev/null || true
         # the deadline note goes while the flock is still held (the EXIT trap runs before the descriptor
         # closes), so it can never delete the next holder's; the lock file itself stays -- unlinking an
         # flock file would let two holders lock two different inodes under one name
@@ -232,9 +238,9 @@ if [ -p "$DIR/cmd" ]; then
     # The image's busybox sleep rejects fractions when called as /bin/sleep, which used to sink the chain into
     # `sleep 1` (measured: 30 commands in 30.6 s). The static busybox next to us accepts them ($bb, nap).
     # (the budget is worked out before the lock is taken, above)
-    end=$(( $(date +%s) + budget ))
+    end=$(( $(now_s) + budget ))
     while [ ! -e "$answer" ]; do
-        [ "$(date +%s)" -ge "$end" ] && { echo "changxing60-at: no answer from the daemon" >&2; exit 1; }
+        [ "$(now_s)" -ge "$end" ] && { echo "changxing60-at: no answer from the daemon" >&2; exit 1; }
         if [ -x "$bb" ]; then nap 0.01; else nap 0.1; fi
     done
     # atd always creates the answer file, even for a timeout, so an empty or partial file is not success: callers
@@ -245,6 +251,9 @@ if [ -p "$DIR/cmd" ]; then
     }
     exec 9>&-
     cat "$answer"
+    # A final code is not success: ERROR/+CME ERROR used to exit 0,
+    # so callers took a refused write for an applied one.
+    grep -aEq '^(OK|CONNECT)' "$answer" 2>/dev/null || exit 1
     exit 0
 fi
 
@@ -270,19 +279,20 @@ echo "changxing60-at: daemon not running, using $DEV directly (this can wedge th
 exec 3<>"$DEV"
 stty raw -echo <&3 2>/dev/null || true
 # bounded drain: a chattering channel must not hold this forever
-drain_end=$(( $(date +%s) + 5 ))
-while [ "$(date +%s)" -lt "$drain_end" ]; do j=; IFS= read -r -t 1 j <&3 || break; done
+drain_end=$(( $(now_s) + 5 ))
+while [ "$(now_s)" -lt "$drain_end" ]; do j=; IFS= read -r -t 1 j <&3 || break; done
 printf '%s\r' "$cmd" >&3
-end=$(( $(date +%s) + T + 1 ))   # at least T whole seconds (see collect in changxing60-atd)
+end=$(( $(now_s) + T + 1 ))   # at least T whole seconds (see collect in changxing60-atd)
 # the same contract as through the daemon: success only with a final result code (kanoqwq/mu300-linux@25f8d0c;
 # this path used to end with status 0 after a timeout, and callers took the silence for an answer)
 rc=1
-while [ "$(date +%s)" -lt "$end" ]; do
+while [ "$(now_s)" -lt "$end" ]; do
     l=
-    IFS= read -r -t 2 l <&3 || continue
+    if ! IFS= read -r -t 2 l <&3; then partial=${partial:-}$l; continue; fi
+    l=${partial:-}$l; partial=
     l=${l%"$CR"}; [ -n "$l" ] || continue
     echo "$l"
-    case $l in OK|ERROR|+CME\ ERROR*|+CMS\ ERROR*|CONNECT*|NO\ CARRIER) rc=0; break ;; esac
+    case $l in OK|CONNECT*) rc=0; break ;; ERROR|+CME\ ERROR*|+CMS\ ERROR*|NO\ CARRIER) break ;; esac
 done
 exec 3>&-
 [ $rc = 0 ] || echo "changxing60-at: modem returned no final response" >&2

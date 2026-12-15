@@ -128,7 +128,10 @@ drainers=
 trap 'kill $drainers 2>/dev/null; rm -f "$CMD"; [ "$(cat "$DIR/owner/pid" 2>/dev/null)" = $$ ] && rm -rf "$DIR/owner"; exit 0' INT TERM
 
 rm -f "$CMD"
-mkfifo -m 600 "$CMD"
+# Unchecked, a failed mkfifo left a regular/absent path whose read
+# failed instantly: the main loop busy-spun instead of serving.
+mkfifo -m 600 "$CMD" || { echo "changxing60-atd: cannot mkfifo $CMD" >&2; exit 1; }
+[ -p "$CMD" ] || { echo "changxing60-atd: $CMD is not a fifo" >&2; exit 1; }
 
 # the one open that everything else borrows
 open_tty() {
@@ -171,7 +174,9 @@ chmod 700 "$URCDIR"
 # a listing would take the PDU line for one of its own). Never an argument: argv is public.
 CMT_SPOOL=${CHANGXING60_CMT_SPOOL_BIN:-/opt/changxing60/bin/changxing60-cmt-spool}
 command -v timeout >/dev/null 2>&1 && SPOOL_TO="timeout 5" || SPOOL_TO=''
-now() { date +%s; }
+# Deadlines on uptime, not wall clock: an NTP step at boot stretched
+# or cut every drain/collect budget by the step.
+now() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || date +%s; }
 cmt_frame() {  # cmt_frame HEADER FD LOG [END]: the line after a +CMT header, from FD, with the header to the spooler
     # END, when given, is the caller's budget deadline (drain's DRAIN_MAX
     # end, collect's command end): the PDU reads and the spooler are
@@ -244,7 +249,10 @@ last_reopen=0  # when the device was last reopened (see the reopen rule in the l
 URCLOG=${CHANGXING60_AT_LIVE_URC_LOG:-$URCDIR/$(basename "${DEV%[0-9]}0").log}
 modem_alive() {
     [ -f "$URCLOG" ] || return 1
-    [ "$(( $(now) - $(date -r "$URCLOG" +%s 2>/dev/null || echo 0) ))" -lt "${CHANGXING60_AT_URC_QUIET:-240}" ]
+    # file mtime is wall clock; compare wall to wall here (a future
+    # mtime is a clock step, not proof of life)
+    _age=$(( $(date +%s) - $(date -r "$URCLOG" +%s 2>/dev/null || echo 0) ))
+    [ "$_age" -ge 0 ] && [ "$_age" -lt "${CHANGXING60_AT_URC_QUIET:-240}" ]
 }
 
 # The wait that ends a drain after a clean reply: a tenth of a second where "read -t" takes fractions (bash 4 and
@@ -272,6 +280,7 @@ drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nob
     # second instead left the late OK to be read as the next command's whole reply.
     end=$(( $(now) + ${DRAIN_MAX:-3} ))
     seen_final=0
+    junk_partial=
     while [ "$(now)" -lt "$end" ]; do
         # cap each wait by what is left of the budget: a plain read -t 1
         # (and a +CMT frame's spooling inside the loop) otherwise stretches
@@ -284,6 +293,18 @@ drain() {  # drain WAIT [EXPECT_FINAL]: throw away what the modem sent while nob
         junk=
         IFS= read -r -t "$_wait" junk <&3
         rc=$?
+        if [ "$rc" != 0 ] && [ -n "$junk" ]; then
+            junk_partial=$junk_partial$junk
+            # partial only: keep it for the rest of the line, but a
+            # quiet drain still ends below on rc != 0
+            junk=
+            if { [ "${2:-0}" != 1 ] || [ "$seen_final" = 1 ]; }; then
+                [ -n "$junk_partial" ] && printf '%s\n' "$junk_partial" >> "$URCDIR/$(basename "$DEV").log" 2>/dev/null
+                break
+            fi
+            continue
+        fi
+        junk=$junk_partial$junk; junk_partial=
         # Thrown away for the purpose of the next command, but not lost: answers that arrive after their OK
         # land here, and some of them matter. +CUSD is the plain case - the network's reply to *101# comes
         # seconds after the modem has already said OK - and +CMTI, announcing a new SMS, is another.
@@ -309,9 +330,16 @@ collect() {  # collect TIMEOUT -> the reply lines, up to the final result code; 
     # 5 ms - the reply was cut off before its first line (an empty answer) or after it (no final code, and the
     # OK that was still coming landed in the log as a stray line).
     end=$(( $(now) + $1 + 1 ))
+    partial=
     while [ "$(now)" -lt "$end" ]; do
         l=
-        IFS= read -r -t 2 l <&3 || continue
+        if ! IFS= read -r -t 2 l <&3; then
+            # read -t hands back the partial line on timeout; dropping
+            # it lost the head of a slow reply (or the "> " prompt).
+            partial=$partial$l
+            continue
+        fi
+        l=$partial$l; partial=
         l=${l%"$CR"}
         [ -n "$l" ] || continue
         # a message delivered while a reply was being collected: spooled, and kept out of the reply
@@ -326,8 +354,10 @@ collect() {  # collect TIMEOUT -> the reply lines, up to the final result code; 
 
 while :; do
     line=
-    # blocks until a client sends something
-    read -r line < "$CMD" || continue
+    # blocks until a client sends something; a request written
+    # without a trailing newline still counts (read fails at EOF
+    # with the line in hand -- dropping it hung that client)
+    read -r line < "$CMD" || [ -n "$line" ] || { sleep 0.1 2>/dev/null || sleep 1; continue; }
     [ -n "$line" ] || continue
     # "SECONDS /path/to/answer AT+COMMAND": the answer goes into a file of the client's choosing. A fifo needs
     # both ends at once, and a client that gave up (or was killed) left the daemon or a leftover writer blocked
@@ -383,7 +413,7 @@ while :; do
         # log exists and is stale. No log (no drainer/single channel) proves
         # nothing about the modem, and reopening a live channel wedges it.
         if [ "${CHANGXING60_AT_DISABLE_REOPEN:-0}" != 1 ] && [ "$silent" -ge 5 ] && [ $(( $(now) - last_reopen )) -ge 300 ] && [ -f "$URCLOG" ] && ! modem_alive; then
-            echo "changxing60-atd: $silent silent commands, URC log $URCLOG stale $(( $(now) - $(date -r "$URCLOG" +%s 2>/dev/null || echo 0) ))s; reopening $DEV" >&2
+            echo "changxing60-atd: $silent silent commands, URC log $URCLOG stale $(( $(date +%s) - $(date -r "$URCLOG" +%s 2>/dev/null || echo 0) ))s; reopening $DEV" >&2
             last_reopen=$(now)
             if open_tty; then
                 silent=0

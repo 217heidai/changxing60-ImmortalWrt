@@ -15,6 +15,22 @@ case ${OUT##*/} in ''|.*|-*|*[!A-Za-z0-9._-]*)
     echo "OUT basename must be [A-Za-z0-9._-], not dot/dash-leading: $OUT" >&2; exit 1 ;;
 esac
 [ -f "$BASE" ] && [ ! -L "$BASE" ] && [ -s "$BASE" ] || { echo "official armsr rootfs tarball missing/empty/symlink: $BASE" >&2; exit 1; }
+# OUT must not overwrite an input: OUT=$BASE (or the overlay sing-box,
+# or a path inside the overlay) destroyed the pinned base tarball
+# with the built one, and the next build then verified the output
+# against the base pin and failed -- or worse, a sidecar pin was
+# regenerated over it. Canonical comparison, before anything runs.
+python3 - "$OUT" "$BASE" "$OVL" <<'PYEOF' || exit 1
+import os, sys
+out = os.path.realpath(sys.argv[1])
+for raw in sys.argv[2:]:
+    p = os.path.realpath(raw)
+    if out == p or out.startswith(p + '/'):
+        sys.exit('container OUT %s would overwrite input %s' % (out, p))
+PYEOF
+if [ -d "$OUT" ] || [ -L "$OUT" ] || [ -d "$OUT.part" ] || [ -L "$OUT.part" ]; then
+    echo "OUT collides with a directory/symlink: $OUT" >&2; exit 1
+fi
 [ -x "$OVL/opt/changxing60/bin/sing-box" ] && [ ! -L "$OVL/opt/changxing60/bin/sing-box" ] || { echo "sing-box missing/symlink under $OVL (see container/README)" >&2; exit 1; }
 # sha256 + ELF gates: neither input is in this repo, so no digest can be
 # pinned here -- the pin comes from the caller (env, or a .sha256

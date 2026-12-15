@@ -55,8 +55,19 @@ start() {
                 # replay for the rest of the boot. A missing timeout
                 # applet must not skip the replay.
                 command -v timeout >/dev/null 2>&1 && TO="timeout 90" || TO=
-                $TO /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
-                rc=$?
+                # Retry a failed replay: one transient AT failure used
+                # to burn the boot's only replay. Bounded by the same
+                # deadline (each attempt needs its 90 s budget to fit).
+                rc=1; attempt=0
+                while [ "$attempt" -lt 3 ]; do
+                    attempt=$((attempt + 1))
+                    $TO /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
+                    rc=$?
+                    [ "$rc" -eq 0 ] && break
+                    logger -t changxing60-ufi "lock replay attempt $attempt failed (rc=$rc)"
+                    [ $((deadline - $(uptime_s))) -ge 100 ] || break
+                    sleep 10
+                done
                 [ "$rc" -eq 0 ] || logger -t changxing60-ufi "lock replay failed (rc=$rc); saved locks not applied"
                 exit "$rc"
             fi

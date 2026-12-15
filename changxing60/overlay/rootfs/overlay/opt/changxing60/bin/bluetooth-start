@@ -87,16 +87,25 @@ state_addr() { tr -d '\r' < "$STATE" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:s
 if [ -z "$BDADDR" ]; then
     if ! valid_bdaddr "$(state_addr)"; then
         [ -s "$STATE" ] && echo "bluetooth-start: regenerating invalid BDADDR state in $STATE" >&2
-        mkdir -p "${STATE%/*}"
+        # BDADDR trouble must not kill Bluetooth: every failure below
+        # falls back to an ephemeral in-memory address (pairings may
+        # not survive, the radio still comes up).
+        mkdir -p "${STATE%/*}" 2>/dev/null || true
         h=$(dd if=/dev/urandom bs=6 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-        [ "${#h}" -eq 12 ] || { echo "bluetooth-start: cannot read 6 random bytes from /dev/urandom for BDADDR" >&2; exit 1; }
-        first=$(( (0x$(echo "$h" | cut -c1-2) | 0x02) & 0xfe ))
-        printf '%02x:%s:%s:%s:%s:%s\n' "$first" "$(echo "$h" | cut -c3-4)" "$(echo "$h" | cut -c5-6)" \
-            "$(echo "$h" | cut -c7-8)" "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)" > "$STATE.tmp" \
-            && mv "$STATE.tmp" "$STATE"
+        if [ "${#h}" -eq 12 ]; then
+            first=$(( (0x$(echo "$h" | cut -c1-2) | 0x02) & 0xfe ))
+            BDADDR=$(printf '%02x:%s:%s:%s:%s:%s' "$first" "$(echo "$h" | cut -c3-4)" "$(echo "$h" | cut -c5-6)" \
+                "$(echo "$h" | cut -c7-8)" "$(echo "$h" | cut -c9-10)" "$(echo "$h" | cut -c11-12)")
+            printf '%s\n' "$BDADDR" > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE" 2>/dev/null || \
+                echo "bluetooth-start: cannot persist BDADDR to $STATE; using ephemeral $BDADDR" >&2
+        else
+            echo "bluetooth-start: cannot read random bytes for BDADDR; using ephemeral address" >&2
+            BDADDR="02:00:00:00:00:01"
+        fi
+    else
+        BDADDR=$(state_addr)
     fi
-    BDADDR=$(state_addr)
-    valid_bdaddr "$BDADDR" || { echo "bluetooth-start: no valid BDADDR in $STATE" >&2; exit 1; }
+    valid_bdaddr "$BDADDR" || { echo "bluetooth-start: BDADDR '$BDADDR' invalid; using ephemeral" >&2; BDADDR="02:00:00:00:00:01"; }
 fi
 
 # power-cycle the BT function of the combo chip so the controller starts from its ROM defaults

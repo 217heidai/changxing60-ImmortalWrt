@@ -10,7 +10,8 @@ export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 exec 9>/tmp/sc-refresh.lock
 flock -n 9 || { echo "changxing60-sc-refresh: already running" >&2; exit 1; }
 touch /tmp/sc-refreshing
-trap 'rm -f /tmp/sc-refreshing' EXIT INT TERM
+trap 'rm -f /tmp/sc-refreshing' EXIT
+trap 'exit 143' INT TERM
 
 {
 	printf '6\n7\n1\n0\n0\n' | timeout 300 sh /etc/ShellCrash/menu.sh

@@ -13,20 +13,61 @@ KCONFIG_CONFIG=$OUT/.config ./scripts/kconfig/merge_config.sh -m -O $OUT $OUT/.c
 $M olddefconfig
 # report fragment options that Kconfig refused (dependency not met / symbol missing)
 python3 - <<'P'
-import re
-want={}
-for l in open('/work/changxing60-linux.fragment'):
-    m=re.match(r'(CONFIG_[A-Z0-9_]+)=(.*)',l) or re.match(r'# (CONFIG_[A-Z0-9_]+) is not set',l)
-    if m: want[m.group(1)]=m.group(2) if m.lastindex==2 else 'n'
+import re, sys
+def parse(path, strict=False):
+    d, bad = {}, []
+    for i, raw in enumerate(open(path), 1):
+        l = raw.rstrip('\n')
+        if strict and (l != l.rstrip() or '\r' in l):
+            bad.append(f'{path}:{i}: trailing whitespace/CR: {l!r}'); continue
+        m = re.fullmatch(r'(CONFIG_[A-Z0-9_]+)=(y|m|n|[0-9]+|0x[0-9a-fA-F]+|"(?:[^"\\]|\\.)*")', l) or \
+            re.fullmatch(r'# (CONFIG_[A-Z0-9_]+) is not set', l)
+        if m:
+            if strict and m.group(1) in d:
+                bad.append(f'{path}:{i}: duplicate {m.group(1)}')
+            d[m.group(1)] = m.group(2) if m.lastindex == 2 else 'n'
+        elif strict and l and not l.startswith('#'):
+            # A malformed line (spaces around =, lowercase symbol, bad
+            # value) was silently ignored by merge_config and by this
+            # gate alike: the option simply never took effect.
+            bad.append(f'{path}:{i}: malformed fragment line: {l!r}')
+    if bad:
+        print('\n'.join(bad)); sys.exit(1)
+    return d
+want = parse('/work/changxing60-linux.fragment', strict=True)
+device = parse('/work/device.config')
 want['CONFIG_THINLTO']='y'  # enabled via scripts/config above, not the fragment; gate it too
-got={}
-for l in open('/src/out-linux/.config'):
-    m=re.match(r'(CONFIG_[A-Z0-9_]+)=(.*)',l) or re.match(r'# (CONFIG_[A-Z0-9_]+) is not set',l)
-    if m: got[m.group(1)]=m.group(2) if m.lastindex==2 else 'n'
+got = parse('/src/out-linux/.config')
 bad=[f'{k}: want {v} got {got.get(k,"absent")}' for k,v in want.items() if got.get(k,'n' if v=='n' else 'absent')!=v]
 open('/work/fragment-rejected.txt','w').write('\n'.join(bad)+'\n'); print('fragment rejected:',len(bad))
 for b in bad: print('  '+b)
-raise SystemExit(1 if bad else 0)
+# device.config diff gate: every baseline symbol the fragment (and
+# THINLTO) does not name must survive olddefconfig unchanged, or be
+# reported. Compiler-version symbols and symbols Kconfig drops as
+# absent are recorded, not fatal; a baseline value silently flipped
+# to another value is fatal -- that is a different kernel than the
+# device baseline, with nothing naming the change. Select-forced
+# flips (a fragment enable selecting a baseline-off symbol) must be
+# named in the fragment instead, so the intent is on record.
+compiler = {'CONFIG_CC_VERSION_TEXT', 'CONFIG_CLANG_VERSION', 'CONFIG_LLD_VERSION',
+            'CONFIG_GCC_VERSION', 'CONFIG_CC_IS_CLANG', 'CONFIG_LD_IS_LLD'}
+diff, fatal = [], []
+for k, v in device.items():
+    if k in want or k == 'CONFIG_THINLTO':
+        continue
+    g = got.get(k, 'n' if v == 'n' else 'absent')
+    if g == v:
+        continue
+    diff.append(f'{k}: device {v} -> final {g}')
+    if k not in compiler and g != 'absent':
+        fatal.append(diff[-1])
+open('/work/device-config-diff.txt','w').write('\n'.join(diff)+'\n')
+print('device.config diff:', len(diff), '(see /work/device-config-diff.txt)')
+for d in diff: print('  '+d)
+if fatal:
+    print('device.config values flipped without a fragment entry:')
+    for d in fatal: print('  '+d)
+raise SystemExit(1 if bad or fatal else 0)
 P
 cp $OUT/.config /work/linux.config
 # no module of an earlier build may linger (run #55: stale .ko in the cached

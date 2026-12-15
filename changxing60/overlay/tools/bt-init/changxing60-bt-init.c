@@ -174,6 +174,14 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 	/* An empty (or field-less) ini used to upload an all-zero block and
 	 * report success; bluetooth-start already refuses empty files. */
 	if (!seen) { fprintf(stderr, "%s: no recognised fields (empty ini?)\n", path); return -1; }
+	/* Every field, not just any: a truncated ini missing half the
+	 * table uploaded zeros there and reported success. (Fewer
+	 * values than count in a present field stays legal.) */
+	for (int i = 0; f[i].name; i++)
+		if (!seen_field[i]) {
+			fprintf(stderr, "%s: missing field %s (truncated ini?)\n", path, f[i].name);
+			return -1;
+		}
 	return 0;
 }
 

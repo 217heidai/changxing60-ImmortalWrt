@@ -45,7 +45,20 @@ is_cpu_zone() {
 
 for z in /sys/class/thermal/thermal_zone*; do
     [ -d "$z" ] || continue
-    if is_cpu_zone "$z" && [ -e "$z/trip_point_0_temp" ]; then
+    # Only a passive/hot trip at a sane temperature proves the kernel
+    # throttles: a lone critical trip (poweroff only) or a passive
+    # trip above CRIT left the CPU unguarded when we deferred to it.
+    _trip_ok=
+    if is_cpu_zone "$z"; then
+        for _tp in "$z"/trip_point_*_type; do
+            [ -e "$_tp" ] || continue
+            case $(cat "$_tp" 2>/dev/null) in passive|hot) ;; *) continue ;; esac
+            _tt=$(cat "${_tp%_type}_temp" 2>/dev/null)
+            case $_tt in ''|*[!0-9-]*) continue ;; esac
+            [ "$_tt" -le "$HOT" ] && _trip_ok=1
+        done
+    fi
+    if [ -n "$_trip_ok" ]; then
         # Stay resident, do not exit: procd respawns this guard
         # (changxing60-post), and an exit 0 here would spin it every
         # respawn interval for the whole boot on the vendor kernel.
@@ -122,16 +135,19 @@ step() {
         # only raise what we lowered, and only while it is still our value
         [ -n "$ours" ] && [ "$cur" = "$ours" ] || return 0
     fi
+    have_freq=
     for f in $(tr ' ' '\n' < "$p/scaling_available_frequencies" 2>/dev/null | sort -n); do
         case $f in ''|*[!0-9]*) continue ;; esac
+        have_freq=1
         if [ "$dir" -lt 0 ]; then
             [ "$f" -lt "$cur" ] && next=$f
         elif [ -z "$next" ] && [ "$f" -gt "$cur" ]; then
             next=$f
         fi
     done
-    if [ -z "$next" ] && [ ! -r "$p/scaling_available_frequencies" ]; then
-        # No available_frequencies (some cpufreq drivers omit it): the old
+    if [ -z "$next" ] && [ -z "$have_freq" ]; then
+        # No usable available_frequencies (absent OR empty -- an empty
+        # file used to mean "never cap"): the old
         # code silently never capped. Step by ratio within cpuinfo bounds.
         local lo= hi=
         read -r lo < "$p/cpuinfo_min_freq" 2>/dev/null || lo=
@@ -211,7 +227,13 @@ while :; do
     if [ "$t" -ge "$HOT" ]; then hot_n=$((hot_n+1)); else hot_n=0; fi
     if [ "$crit_n" -ge 3 ]; then
         logger -t thermal-guard "critical temperature ${t} mC x$crit_n, powering off"
-        poweroff
+        sync
+        poweroff &
+        # Sysrq fallback: a hung/failed poweroff must not leave a
+        # critically hot SoC running.
+        sleep 10
+        echo o > /proc/sysrq-trigger 2>/dev/null
+        sleep 5
         state=crit
     elif [ "$hot_n" -ge 2 ]; then
         for p in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$p" ] && step "$p" -1; done

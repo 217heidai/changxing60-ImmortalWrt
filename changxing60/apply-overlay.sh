@@ -10,7 +10,8 @@ set -eu
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 OVL=$TOP/changxing60
 WORK=$TOP/mu300
-[ -d "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
+# .git may be a gitfile (linked worktree/submodule), not a directory.
+[ -e "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
 # Pinned revision first, before the lock/manifest/copy touch the tree:
 # overlaying any other mu300 HEAD silently ships unpinned upstream code
 # under the pinned rev stamps (fetch-mu300.sh normally guarantees this,
@@ -124,7 +125,10 @@ if [ -n "$dirty" ]; then
   trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$" "$allow_list"' EXIT
   cat "$new_list" > "$allow_list"
   [ -f "$MANIFEST" ] && cat "$MANIFEST" >> "$allow_list"
-  sed -n 's|^+++ b/||p' "$OVL"/patches/*.patch >> "$allow_list" 2>/dev/null || true
+  # Both sides of every patch: a delete-file patch has +++ /dev/null
+  # and its target only on the --- a/ side, so the deleted path was
+  # not allowed and the second run rejected its own patch as dirt.
+  sed -n 's|^+++ b/||p; s|^--- a/||p' "$OVL"/patches/*.patch | grep -vx /dev/null >> "$allow_list" || true
   grep -vE '^($|#)' "$OVL/delete-list.txt" | sed 's|^\./||; s|//*|/|g; s|/$||' >> "$allow_list" || true
   printf '%s\n' .changxing60-overlay.lock .changxing60-overlay-files >> "$allow_list"
   bad_dirty=
@@ -132,6 +136,9 @@ if [ -n "$dirty" ]; then
     [ -n "$line" ] || continue
     p=${line#???}
     case "$p" in *' -> '*) p=${p##* -> } ;; esac
+    # git collapses an untracked directory to "?? dir/"; strip the
+    # slash so the prefix tests below compare whole components.
+    p=${p%/}
     ok=
     case "$p" in .changxing60-overlay-files.part.*) ok=1 ;; esac
     while IFS= read -r a; do
@@ -139,7 +146,10 @@ if [ -n "$dirty" ]; then
       # p under an allowed path, or an allowed path under p (git
       # collapses an untracked directory to one "?? dir/" line).
       case "$p" in "$a"|"$a"/*) ok=1; break ;; esac
-      case "$a" in "$p"*) ok=1; break ;; esac
+      # Allowed path under a collapsed untracked dir: whole-component
+      # prefix only -- "$p"* also allowed tools/foobar for dirty
+      # tools/foo, waving through an unrelated local edit.
+      case "$a" in "$p"/*) ok=1; break ;; esac
     done < "$allow_list"
     [ -n "$ok" ] || bad_dirty="$bad_dirty
 $line"

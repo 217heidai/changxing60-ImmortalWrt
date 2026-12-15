@@ -8,9 +8,13 @@ set -e
 # if it is absent run the load directly -- a missing timeout must not skip the module.
 PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
-command -v depmod >/dev/null && depmod -a
 [ -e /sys/class/net/wlan0 ] && exit 0   # the WCN drivers cannot be reloaded; never load them twice
 K=${CHANGXING60_KMOD:-/lib/modules/$(uname -r)}
+# depmod only when modules.dep is absent, and never fatal (set -e):
+# every boot paid a full depmod, and a depmod failure killed Wi-Fi.
+if [ ! -f "$K/modules.dep" ] && command -v depmod >/dev/null; then
+    depmod -a 2>/dev/null || echo "wifi-start: depmod failed (continuing with insmod)" >&2
+fi
 # load order follows the module dependency chain: pcie-sprd-misc -> pcie-sprd -> wcn_bsp -> sprd_wlan_combo
 for m in pcie-sprd-misc pcie-sprd wcn_bsp sprd_wlan_combo; do
     n=$(echo "$m" | tr - _)

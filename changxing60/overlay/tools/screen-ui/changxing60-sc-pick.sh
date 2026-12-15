@@ -14,7 +14,8 @@ flock -n 9 || { echo "changxing60-sc-pick: another panel test is running" >&2; e
 command -v timeout >/dev/null 2>&1 && TO="timeout 30" || TO=
 
 touch /tmp/sc-testing
-trap 'rm -f /tmp/sc-testing' EXIT INT TERM
+trap 'rm -f /tmp/sc-testing' EXIT
+trap 'exit 143' INT TERM
 # /tmp/sc-pick too: a stale result from an earlier run must not dress a
 # failed cxpick up as success.
 rm -f /tmp/sc-delay /tmp/sc-speed /tmp/sc-picked /tmp/sc-pick
@@ -31,4 +32,4 @@ else
 fi
 
 # Refresh the panel's "current node" line now instead of waiting for its 10 s poll.
-/usr/bin/cxnow >/dev/null 2>&1 || echo "changxing60-sc-pick: cxnow refresh failed" >&2
+${TO:+timeout 5} /usr/bin/cxnow >/dev/null 2>&1 || echo "changxing60-sc-pick: cxnow refresh failed" >&2

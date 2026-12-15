@@ -96,6 +96,32 @@ pull_bin() { # pull_bin "<device-side producer writing $T/changxing60-pull.bin>"
 # the STOCK image. Pre-place rescue/dumps/boot_ori.img (sha256 cfe593a3...) as work/dumps/boot_ori.img.
 [ -s "$WORK/dumps/boot_ori.img" ] || die "missing $WORK/dumps/boot_ori.img (stock boot template; do NOT use the patched boot_a on this device)"
 [ -s "$WORK/dumps/misc-head.bin" ] || pull_bin "dd if=/dev/block/by-name/misc bs=4096 count=1 of=$T/changxing60-pull.bin" "$WORK/dumps/misc-head.bin"
+# Same stock-boot hard gate as package.sh: exactly 64 MiB, ANDROID!
+# header v4, AVB footer magic + in-range vbmeta. A truncated or
+# patched template otherwise built a boot image LK rejects.
+python3 - "$WORK/dumps/boot_ori.img" "$WORK/dumps/misc-head.bin" <<'PYEOF' || die "stock dumps failed the boot/AVB gate (see above)"
+import os, struct, sys
+boot, misc = sys.argv[1], sys.argv[2]
+if os.path.getsize(misc) != 4096:
+    sys.exit('misc-head.bin is %d bytes, want exactly 4096' % os.path.getsize(misc))
+size = os.path.getsize(boot)
+if size != 67108864:
+    sys.exit('boot_ori.img is %d bytes, want exactly 67108864 (64 MiB)' % size)
+with open(boot, 'rb') as fh:
+    head = fh.read(4096)
+    fh.seek(size - 64); footer = fh.read(64)
+if head[:8] != b'ANDROID!' or struct.unpack_from('<I', head, 40)[0] != 4:
+    sys.exit('boot_ori.img is not an Android boot image header v4')
+if footer[:4] != b'AVBf':
+    sys.exit('boot_ori.img has no AVB footer magic (AVBf) at end-64')
+orig, vb_off, vb_size = struct.unpack_from('>QQQ', footer, 12)
+if not (0 < vb_size and 0 < vb_off and vb_off + vb_size <= size - 64 and orig <= vb_off):
+    sys.exit('boot_ori.img AVB vbmeta block out of range: off=%d size=%d' % (vb_off, vb_size))
+with open(boot, 'rb') as fh:
+    fh.seek(vb_off); magic = fh.read(4)
+if magic != b'AVB0':
+    sys.exit('boot_ori.img vbmeta block has no AVB0 magic at offset %d' % vb_off)
+PYEOF
 [ -d "$WORK/android-subset" ] || sh "$TOP/android-vendor/extract-subset.sh" "$WORK/android-subset"
 # 7552N firmware variants are _aa/.xpe (F50 used _ab); pre-seeded files (rescue/firmware/fw/) are kept
 for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini; do
@@ -103,6 +129,9 @@ for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.i
     for d in /odm/firmware /vendor/firmware /vendor/etc; do
         if [ "$(su_do "[ -f $d/$f ] && echo y")" = y ]; then pull_bin "cp $d/$f $T/changxing60-pull.bin" "$WORK/firmware/$f"; break; fi
     done
+    # Not found anywhere used to fall through silently and the rootfs
+    # build then shipped (or failed hours later) without the blob.
+    [ -s "$WORK/firmware/$f" ] || die "firmware $f not found on the device (/odm/firmware, /vendor/firmware, /vendor/etc) and not cached in $WORK/firmware"
 done
 if [ "$gpu" = yes ] && [ ! -d "$WORK/android-gpu-subset" ]; then
     sh "$TOP/android-vendor/extract-gpu-subset.sh" "$WORK/android-gpu-subset"
@@ -121,8 +150,12 @@ docker run --rm -v "$TOP/tools":/src:ro -v "$WORK/tools":/o changxing60-kbuild-c
   aarch64-linux-gnu-gcc -O2 -static -o /o/logdw/logdw /src/logdw/logdw.c &&
   aarch64-linux-gnu-gcc -O2 -static -o /o/bt-init/changxing60-bt-init /src/bt-init/changxing60-bt-init.c'
 for b in "$WORK/busybox" "$WORK/tools/logdw/logdw" "$WORK/tools/bt-init/changxing60-bt-init"; do
+    [ -s "$b" ] || die "$b is missing or empty"
     file -b "$b" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "$b is not arm64: $(file -b "$b")"
 done
+# Identity, not just arch (same gate as package.sh).
+grep -aq 'BusyBox v' "$WORK/busybox" || die "$WORK/busybox has no BusyBox banner string"
+grep -aq 'logdw' "$WORK/tools/logdw/logdw" || die "$WORK/tools/logdw/logdw carries no logdw identity string"
 if [ -d "$WORK/android-gpu-subset" ]; then
     L=$(mktemp -d "$WORK/cllibs.XXXX")
     cp "$WORK/android-gpu-subset/vendor/lib64/libOpenCL.so" "$WORK/android-subset/apex/com.android.runtime/lib64/bionic/libc.so" \
@@ -156,6 +189,7 @@ esac
 
 say "Building the boot image"
 sed "s/^ROOT_OFFSET=[0-9]*/ROOT_OFFSET=$OFF/" "$TOP/boot/init" > "$WORK/init"
+grep -qE "^ROOT_OFFSET=$OFF([[:space:]]|$)" "$WORK/init" || die "ROOT_OFFSET rewrite did not apply to $WORK/init (boot/init anchor moved?)"
 # B9: prefer the 7552N-generated ueventd perms (gen-ueventd-perms.py from this device's
 # vendor/etc/ueventd.rc, covers modem/pmsys/sctl_pm/trusty nodes) over the F50 static copy
 UEV="$TOP/android-vendor/ueventd-perms.sh"; [ -s "$WORK/ueventd-perms.sh" ] && UEV="$WORK/ueventd-perms.sh"

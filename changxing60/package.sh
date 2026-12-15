@@ -53,6 +53,9 @@ set -eu
 PROG=package.sh
 die() { echo "$PROG: $*" >&2; exit 1; }
 need_file() { [ -f "$1" ] || die "missing required file: $1"; }
+# Payload inputs must be non-empty too: an empty kernel/rootfs/bundle
+# file passes need_file and only fails hours later (or ships).
+need_nonempty() { [ -f "$1" ] && [ -s "$1" ] || die "missing or empty required file: $1"; }
 need_dir() { [ -d "$1" ] || die "missing required directory: $1"; }
 need_exec() { [ -x "$1" ] || die "not executable: $1"; }
 # Revision stamps, located from this script (changxing60/package.sh in the
@@ -168,12 +171,22 @@ lock_outdir() {
     # left a previous release zip in --out for a glob upload (or a
     # human) to pick up as this run's output. Only the known package
     # names are removed, never other files in --out.
-    rm -f "$OUT"/changxing60-*.zip "$OUT"/changxing60-*.zip.sha256 \
-        "$OUT"/changxing60-*.json "$OUT"/BUILD-RUN.json
+    # Narrow scope: only this packager's own names. A changxing60-*.json
+    # glob in every subdirectory deleted unrelated files that merely
+    # matched the prefix; a version dir's package is named after the
+    # directory, and root sidecars only go with a same-stem zip.
+    for z in "$OUT"/changxing60-*.zip; do
+        [ -f "$z" ] || continue
+        rm -f "$z" "$z.sha256" "${z%.zip}.json"
+    done
+    rm -f "$OUT"/BUILD-RUN.json
     for d in "$OUT"/*/; do
         [ -d "$d" ] && [ ! -L "${d%/}" ] || continue
-        rm -f "$d".*.part.* "$d"changxing60-*.zip \
-            "$d"changxing60-*.zip.sha256 "$d"changxing60-*.json \
+        v=${d%/}; v=${v##*/}
+        case "$v" in .*|*[!A-Za-z0-9._-]*) continue ;; esac
+        rm -f "$d".changxing60-"$v".zip.part.* "$d".changxing60-"$v".json.part.* \
+            "$d".BUILD-RUN.json.part.* "$d"changxing60-"$v".zip \
+            "$d"changxing60-"$v".zip.sha256 "$d"changxing60-"$v".json \
             "$d"BUILD-RUN.json
     done
 }
@@ -218,13 +231,13 @@ MU300_HEAD=$(git -C "$MU300_TREE" rev-parse HEAD 2>/dev/null) || \
 
 # Host tools first: file/od below are used by the architecture gates,
 # and a missing one used to surface as a misleading gate failure.
-for cmd in python3 mke2fs e2fsck gzip readelf zip unzip file od flock git sha256sum; do
+for cmd in python3 mke2fs dumpe2fs e2fsck gzip readelf zip unzip file od flock git sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing host tool: $cmd"
 done
-need_file "$KERNEL"
+need_nonempty "$KERNEL"
 need_dir "$MODULES"
-need_file "$ROOTFS"
-need_file "$BUSYBOX"; need_exec "$BUSYBOX"
+need_nonempty "$ROOTFS"
+need_nonempty "$BUSYBOX"; need_exec "$BUSYBOX"
 # Key binaries must be ARM64 ELF: a wrong-arch busybox/e5-ufs-id is
 # executable and passes every existence check, then fails on the device
 # with exec format error mid-install. file(1) names the architecture.
@@ -253,9 +266,39 @@ check_interp() {
         *) die "interpreter $interp will not run on the device: $1";; esac
 }
 need_dir "$DUMPS"
-need_file "$DUMPS/boot_a.img"
-need_file "$DUMPS/misc-head.bin"
-need_file "$PROFILE"
+need_nonempty "$DUMPS/boot_a.img"
+need_nonempty "$DUMPS/misc-head.bin"
+need_nonempty "$PROFILE"
+# Stock boot hard gate, pre-lock: exactly 64 MiB, ANDROID! header v4,
+# and a sane AVB footer (magic AVBf, vbmeta block inside the image,
+# AVB0 magic at its offset). A truncated/wrong dump otherwise failed
+# inside build-boot-image.py after the old package was deleted, or
+# worse, produced a boot.img LK rejects. misc-head is exactly 4 KiB.
+python3 - "$DUMPS/boot_a.img" "$DUMPS/misc-head.bin" <<'PYEOF' || die "stock dumps failed the boot/AVB gate (see above)"
+import os, struct, sys
+boot, misc = sys.argv[1], sys.argv[2]
+if os.path.getsize(misc) != 4096:
+    sys.exit('misc-head.bin is %d bytes, want exactly 4096' % os.path.getsize(misc))
+with open(boot, 'rb') as fh:
+    head = fh.read(4096)
+    fh.seek(0, 2); size = fh.tell()
+    fh.seek(size - 64); footer = fh.read(64)
+if size != 67108864:
+    sys.exit('boot_a.img is %d bytes, want exactly 67108864 (64 MiB)' % size)
+if head[:8] != b'ANDROID!' or struct.unpack_from('<I', head, 40)[0] != 4:
+    sys.exit('boot_a.img is not an Android boot image header v4')
+if footer[:4] != b'AVBf':
+    sys.exit('boot_a.img has no AVB footer magic (AVBf) at end-64')
+orig, vb_off, vb_size = struct.unpack_from('>QQQ', footer, 12)
+if not (0 < vb_size and 0 < vb_off and vb_off + vb_size <= size - 64):
+    sys.exit('boot_a.img AVB vbmeta block out of range: off=%d size=%d' % (vb_off, vb_size))
+if orig > vb_off:
+    sys.exit('boot_a.img AVB original_image_size %d past vbmeta offset %d' % (orig, vb_off))
+with open(boot, 'rb') as fh:
+    fh.seek(vb_off); magic = fh.read(4)
+if magic != b'AVB0':
+    sys.exit('boot_a.img vbmeta block has no AVB0 magic at offset %d' % vb_off)
+PYEOF
 # Full profile validation here, not only at staging time below: the
 # weak check let a bad profile (or another device's) through the
 # rootfs extraction and boot build before failing. The normalised
@@ -275,10 +318,10 @@ PYEOF
 ) || die "invalid device profile (need profile=changxing60 + non-empty android_models): $PROFILE"
 need_dir "$INSTALLER_BUNDLE"
 BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
-need_file "$BOOT_BUILD"
-need_file "$MU300_TREE/boot/init"
-need_file "$MU300_TREE/boot/module-order.txt"
-need_file "$MU300_TREE/android-vendor/ueventd-perms.sh"
+need_nonempty "$BOOT_BUILD"
+need_nonempty "$MU300_TREE/boot/init"
+need_nonempty "$MU300_TREE/boot/module-order.txt"
+need_nonempty "$MU300_TREE/android-vendor/ueventd-perms.sh"
 
 # The installer bundle files (e5's flash.py and its runtime helpers).
 # The packager copies them verbatim; it never edits them.
@@ -287,7 +330,7 @@ for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
     part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
     device-flash-boot.sh e5-ufs-id sprd-bt-config.py vbc-profile.py; do
-    need_file "$INSTALLER_BUNDLE/$f"
+    need_nonempty "$INSTALLER_BUNDLE/$f"
 done
 
 # The modules dir must hold every module the boot image's module-order lists.
@@ -309,7 +352,7 @@ VMAGIC=$(grep -aoh 'vermagic=[ -~]*' "$MODULES"/*.ko | sort -u) || die "cannot r
 [ -n "$VMAGIC" ] && [ "$(printf '%s\n' "$VMAGIC" | wc -l)" -eq 1 ] ||
     die "no single vermagic in --modules $MODULES (got: $VMAGIC)"
 for ko in "$MODULES"/*.ko; do
-    [ -f "$ko" ] && [ ! -L "$ko" ] || die "module is not a regular file: $ko"
+    [ -f "$ko" ] && [ ! -L "$ko" ] && [ -s "$ko" ] || die "module is not a non-empty regular file: $ko"
     check_arm64 "$ko"
     head -c 20 "$ko" | od -An -tx1 | tr -d ' \n' |
         grep -qE '^7f454c460201[0-9a-f]{20}0100b700$' ||
@@ -328,30 +371,55 @@ else die "run as root or install sudo (mke2fs/chown need it)"; fi
 # checked only after rootfs extraction / boot build, so a wrong-arch
 # input destroyed the old package and then failed.
 if [ -n "$LOGDW" ]; then
-    need_file "$LOGDW"; need_exec "$LOGDW"
+    need_nonempty "$LOGDW"; need_exec "$LOGDW"
     check_arm64 "$LOGDW"; check_static "$LOGDW"
 else
-    need_file "$MU300_TREE/tools/logdw/logdw.c"
+    need_nonempty "$MU300_TREE/tools/logdw/logdw.c"
     command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || \
         die "missing aarch64-linux-gnu-gcc (install gcc-aarch64-linux-gnu, or pass --logdw)"
 fi
 check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
 check_interp "$INSTALLER_BUNDLE/e5-ufs-id"
+# Identity, not just arch: any static ARM64 binary passed as busybox,
+# logdw or e5-ufs-id, and the same file passed for two roles passed
+# every gate. Each must carry its own name/applets in its strings and
+# the three must be three different files. (A provided logdw is gated
+# here; a compiled one is gated where it is built, below.)
+grep -aq 'BusyBox v' "$BUSYBOX" || die "busybox has no BusyBox banner string: $BUSYBOX"
+for applet in switch_root insmod mount; do
+    grep -aq "$applet" "$BUSYBOX" || die "busybox lacks the $applet applet string: $BUSYBOX"
+done
+grep -aqi 'ufs' "$INSTALLER_BUNDLE/e5-ufs-id" || die "e5-ufs-id carries no ufs identity string: $INSTALLER_BUNDLE/e5-ufs-id"
+if [ -n "$LOGDW" ]; then
+    grep -aq 'logdw' "$LOGDW" || die "logdw carries no logdw identity string: $LOGDW"
+fi
+python3 - "$BUSYBOX" "$INSTALLER_BUNDLE/e5-ufs-id" ${LOGDW:+"$LOGDW"} <<'PYEOF' || die "busybox/logdw/e5-ufs-id are not distinct files (see above)"
+import hashlib, sys
+seen = {}
+for path in sys.argv[1:]:
+    h = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+    if h in seen:
+        sys.exit('%s is byte-identical to %s' % (path, seen[h]))
+    seen[h] = path
+PYEOF
 # Every module-order entry must exist in --modules (build-boot-image.py
 # is the first other reader, after extraction): cheap, pre-lock.
 python3 - "$MU300_TREE/boot/module-order.txt" "$MODULES" <<'PYEOF' || die "module-order.txt names a module missing from --modules $MODULES"
 import sys
 from pathlib import Path
 mods = Path(sys.argv[2])
-bad = []
+bad, entries = [], 0
 for line in Path(sys.argv[1]).read_text().splitlines():
     name = line.strip()
     if not name or name.startswith('#'):
         continue
-    if '/' in name or not (mods / name).is_file():
+    entries += 1
+    if '/' in name or not (mods / name).is_file() or (mods / name).stat().st_size == 0:
         bad.append(name)
+if entries == 0:
+    sys.exit('module-order.txt lists no modules')
 if bad:
-    sys.exit('module-order entries missing from --modules: ' + ', '.join(bad[:10]))
+    sys.exit('module-order entries missing/empty in --modules: ' + ', '.join(bad[:10]))
 PYEOF
 # WORK/OUT space, pre-lock: WORK holds the extracted rootfs plus the
 # ext4 image (ROOTFS_SIZE) and OUT the zip; on a small tmpfs the build
@@ -372,6 +440,114 @@ for label, path, need in (('WORK', sys.argv[3], ext4 + 2 * tar),
     if free < need:
         sys.exit('%s filesystem %s: %d MiB free, need about %d MiB'
                  % (label, probe, free // 1048576, need // 1048576))
+PYEOF
+
+# Rootfs tar pre-validation, pre-lock, with tarfile: extraction used
+# to trust the tarball, so a member escaping via ../, an absolute
+# path, a hardlink out of the tree, or a path through an earlier
+# symlink member wrote onto the build host before any gate ran.
+# Absolute symlink targets are normal rootfs content (device paths);
+# they are rebased onto the extraction root when a later member
+# traverses them, exactly as they resolve on the device.
+python3 - "$ROOTFS" <<'PYEOF' || die "rootfs tarball failed pre-validation (see above)"
+import posixpath, sys, tarfile
+links = {}
+def resolve(path, follow_final=True):
+    parts, out, hops = path.split('/'), [], 0
+    while parts:
+        part = parts.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if not out:
+                sys.exit('rootfs tar member escapes extraction root: ' + path)
+            out.pop(); continue
+        cand = '/'.join(out + [part])
+        if cand in links and (parts or follow_final):
+            hops += 1
+            if hops > 40:
+                sys.exit('rootfs tar symlink loop at: ' + cand)
+            target = links[cand]
+            if target.startswith('/'):
+                out = []
+            parts = target.split('/') + parts
+        else:
+            out.append(part)
+    return '/'.join(out)
+try:
+    tf = tarfile.open(sys.argv[1], 'r:gz')
+except Exception as e:
+    sys.exit('rootfs tarball is not a readable .tar.gz: %s' % e)
+seen = set()
+for m in tf:
+    name = m.name
+    if name.startswith('/') or name.split('/')[0] == '..':
+        sys.exit('rootfs tar member is absolute or escaping: ' + name)
+    clean = posixpath.normpath(name)
+    if clean in ('.', ''):
+        continue
+    if clean.startswith('../') or clean == '..':
+        sys.exit('rootfs tar member escapes extraction root: ' + name)
+    parent = posixpath.dirname(clean)
+    if parent:
+        resolve(parent)
+    if clean in seen and not m.isdir():
+        sys.exit('rootfs tar has a duplicate member: ' + clean)
+    seen.add(clean)
+    if m.issym():
+        links[clean] = m.linkname
+    elif m.islnk():
+        if m.linkname.startswith('/'):
+            sys.exit('rootfs tar hardlink target is absolute: ' + name)
+        resolve(m.linkname)
+    elif m.isdev() and not (clean == 'dev' or clean.startswith('dev/')):
+        sys.exit('rootfs tar device/fifo member outside dev/: ' + name)
+    elif not (m.isfile() or m.isdir()):
+        sys.exit('rootfs tar member of unsupported type: ' + name)
+PYEOF
+# Overlay content hash for the rootfs marker (49): the marker bound
+# only rev/flavour/version, so a rootfs built before an overlay edit
+# (same mu300 rev) packaged as current. Hash the two trees that ship
+# in the image, as build-rootfs.sh hashes them; keep the two copies
+# of this algorithm in sync.
+OVERLAY_SHA=$(python3 - "$MU300_TREE/openwrt/overlay" "$MU300_TREE/rootfs/overlay/opt/changxing60" <<'PYEOF'
+import hashlib, os, sys
+h = hashlib.sha256()
+for label, root in zip(('openwrt/overlay', 'rootfs/overlay/opt/changxing60'), sys.argv[1:]):
+    if not os.path.isdir(root):
+        sys.exit('overlay tree missing: ' + root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            path = os.path.join(dirpath, name)
+            rel = label + '/' + os.path.relpath(path, root)
+            if os.path.islink(path):
+                h.update(rel.encode() + b'\0l\0' + os.readlink(path).encode() + b'\0')
+            elif os.path.isdir(path):
+                h.update(rel.encode() + b'\0d\0')
+            elif os.path.isfile(path):
+                h.update(rel.encode() + b'\0f' + (b'x' if os.access(path, os.X_OK) else b'-') + b'\0')
+                h.update(hashlib.sha256(open(path, 'rb').read()).digest())
+            else:
+                sys.exit('overlay entry of unsupported type: ' + path)
+print(h.hexdigest())
+PYEOF
+) || die "cannot hash overlay content under $MU300_TREE"
+case "$OVERLAY_SHA" in *[!0-9a-f]*|'') die "bad overlay content hash: $OVERLAY_SHA";; esac
+[ "${#OVERLAY_SHA}" -eq 64 ] || die "bad overlay content hash: $OVERLAY_SHA"
+
+# --out must not swallow an input: cleanup under an --out that is (or
+# contains, or sits inside) the mu300 tree or an input dir
+# would delete package-named inputs before failing. Judged on canonical
+# paths, still before the lock deletes anything.
+python3 - "$OUT" "$MU300_TREE" "$DUMPS" "$MODULES" "$INSTALLER_BUNDLE" \
+    "$KERNEL" "$ROOTFS" "$BUSYBOX" "$PROFILE" <<'PYEOF' || die "--out overlaps an input path (see above)"
+import os, sys
+out = os.path.realpath(sys.argv[1])
+for raw in sys.argv[2:]:
+    p = os.path.realpath(raw)
+    if out == p or out.startswith(p + '/') or p.startswith(out + '/'):
+        sys.exit('--out %s overlaps input %s' % (out, p))
 PYEOF
 
 # Cheap validation passed: now lock --out and delete the previous
@@ -405,26 +581,29 @@ if [ -z "$LOGDW" ]; then
     aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$LOGDW" "$MU300_TREE/tools/logdw/logdw.c"
     chmod 755 "$LOGDW"
     check_arm64 "$LOGDW"; check_static "$LOGDW"
+    grep -aq 'logdw' "$LOGDW" || die "compiled logdw carries no logdw identity string: $LOGDW"
 fi
 
 # --- rootfs: extract first (boot ramdisk takes its ucode set from here) ---
 ROOT="$WORK/rootfs"
 mkdir -p "$ROOT"
 tar -xzf "$ROOTFS" -C "$ROOT"
-# No SSH authorized_keys may ship inside the ext4 image (dropbear is
-# password + LAN-only): apply-overlay.sh and build-rootfs.sh gate their
+# No SSH authorized_keys, host key or private .key may ship inside
+# the ext4 image (dropbear is password + LAN-only, and a shipped host
+# key clones one identity onto every device): apply-overlay.sh and
+# build-rootfs.sh gate their
 # trees, but the rootfs tarball is an input here, so re-check the
 # extracted tree that actually goes into the image. The find rc is
 # checked, not swallowed: an unwalkable subtree must fail, not pass.
-keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extracted rootfs failed"
-[ -z "$keys" ] || die "authorized_keys in rootfs (none may ship): $keys"
+keys=$(find "$ROOT" \( -name authorized_keys -o -name '*host_key*' -o -name '*.key' \) -print) || die "key scan of extracted rootfs failed"
+[ -z "$keys" ] || die "authorized_keys/host key/private .key in rootfs (none may ship; host keys are per-device): $keys"
 # Overlay marker: the rootfs tarball is an input here, and a vanilla or
 # pre-overlay tarball would package cleanly into a release that boots
 # without the changxing60 services. build-rootfs.sh gates the marker in
 # the image it builds; re-check the extracted tree that actually ships.
 { [ -f "$ROOT/etc/changxing60/overlay-marker" ] && [ ! -L "$ROOT/etc/changxing60/overlay-marker" ] &&
-  grep -qx "changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
-    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version than the RELEASE.json stamp"
+  grep -qx "changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER $OVERLAY_SHA" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
+    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV immortalwrt $WRT_VER $OVERLAY_SHA' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version/overlay content than the RELEASE.json stamp"
 # Re-gate what actually ships in the image, not what build-rootfs.sh
 # claimed: the tarball is an input here. The eleven vendor firmware
 # files with a zeroed pskey device_addr (leading whitespace counts,
@@ -609,6 +788,21 @@ $SUDO chown -R 0:0 "$ROOT"
 # superblock mkfs time is mke2fs's own and still varies.
 $SUDO find "$ROOT" -exec touch -h -d "@$EPOCH" {} +
 $SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
+# Feature gate: mke2fs defaults drift with the host e2fsprogs version,
+# and a feature the vendor 5.4 kernel does not know (orphan_file,
+# metadata_csum_seed on newer hosts) makes the image unmountable on
+# the device while e2fsck on the host stays green. Allowlist the
+# features 5.4 mounts; anything else fails here, naming the feature.
+features=$($SUDO dumpe2fs -h "$WORK/openwrt.ext4" 2>/dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p') ||
+    die "dumpe2fs failed on the ext4 image"
+[ -n "$features" ] || die "dumpe2fs reported no filesystem features for the ext4 image"
+for feat in $features; do
+    case "$feat" in
+        has_journal|ext_attr|resize_inode|dir_index|filetype|needs_recovery|        extent|64bit|flex_bg|inline_data|journal_dev|meta_bg|        sparse_super|sparse_super2|large_file|huge_file|dir_nlink|extra_isize|        quota|project|encrypt|verity|metadata_csum|ea_inode|readonly) ;;
+        *) die "ext4 feature $feat is not in the vendor 5.4 allowlist (host mke2fs defaults drifted): $features" ;;
+    esac
+done
+echo "$PROG: ext4 features: $features"
 $SUDO e2fsck -fn "$WORK/openwrt.ext4" >/dev/null
 gzip -n -1 -c "$WORK/openwrt.ext4" > "$STAGE/files/openwrt.ext4.gz"
 rm -f "$WORK/openwrt.ext4"
@@ -798,11 +992,39 @@ done
 printf '%s\n' "$PROFILE_JSON" > "$STAGE/files/device-profile.json"
 
 # --- RELEASE.json + BUILD.json + VERSION ---
-python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" <<'PYEOF'
+python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" \
+    "$OVERLAY_SHA" "$KERNEL" "$ROOTFS" "$BUSYBOX" "$LOGDW" "$PROFILE" \
+    "$DUMPS/boot_a.img" "$DUMPS/misc-head.bin" "$MU300_TREE/boot/module-order.txt" \
+    "$MODULES" "$INSTALLER_BUNDLE" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
 files, version, rev, epoch = Path(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
 e5_rev, wrt_ver, kernel_ver = sys.argv[5], sys.argv[6], sys.argv[7]
+overlay_sha = sys.argv[8]
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def aggregate(root, pattern):
+    h = hashlib.sha256()
+    for p in sorted(Path(root).glob(pattern)):
+        if p.is_file():
+            h.update(p.name.encode() + b'\0' + hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+# Version stamps bind the inputs, not just the version string: the
+# same --version rebuilt from a different kernel/rootfs/bundle used
+# to stamp identically. Every payload input is hashed here.
+inputs = {
+    'kernel_sha256': sha(sys.argv[9]),
+    'rootfs_sha256': sha(sys.argv[10]),
+    'busybox_sha256': sha(sys.argv[11]),
+    'logdw_sha256': sha(sys.argv[12]),
+    'profile_sha256': sha(sys.argv[13]),
+    'stock_boot_sha256': sha(sys.argv[14]),
+    'misc_head_sha256': sha(sys.argv[15]),
+    'module_order_sha256': sha(sys.argv[16]),
+    'modules_sha256': aggregate(sys.argv[17], '*.ko'),
+    'installer_bundle_sha256': aggregate(sys.argv[18], '*'),
+    'overlay_sha256': overlay_sha,
+}
 boot = json.loads((files / 'boot.json').read_text())
 release = {
     'profile': 'changxing60',
@@ -815,6 +1037,7 @@ release = {
     'e5_rev': e5_rev,
     'build_epoch': epoch,
     'package_name': 'changxing60-' + version,
+    'inputs': inputs,
 }
 (files / 'RELEASE.json').write_text(json.dumps(release, indent=2) + '\n')
 (files / 'VERSION').write_text('changxing60-' + version + '\n')
@@ -884,11 +1107,12 @@ find "$STAGE" -exec touch -d "@$EPOCH" {} +
 # --- validate the zip the way openwrt-tools' inspect_package does ---
 # (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
 # payloads, OpenWrt-Installer.py, and RELEASE.json image_version.)
-python3 - "$ARCHIVE_TMP" "$VERSION" "$PKGNAME" <<'PYEOF'
+python3 - "$ARCHIVE_TMP" "$VERSION" "$PKGNAME" "$MU300_REV" "$E5_REV" "$WRT_VER" "$KERNEL_VER" "$EPOCH" "$OVERLAY_SHA" <<'PYEOF'
 import hashlib, json, re, sys, zipfile
 archive = sys.argv[1]
 with zipfile.ZipFile(archive) as z:
     names = z.namelist()
+    infos = {i.filename: i for i in z.infolist()}
     assert z.testzip() is None, 'zip CRC failure'
     assert len(names) == len(set(names)), 'duplicate zip entries'
     for req in ('files/device-profile.json', 'files/SHA256SUMS',
@@ -919,13 +1143,44 @@ with zipfile.ZipFile(archive) as z:
     assert re.fullmatch(r'[A-Za-z0-9_-]+', prof['profile']), 'bad profile'
     assert prof['profile'] == 'changxing60', 'profile is not changxing60'
     assert isinstance(prof['android_models'], list) and prof['android_models'], 'no android_models'
+    # Exec bits survive the zip: staging gated them, but a zip written
+    # without unix modes (or a mode-stripping repack) ships helpers the
+    # installer cannot execute by path. Payloads must be non-empty.
+    for name in names:
+        if name.endswith('/'):
+            continue
+        assert infos[name].file_size > 0, 'empty file in zip: ' + name
+        if (name == 'OpenWrt-Installer.py' or name.startswith('scripts/')
+                or name in ('files/busybox', 'files/e5-ufs-id')
+                or (name.startswith('files/') and name.endswith(('.sh', '.py')))):
+            mode = infos[name].external_attr >> 16
+            assert mode & 0o111, 'not executable in zip: %s (mode %o)' % (name, mode)
     rel = json.loads(z.read('files/RELEASE.json'))
     # Sidecar/zip filenames carry $VERSION; the stamps inside must be
-    # that same version, not merely non-empty.
+    # that same version, not merely non-empty. Every RELEASE field is
+    # checked against this run, not just present.
     assert rel['image_version'] == sys.argv[2], 'RELEASE.json image_version != package version'
     assert rel['package_name'] == sys.argv[3], 'RELEASE.json package_name != zip filename stem'
+    assert rel['profile'] == 'changxing60', 'RELEASE.json profile is not changxing60'
+    assert rel['flavour'] == 'immortalwrt', 'RELEASE.json flavour is not immortalwrt'
+    assert rel['mu300_rev'] == sys.argv[4], 'RELEASE.json mu300_rev != pinned rev'
+    assert rel['e5_rev'] == sys.argv[5], 'RELEASE.json e5_rev != e5-rev.txt'
+    assert rel['openwrt'] == sys.argv[6], 'RELEASE.json openwrt != rootfs version'
+    assert rel['kernel'] == sys.argv[7] and rel['kernel_release'] == sys.argv[7], \
+        'RELEASE.json kernel/kernel_release != kernel version'
+    assert rel['build_epoch'] == int(sys.argv[8]), 'RELEASE.json build_epoch != build epoch'
+    inputs = rel.get('inputs') or {}
+    for key in ('kernel_sha256', 'rootfs_sha256', 'busybox_sha256', 'logdw_sha256',
+                'profile_sha256', 'stock_boot_sha256', 'misc_head_sha256',
+                'module_order_sha256', 'modules_sha256', 'installer_bundle_sha256',
+                'overlay_sha256'):
+        assert re.fullmatch(r'[0-9a-f]{64}', inputs.get(key, '')), \
+            'RELEASE.json inputs.' + key + ' is not a sha256'
+    assert inputs['overlay_sha256'] == sys.argv[9], 'RELEASE.json overlay hash != overlay content'
+    assert z.read('files/VERSION').decode() == sys.argv[3] + '\n', 'VERSION != package name'
     build = json.loads(z.read('files/BUILD.json'))
     assert build['image_version'] == sys.argv[2], 'BUILD.json image_version != sidecar filename version'
+    assert build.get('inputs') == inputs, 'BUILD.json inputs != RELEASE.json inputs'
 print('package validated:', archive)
 PYEOF
 unzip -l "$ARCHIVE_TMP"

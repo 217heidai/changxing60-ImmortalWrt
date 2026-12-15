@@ -74,6 +74,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -126,20 +127,25 @@ static void logline(const char *fmt, ...)
 
 	now = time(NULL);
 	localtime_r(&now, &tm);
-	n = (size_t)snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d %s\n",
-			     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-			     tm.tm_hour, tm.tm_min, tm.tm_sec, body);
+	{
+		int w = snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d %s\n",
+				 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+				 tm.tm_hour, tm.tm_min, tm.tm_sec, body);
+		n = w < 0 ? 0 : (size_t)w < sizeof(line) ? (size_t)w : sizeof(line) - 1;
+	}
 
 	fputs(line, stdout);
 	fflush(stdout);
 
+	/* Rotate instead of truncating to zero: ftruncate erased the
+	 * whole history -- including the assert that filled it -- at
+	 * exactly the moment it mattered. One previous generation kept. */
+	struct stat lst;
+	if (stat(LOGFILE, &lst) == 0 && lst.st_size > LOGMAX)
+		rename(LOGFILE, LOGFILE ".1");
 	fd = open(LOGFILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 	if (fd < 0)
 		return;
-	/* A daemon that runs for months must not fill the rootfs with "Modem Alive". The cap is
-	 * checked before the write, so the file can overshoot by one line and no more. */
-	if (lseek(fd, 0, SEEK_END) > LOGMAX && ftruncate(fd, 0) == 0)
-		lseek(fd, 0, SEEK_END);
 	/* Best effort: the log is a convenience, and stdout has already carried the line. A write
 	 * that fails (a full rootfs, most likely) must not take the daemon down with it -- this is
 	 * the process that decides how long the WAN stays dead after an assert. */
@@ -269,6 +275,12 @@ static int connect_modemd(void)
 		close(fd);
 		return -1;
 	}
+	/* Send timeout: a wedged modem_control that stops reading made
+	 * answer_dump block for ever inside the read loop. */
+	{
+		struct timeval tv = { 5, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
 	return fd;
 }
 
@@ -313,8 +325,11 @@ int main(int argc, char **argv)
 	 * Waiting is the point: an assert that happens while we are waiting is still answered, and the
 	 * alternative (exit and let procd respawn us) is the same loop with more noise. */
 	while ((fd = connect_modemd()) < 0) {
-		if (!waited++)
-			logline("waiting for modem_control's modemd socket");
+		/* Visible while retrying, not just once: a socket that
+		 * never appears looked identical to a serving daemon. */
+		if (waited % 60 == 0)
+			logline("waiting for modem_control's modemd socket (%d s)", waited);
+		waited++;
 		sleep(1);
 	}
 	logline("connected to modemd, serving (pid %d)", (int)getpid());
