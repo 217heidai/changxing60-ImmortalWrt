@@ -12,7 +12,8 @@ WSRC=${WSRC:-/src/ext-wlan_combo}
 # (sprd_cfg80211_dump_station / sprd_cfg80211_get_channel defined twice; run #2 failed). Use mu300's marker
 # check instead: skip when the tree already carries this patch set.
 cd "$WSRC"
-sum=$(cat /work/patches/wlan_combo-*.patch | sha256sum | cut -d" " -f1)
+# marker sum must match build-all.sh patched_copy, which since review34 also hashes MODULES_REV
+sum=$({ printf '%s\n' "${MODULES_REV:-}"; cat /work/patches/wlan_combo-*.patch; } | sha256sum | cut -d" " -f1)
 if [ -f .mu300-patches ]; then
     [ "$(cat .mu300-patches)" = "$sum" ] ||
         { echo "$WSRC carries another set of Wi-Fi patches: run kernel/build-all.sh (it starts from pristine sources)" >&2; exit 1; }
