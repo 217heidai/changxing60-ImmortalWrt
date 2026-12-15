@@ -172,7 +172,9 @@ jobs:
         if: steps.kernel-cache.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
+          # A restore that failed before matching reports no matched key;
+          # fall back to the primary key so the exact entry is still dropped.
+          CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key || steps.kernel-cache.outputs.cache-primary-key }}
         run: |
           echo "::warning::kernel volume cache restore failed; clearing the partial archive, dropping any matched cache entry and cold-building"
           rm -f ci-work/kernel-volume.tar.zst
@@ -192,7 +194,9 @@ jobs:
             # cold-build instead; the pack step re-caches a good archive.
             # Host zstd -t runs before anything is unpacked, so a corrupt
             # archive is rejected whole (and its cache entry dropped)
-            # instead of half-extracted. Only a zstd -t failure drops
+            # instead of half-extracted. A zstd -t failure, or a missing or
+            # mismatched content marker after unpacking (the pack step
+            # stamps the volume with the key it is saved under), drops
             # the cache entry, reporting dropped=true so pack/save below
             # re-cache the cold-built volume even on an exact-key hit.
             # An unpack failure after zstd -t passed may be transient
@@ -206,8 +210,16 @@ jobs:
               docker volume rm -f mu300-kernel || true
               sh scripts/drop-cache.sh "$CACHE_KEY"
             elif docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "zstd -dc /backup/kernel-volume.tar.zst | tar -xf - -C /vol"'; then
+              marker=$(docker run --rm -v mu300-kernel:/vol alpine:3.22 cat /vol/.changxing60-kernel-volume-marker 2>/dev/null || true)
+              if [ -n "$CACHE_KEY" ] && [ "$marker" = "$CACHE_KEY" ]; then
               docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol || true
               echo "restored=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "::warning::cached kernel volume content marker is missing or does not match $CACHE_KEY; clearing it, dropping the cache entry and cold-building"
+                echo "dropped=true" >> "$GITHUB_OUTPUT"
+                docker volume rm -f mu300-kernel || true
+                sh scripts/drop-cache.sh "$CACHE_KEY"
+              fi
             else
               rc=$?
               echo "::warning::cached kernel volume failed to unpack after passing zstd -t (exit $rc); clearing it and cold-building, keeping the cache entry"
@@ -234,7 +246,7 @@ jobs:
         if: steps.busybox-cache.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+          CACHE_KEY: ${{ steps.busybox-cache.outputs.cache-primary-key }}
         run: |
           echo "::warning::static busybox cache restore failed; clearing the partial file and dropping the cache entry"
           rm -f work/busybox/ext/usr/bin/busybox
@@ -246,7 +258,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: busybox-${{ runner.os }}-${{ runner.arch }}-1.36.1-${{ hashFiles('.github/workflows/build-changxing60-immortalwrt.yml') }}
+          CACHE_KEY: ${{ steps.busybox-cache.outputs.cache-primary-key }}
         run: |
           if test -x work/busybox/ext/usr/bin/busybox && file -b work/busybox/ext/usr/bin/busybox | grep -q '^ELF 64-bit LSB.*ARM aarch64' && ! readelf -l work/busybox/ext/usr/bin/busybox | grep -q INTERP && work/busybox/ext/usr/bin/busybox true; then
             exit 0
@@ -341,6 +353,8 @@ jobs:
       # the same key would only collide with it.
       - name: Pack the kernel build volume
         id: pack-volume
+        env:
+          SAVED_KEY: ${{ steps.kernel-cache.outputs.cache-primary-key }}
         if: success() && (steps.kernel-cache.outputs.cache-hit != 'true' || steps.unpack-volume.outputs.dropped == 'true')
         continue-on-error: true
         run: |
@@ -352,6 +366,11 @@ jobs:
           # valid zstd frame around a truncated tar, which zstd -t
           # below cannot detect.
           trap 'rm -f ci-work/kernel-volume.tar.zst' ERR
+          # Content marker: stamp the volume with the key it will be
+          # saved under, so the unpack step can verify the restored
+          # archive really is this kernel volume, not an empty or
+          # foreign tar that merely passes zstd -t.
+          docker run --rm -v mu300-kernel:/vol -e SAVED_KEY alpine:3.22 sh -c 'printf "%s\n" "$SAVED_KEY" > /vol/.changxing60-kernel-volume-marker'
           docker run --rm -v mu300-kernel:/vol alpine:3.22 du -sh /vol
           docker run --rm -v mu300-kernel:/vol -v "$PWD/ci-work:/backup" alpine:3.22 sh -c 'apk add -q bash zstd && bash -o pipefail -c "tar -cf - -C /vol . | zstd -T0 -1 -o /backup/kernel-volume.tar.zst"'
           # Verify before the save step caches it: a truncated archive
@@ -379,13 +398,41 @@ jobs:
       # (restore-keys) entry is superseded: drop it so later runs do
       # not restore the stale volume and both generations do not hold
       # cache quota. The entry just saved is never dropped here.
+      # A successful save step is not proof the entry exists (a key
+      # collision or quota refusal only warns), so confirm the new
+      # entry with gh cache list -- exact key, on this ref -- before
+      # dropping the old one. Cross-ref guard: drop-cache.sh deletes
+      # every ref's entry for a key, and this ref's save does not
+      # supersede another ref's entry (that ref cannot see this
+      # ref's cache), so drop only when every entry for the old key
+      # is on this ref; any doubt keeps the old entry.
       - name: Drop superseded cached kernel volume
         if: always() && steps.kernel-save.outcome == 'success' && steps.kernel-cache.outputs.cache-matched-key != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.kernel-cache.outputs.cache-matched-key }}
-          SAVED_KEY: kernel-volume-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mu300-rev.txt', 'changxing60/overlay/kernel/**', 'changxing60/patches/kernel-*.patch', 'changxing60/apply-overlay.sh', '.github/workflows/build-changxing60-immortalwrt.yml') }}
+          SAVED_KEY: ${{ steps.kernel-cache.outputs.cache-primary-key }}
+          CURRENT_REF: ${{ github.ref }}
         run: |
+          if [ "$CACHE_KEY" = "$SAVED_KEY" ]; then
+            exit 0
+          fi
+          if ! saved=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$SAVED_KEY" --limit 1000 --json key,ref); then
+            echo "::warning::could not list cache entries to confirm $SAVED_KEY; keeping superseded cache entry $CACHE_KEY"
+            exit 0
+          fi
+          if ! printf '%s' "$saved" | jq -e --arg key "$SAVED_KEY" --arg ref "$CURRENT_REF" 'length < 1000 and any(.[]; .key == $key and .ref == $ref)' >/dev/null; then
+            echo "::warning::new cache entry $SAVED_KEY not confirmed on $CURRENT_REF; keeping superseded entry $CACHE_KEY"
+            exit 0
+          fi
+          if ! old=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --limit 1000 --json key,ref); then
+            echo "::warning::could not list cache entries for $CACHE_KEY; keeping superseded cache entry"
+            exit 0
+          fi
+          if ! printf '%s' "$old" | jq -e --arg key "$CACHE_KEY" --arg ref "$CURRENT_REF" 'length < 1000 and any(.[]; .key == $key) and all(.[]; .key != $key or .ref == $ref)' >/dev/null; then
+            echo "::warning::superseded cache entry $CACHE_KEY is absent, unconfirmed or also held by another ref; not dropping it"
+            exit 0
+          fi
           if [ "$CACHE_KEY" != "$SAVED_KEY" ]; then
             echo "::warning::dropping superseded kernel volume cache entry $CACHE_KEY"
             sh scripts/drop-cache.sh "$CACHE_KEY"
@@ -432,10 +479,10 @@ jobs:
           retention-days: 30
 
       - name: Upload intermediate build outputs
-        if: ${{ !cancelled() && inputs.publish }}
+        if: ${{ failure() && inputs.publish }}
         uses: actions/upload-artifact@v7
         with:
-          name: changxing60-intermediates-kernel-${{ github.run_id }}
+          name: changxing60-intermediates-kernel-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             mu300/out/
             mu300/kernel/merge.log
@@ -450,7 +497,7 @@ jobs:
         if: ${{ always() && (job.status != 'success' || steps.pack-volume.outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
-          name: changxing60-kernel-5.4-logs
+          name: changxing60-kernel-5.4-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kernel-5.4-logs
           if-no-files-found: ignore
           overwrite: true
@@ -495,7 +542,7 @@ jobs:
         if: steps.rootfs-cache.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+          CACHE_KEY: ${{ steps.rootfs-cache.outputs.cache-primary-key }}
         run: |
           echo "::warning::rootfs tarball cache restore failed; clearing the partial file and dropping the cache entry"
           rm -f "mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
@@ -506,7 +553,7 @@ jobs:
         if: steps.rootfs-cache.outcome == 'success' && steps.rootfs-cache.outputs.cache-hit == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+          CACHE_KEY: ${{ steps.rootfs-cache.outputs.cache-primary-key }}
         run: |
           f="mu300/openwrt/${MU300_FLAVOUR}-${MU300_WRT_VER}-armsr-armv8-rootfs.tar.gz"
           if gzip -t "$f"; then
@@ -613,7 +660,9 @@ jobs:
         if: steps.ufi-cache.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
+          # A restore that failed before matching reports no matched key;
+          # fall back to the primary key so the exact entry is still dropped.
+          CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key || steps.ufi-cache.outputs.cache-primary-key }}
         run: |
           echo "::warning::ufi-tools plugin cache restore failed; clearing the partial checkout and dropping any matched cache entry"
           rm -rf work/inputs/ufi-tools/plugin
@@ -729,13 +778,41 @@ jobs:
       # (restore-keys) entry is superseded: drop it so later runs do
       # not restore the stale checkout and both generations do not
       # hold cache quota. The entry just saved is never dropped here.
+      # A successful save step is not proof the entry exists (a key
+      # collision or quota refusal only warns), so confirm the new
+      # entry with gh cache list -- exact key, on this ref -- before
+      # dropping the old one. Cross-ref guard: drop-cache.sh deletes
+      # every ref's entry for a key, and this ref's save does not
+      # supersede another ref's entry (that ref cannot see this
+      # ref's cache), so drop only when every entry for the old key
+      # is on this ref; any doubt keeps the old entry.
       - name: Drop superseded cached ufi-tools plugin
         if: always() && steps.ufi-save.outcome == 'success' && steps.ufi-cache.outputs.cache-matched-key != ''
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_KEY: ${{ steps.ufi-cache.outputs.cache-matched-key }}
-          SAVED_KEY: ufi-plugin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('changxing60/overlay/openwrt/build-rootfs.sh') }}
+          SAVED_KEY: ${{ steps.ufi-cache.outputs.cache-primary-key }}
+          CURRENT_REF: ${{ github.ref }}
         run: |
+          if [ "$CACHE_KEY" = "$SAVED_KEY" ]; then
+            exit 0
+          fi
+          if ! saved=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$SAVED_KEY" --limit 1000 --json key,ref); then
+            echo "::warning::could not list cache entries to confirm $SAVED_KEY; keeping superseded cache entry $CACHE_KEY"
+            exit 0
+          fi
+          if ! printf '%s' "$saved" | jq -e --arg key "$SAVED_KEY" --arg ref "$CURRENT_REF" 'length < 1000 and any(.[]; .key == $key and .ref == $ref)' >/dev/null; then
+            echo "::warning::new cache entry $SAVED_KEY not confirmed on $CURRENT_REF; keeping superseded entry $CACHE_KEY"
+            exit 0
+          fi
+          if ! old=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$CACHE_KEY" --limit 1000 --json key,ref); then
+            echo "::warning::could not list cache entries for $CACHE_KEY; keeping superseded cache entry"
+            exit 0
+          fi
+          if ! printf '%s' "$old" | jq -e --arg key "$CACHE_KEY" --arg ref "$CURRENT_REF" 'length < 1000 and any(.[]; .key == $key) and all(.[]; .key != $key or .ref == $ref)' >/dev/null; then
+            echo "::warning::superseded cache entry $CACHE_KEY is absent, unconfirmed or also held by another ref; not dropping it"
+            exit 0
+          fi
           if [ "$CACHE_KEY" != "$SAVED_KEY" ]; then
             echo "::warning::dropping superseded ufi-tools plugin cache entry $CACHE_KEY"
             sh scripts/drop-cache.sh "$CACHE_KEY"
@@ -748,7 +825,7 @@ jobs:
         if: always() && steps.build-rootfs.outcome == 'failure' && steps.rootfs-cache.outputs.cache-hit == 'true' && steps.rootfs-verify.outputs.dropped != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_KEY: rootfs-tarball-${{ runner.os }}-${{ runner.arch }}-${{ env.MU300_FLAVOUR }}-${{ env.MU300_WRT_VER }}
+          CACHE_KEY: ${{ steps.rootfs-cache.outputs.cache-primary-key }}
         run: |
           echo "::warning::rootfs build failed with a cached tarball; dropping cache entry $CACHE_KEY so the next run re-downloads it"
           sh scripts/drop-cache.sh "$CACHE_KEY"
@@ -775,10 +852,10 @@ jobs:
           retention-days: 30
 
       - name: Upload intermediate build outputs
-        if: ${{ !cancelled() && inputs.publish }}
+        if: ${{ failure() && inputs.publish }}
         uses: actions/upload-artifact@v7
         with:
-          name: changxing60-intermediates-rootfs-${{ github.run_id }}
+          name: changxing60-intermediates-rootfs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             out/
             mu300/openwrt/
@@ -958,7 +1035,7 @@ jobs:
       # out/releases/ and possibly picking up a stray sidecar.
       - name: Check exactly one package zip
         id: package-check
-        if: steps.dumps.outputs.present == 'true' && inputs.publish
+        if: steps.dumps.outputs.present == 'true'
         run: |
           set -- out/releases/*/changxing60-*.zip
           [ $# -eq 1 ] && [ -f "$1" ] || { echo "::error::expected exactly one package zip in out/releases/, found: $*"; exit 1; }
@@ -1003,7 +1080,7 @@ jobs:
         if: steps.dumps.outputs.present == 'true' && inputs.publish
         uses: actions/upload-artifact@v7
         with:
-          name: changxing60-package-${{ github.run_id }}
+          name: changxing60-package-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ steps.package-check.outputs.zip_path }}
             ${{ steps.package-check.outputs.sha256_path }}
@@ -1014,10 +1091,10 @@ jobs:
           retention-days: 30
 
       - name: Upload intermediate build outputs
-        if: ${{ !cancelled() && inputs.publish }}
+        if: ${{ failure() && inputs.publish }}
         uses: actions/upload-artifact@v7
         with:
-          name: changxing60-intermediates-package-${{ github.run_id }}
+          name: changxing60-intermediates-package-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             out/
             !out/releases/**
