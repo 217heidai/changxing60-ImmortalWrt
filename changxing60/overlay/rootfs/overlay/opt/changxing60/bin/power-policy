@@ -35,9 +35,14 @@ NETDEV=${CHANGXING60_POWER_NETDEV:-/sys/class/net}
 read_config() {
 	GOV=$DEFAULT_GOV
 	[ -r "$CONF" ] || return 0
-	while IFS='=' read -r k v; do
+	# Tolerate spaces around '=', CRLF, and a last line with no
+	# newline: "governor = schedutil\r" used to set GOV to a value
+	# no policy offers and apply silently did nothing.
+	while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+		k=$(printf '%s' "$k" | tr -d ' \t\r')
+		v=$(printf '%s' "${v:-}" | sed 's/^[ \t]*//;s/[ \t\r]*$//')
 		case "$k" in
-		governor) [ -n "${v:-}" ] && GOV=$v ;;
+		governor) [ -n "$v" ] && GOV=$v ;;
 		esac
 	done < "$CONF"
 }
@@ -51,13 +56,18 @@ governors_available() {
 
 apply() {
 	read_config
-	local p n=0 skipped=0
+	local p n=0 skipped=0 failed=0
 	for p in $(policies); do
-		if ! governors_available "$p" | tr ' ' '\n' | grep -qx "$GOV"; then
+		# -F: GOV is a name, not a regex ("governor=.*" matched any)
+		if ! governors_available "$p" | tr ' ' '\n' | grep -qxF "$GOV"; then
 			skipped=$((skipped + 1))
 			continue
 		fi
-		echo "$GOV" > "$p/scaling_governor" 2>/dev/null && n=$((n + 1))
+		if echo "$GOV" > "$p/scaling_governor" 2>/dev/null; then
+			n=$((n + 1))
+		else
+			failed=$((failed + 1))
+		fi
 	done
 	if [ "$n" = 0 ]; then
 		logger -t changxing60-power "governor $GOV not applied (no policy accepted it)"
@@ -66,6 +76,13 @@ apply() {
 	fi
 	[ "$skipped" -gt 0 ] && logger -t changxing60-power \
 		"governor $GOV set on $n policy/ies, $skipped lack it"
+	# A partial write failure is not success: it used to exit 0 and
+	# log only the policies that took it.
+	if [ "$failed" -gt 0 ]; then
+		logger -t changxing60-power "governor $GOV write failed on $failed policy/ies"
+		echo "power-policy: governor $GOV on $n policy/ies, $failed write(s) failed"
+		return 1
+	fi
 	logger -t changxing60-power "governor $GOV on $n policy/ies"
 	echo "power-policy: governor $GOV on $n policy/ies"
 }
@@ -98,11 +115,14 @@ status() {
 }
 
 hottest_die() {
-	local max=0 t
+	local max= t
 	for z in "$THERMAL"/thermal_zone*/temp; do
 		read -r t < "$z" 2>/dev/null || continue
-		[ "$t" -gt "$max" ] 2>/dev/null && max=$t
+		case ${t#-} in ''|*[!0-9]*) continue ;; esac
+		[ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
 	done
+	# No reading is '-', not a fabricated 0 mC.
+	[ -n "$max" ] || return 1
 	echo "$max"
 }
 

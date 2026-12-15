@@ -108,16 +108,35 @@ def run(fd, a, password):
     # containing the bare marker text cannot fake completion.
     nonce = secrets.token_hex(8).encode()
     marker = b'__CHANGXING60_DONE_' + nonce + b'__'
-    # stty echo is restored on the device too, and the marker is printed
-    # at a line start so output text cannot fake it mid-line.
+    # stty echo is restored on the device too. The marker is forced
+    # onto its own line (printf leading \n): command output without
+    # a trailing newline used to glue the marker mid-line, where the
+    # ^-anchored pattern never matched and every such command timed
+    # out. The extra blank line is stripped from the printed output
+    # below by cutting at the marker line start minus that newline.
     os.write(fd, b"stty -echo; { " + a.command.encode() +
-             b"; }; __rc=$?; stty echo; echo " + marker + b":$__rc\r")
+             b"; }; __rc=$?; stty echo; printf '\\n" + marker + b":%s\\n' \"$__rc\"\r")
     pat = re.compile(rb'(?m)^' + re.escape(marker) + rb':\d+\r?\n')
     out = read_until(fd, [pat], a.timeout)
     text = out.decode(errors='replace').replace('\r', '')
     m = re.search(r'(?m)^' + re.escape(marker.decode()) + r':(\d+)\n', text)
-    sys.stdout.write(text[:m.start()] if m else text.split(marker.decode())[0])
-    if not m:
+    if m:
+        # Drop the one newline we forced before the marker; keep any
+        # newline the command itself ended with.
+        sys.stdout.write(text[:m.start() - 1] if m.start() and text[m.start() - 1] == '\n'
+                         else text[:m.start()])
+    else:
+        sys.stdout.write(text.split(marker.decode())[0])
+        # Echo is still off on the device (the stty echo after the
+        # command never ran): interrupt the wedged command and
+        # restore it, or the next console session is blind. Bounded
+        # wait for the shell to take the line; failure is silent --
+        # we are already reporting the timeout.
+        try:
+            os.write(fd, b'\x03stty echo\r')
+            read_until(fd, [SHELL_RE], 2)
+        except OSError:
+            pass
         sys.exit(f'command did not finish within {a.timeout:g}s (output above is partial)')
     rc = int(m.group(1))
     sys.exit(rc if rc <= 255 else 255)

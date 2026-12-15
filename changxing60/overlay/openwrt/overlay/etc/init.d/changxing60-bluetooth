@@ -22,7 +22,10 @@ start_service() {
 	[ -x /opt/changxing60/bin/bluetooth-start ] || { logger -t changxing60-bluetooth "no bluetooth-start"; return 0; }
 	procd_open_instance bluetooth
 	procd_set_param command /opt/changxing60/bin/bluetooth-start
-	procd_set_param respawn 3600 10 0
+	# Retry capped (5 in the hour, like changxing60-screen): 0 was
+	# unlimited, so a permanently broken ttyBT0/bt-init power-cycled
+	# the controller every 10 s for the whole boot.
+	procd_set_param respawn 3600 10 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

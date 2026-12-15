@@ -10,8 +10,36 @@ OUT=${1:-$TOP/container/changxing60-openwrt-container-rootfs.tar.gz}
 BASE=$TOP/openwrt/openwrt-25.12.5-armsr-armv8-rootfs.tar.gz
 OVL=$TOP/container/overlay
 
-[ -f "$BASE" ] || { echo "official armsr rootfs tarball missing: $BASE" >&2; exit 1; }
-[ -x "$OVL/opt/changxing60/bin/sing-box" ] || { echo "sing-box missing under $OVL (see container/README)" >&2; exit 1; }
+[ $# -le 1 ] || { echo "usage: container/build-rootfs.sh [out.tar.gz]" >&2; exit 1; }
+case ${OUT##*/} in ''|.*|-*|*[!A-Za-z0-9._-]*)
+    echo "OUT basename must be [A-Za-z0-9._-], not dot/dash-leading: $OUT" >&2; exit 1 ;;
+esac
+[ -f "$BASE" ] && [ ! -L "$BASE" ] && [ -s "$BASE" ] || { echo "official armsr rootfs tarball missing/empty/symlink: $BASE" >&2; exit 1; }
+[ -x "$OVL/opt/changxing60/bin/sing-box" ] && [ ! -L "$OVL/opt/changxing60/bin/sing-box" ] || { echo "sing-box missing/symlink under $OVL (see container/README)" >&2; exit 1; }
+# sha256 + ELF gates: neither input is in this repo, so no digest can be
+# pinned here -- the pin comes from the caller (env, or a .sha256
+# sidecar beside the file) and absence of a pin is a failure, not a
+# silent pass. A swapped/wrong-arch sing-box or a corrupted base
+# tarball otherwise shipped green and failed only on the phone.
+check_sha() { # file pin-env-name
+    _pin=$(eval "printf %s \"\${$2:-}\"")
+    if [ -z "$_pin" ] && [ -f "$1.sha256" ]; then
+        _pin=$(awk 'NR==1{print $1}' "$1.sha256")
+    fi
+    case $_pin in *[!0-9a-f]*|'')
+        echo "no sha256 pin for $1: set $2=<sha256> or write $1.sha256 (sha256sum $1)" >&2; exit 1 ;;
+    esac
+    [ "${#_pin}" -eq 64 ] || { echo "bad sha256 pin for $1 (want 64 lowercase hex)" >&2; exit 1; }
+    _have=$(sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") || { echo "no sha256sum/shasum for $1" >&2; exit 1; }
+    [ "${_have%% *}" = "$_pin" ] || { echo "sha256 mismatch for $1: got ${_have%% *}, pinned $_pin" >&2; exit 1; }
+    echo "sha256 ok: $1"
+}
+check_sha "$BASE" CHANGXING60_CONTAINER_BASE_SHA256
+check_sha "$OVL/opt/changxing60/bin/sing-box" CHANGXING60_SING_BOX_SHA256
+# ARM64 ELF (ET_EXEC/ET_DYN), same od header check as build-rootfs.sh.
+head -c 20 "$OVL/opt/changxing60/bin/sing-box" | od -An -tx1 | tr -d ' \n' |
+    grep -qE '^7f454c460201[0-9a-f]{20}(0200|0300)b700$' ||
+    { echo "sing-box is not an ARM64 ELF executable: $OVL/opt/changxing60/bin/sing-box" >&2; exit 1; }
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -31,13 +59,22 @@ ln -sf ../init.d/changxing60-vpn "$WORK/r/etc/rc.d/S99changxing60-vpn"
 # config: LuCI/uhttpd listens on all interfaces (the hotspot subnet is the LAN);
 # dnsmasq: only DNS on the hotspot subnet (Android's own DHCP already serves the AP clients),
 #           so the default dhcp-facing config stays but nothing conflicts
-sed -i 's/^list listen_http.*/list listen_http\t0.0.0.0:80/' "$WORK/r/etc/config/uhttpd" 2>/dev/null || true
-sed -i 's/^list listen_http.*/list listen_http 0.0.0.0:80/' "$WORK/r/etc/config/uhttpd" 2>/dev/null || true
+# sed gates: a missing file or a pattern that no longer matches must
+# fail here, not ship the stock config (the old || true pair, one of
+# them dead, hid both).
+[ -f "$WORK/r/etc/config/uhttpd" ] || { echo "etc/config/uhttpd missing in base tarball" >&2; exit 1; }
+grep -q '^list listen_http' "$WORK/r/etc/config/uhttpd" || { echo "no listen_http line in etc/config/uhttpd to rewrite" >&2; exit 1; }
+sed -i 's/^list listen_http.*/list listen_http 0.0.0.0:80/' "$WORK/r/etc/config/uhttpd"
+grep -qx 'list listen_http 0.0.0.0:80' "$WORK/r/etc/config/uhttpd" || { echo "uhttpd listen_http rewrite did not apply" >&2; exit 1; }
 
 # dnsmasq: procd_add_jail hard-codes a ujail sandbox in its init script. ujail drops
 # CAP_PERFMON(38) which this Android 5.4 kernel does not know - the jailed dnsmasq
 # crash-loops (native buildRootfs does "apk del procd-ujail"; here we strip the jail lines).
-sed -i '/procd_add_jail/d' "$WORK/r/etc/init.d/dnsmasq" 2>/dev/null || true
+[ -f "$WORK/r/etc/init.d/dnsmasq" ] || { echo "etc/init.d/dnsmasq missing in base tarball" >&2; exit 1; }
+sed -i '/procd_add_jail/d' "$WORK/r/etc/init.d/dnsmasq"
+if grep -q procd_add_jail "$WORK/r/etc/init.d/dnsmasq"; then
+    echo "procd_add_jail still in etc/init.d/dnsmasq after sed" >&2; exit 1
+fi
 
 # dropbear: off by default (LuCI over the hotspot is the management plane; sshd on a shared
 # netns would fight Android for port 22 anyway)
@@ -70,19 +107,27 @@ rm -f  "$WORK/r/lib/apk/packages/"*owut* \
        "$WORK/r/etc/uci-defaults/51-attendedsysupgrade-owut"
 rm -rf "$WORK/r/www/luci-static/resources/view/attendedsysupgrade" "$WORK/r/etc/owut.d"
 
-# --- shared-netns / shared-kernel safety audit (chroot shares them with Android) ---
-# netifd (S20network): would try to manage interfaces/IPs in Android's netns; the armsr
-#   tarball ships no etc/config/network so it would only idle, but it must never run.
-# odhcpd (S35): IPv6 RA/DHCPv6 - would fight Android's own ipv6 stack on the hotspot.
-# packet_steering (S25): rewrites RPS sysctls - shared-kernel tunable, Android may not expect it.
-# sysntpd (S98): settimeofday would jump the shared clock - time sync is Android's job.
-# gpio_switch (S94/K10): no gpio platform devices on this phone; dead weight.
 rm -f "$WORK/r/etc/rc.d/"*network \
       "$WORK/r/etc/rc.d/"*odhcpd \
       "$WORK/r/etc/rc.d/"*packet_steering \
       "$WORK/r/etc/rc.d/"*sysntpd \
       "$WORK/r/etc/rc.d/"*gpio_switch
 
+# Residual scan: every removal above is a glob/rm -f that succeeds
+# whether or not it removed anything; assert none of the dangerous
+# payloads or service links survived into the tarball.
+leftover=$(find "$WORK/r/etc/rc.d" \( -name '*dropbear' -o -name '*firewall' -o -name '*network' \
+    -o -name '*odhcpd' -o -name '*packet_steering' -o -name '*sysntpd' -o -name '*gpio_switch' \) -print) || {
+    echo "residual rc.d scan failed" >&2; exit 1; }
+for f in sbin/sysupgrade usr/bin/owut etc/sysupgrade.conf; do
+    [ ! -e "$WORK/r/$f" ] && [ ! -L "$WORK/r/$f" ] || leftover="$leftover $f"
+done
+att=$(find "$WORK/r" \( -iname '*attendedsysupgrade*' -o -iname '*owut*' \) -print) || {
+    echo "residual attendedsysupgrade/owut scan failed" >&2; exit 1; }
+leftover="$leftover $att"
+case $leftover in *[![:space:]]*)
+    echo "residual dangerous payload/service links in container rootfs:$leftover" >&2; exit 1 ;;
+esac
 mkdir -p "$(dirname "$OUT")"
 tar -czf "$OUT.part" -C "$WORK/r" . && mv "$OUT.part" "$OUT"
 echo "built $OUT"

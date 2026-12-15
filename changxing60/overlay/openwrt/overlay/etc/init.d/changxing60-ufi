@@ -40,12 +40,20 @@ start() {
                { tr '\0' ' ' < "/proc/$owner/cmdline"; } 2>/dev/null | grep -q changxing60-atd &&
                CHANGXING60_AT_LOCK_WAIT=2 CHANGXING60_AT_BUDGET=6 \
                    /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
-                [ "$(uptime_s)" -lt "$deadline" ] || exit 0
+                # Replay margin: the 240 s cap covers probe + replay,
+                # so only start a replay that still fits its full
+                # 90 s budget (the adapter replay_timeout in
+                # etc/config/unisoc_modem). Starting at 239 s either
+                # overran the cap by 90 s or, capped to the remainder,
+                # burned the one replay (the adapter marks it done
+                # even when its writes never land). Skipping leaves
+                # no done marker, so the next boot retries.
+                left=$((deadline - $(uptime_s)))
+                [ "$left" -ge 90 ] || { logger -t changxing60-ufi "AT answered with only ${left}s of the replay window left; skipping replay until next boot"; exit 0; }
                 # Bounded: this waiter holds the flock on fd 9 while it
                 # waits, so a hung lock.real would block every later
-                # replay for the rest of the boot. 90 s is the adapter
-                # replay_timeout in etc/config/unisoc_modem. A missing
-                # timeout applet must not skip the replay.
+                # replay for the rest of the boot. A missing timeout
+                # applet must not skip the replay.
                 command -v timeout >/dev/null 2>&1 && TO="timeout 90" || TO=
                 $TO /usr/libexec/unisoc-modem/lock replay late >/dev/null 2>&1 9<&-
                 rc=$?

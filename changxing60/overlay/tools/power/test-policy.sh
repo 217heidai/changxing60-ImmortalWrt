@@ -94,5 +94,30 @@ case "$out" in *"panel idle  off"*) echo "ok   absent idle file reads as off";;
 *) echo "FAIL absent idle file: $out"; fails=$((fails + 1));; esac
 
 echo
+echo "== config with spaces/CRLF/no trailing newline is honoured =="
+mkpolicy policy0 "schedutil performance powersave" schedutil
+mkpolicy policy4 "performance powersave" powersave
+printf 'governor = performance\r' > "$tmp/power.conf"
+run apply >/dev/null; rc=$?
+check "$rc" 0 "apply exits 0"
+check "$(gov policy0)" "performance" "spaced CRLF governor applied"
+
+echo
+echo "== a partial write failure is reported, not success =="
+rm "$tmp/cpufreq/policy4/scaling_governor"
+mkdir "$tmp/cpufreq/policy4/scaling_governor"
+printf 'governor=performance\n' > "$tmp/power.conf"
+out=$(run apply); rc=$?
+check "$rc" 1 "apply exits nonzero on write failure"
+case "$out" in *"write(s) failed"*) echo "ok   says so";;
+*) echo "FAIL silent partial failure: $out"; fails=$((fails + 1));; esac
+
+echo
+echo "== no thermal reading is '-', not 0 mC =="
+rm -rf "$tmp/thermal"; mkdir -p "$tmp/thermal"
+out=$(run status)
+case "$out" in *"hottest - mC"*) echo "ok   hottest shows -";;
+*) echo "FAIL hottest fabricated: $out"; fails=$((fails + 1));; esac
+
 if [ "$fails" = 0 ]; then echo "all passed"; else echo "$fails FAILED"; fi
 exit "$([ "$fails" = 0 ] && echo 0 || echo 1)"

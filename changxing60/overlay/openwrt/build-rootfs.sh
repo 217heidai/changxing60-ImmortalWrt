@@ -54,7 +54,20 @@ esac
 [ $# -le 1 ] || { echo "build-rootfs: usage: build-rootfs.sh [OUT.tar.gz]" >&2; exit 1; }
 [ $# -eq 0 ] || [ -n "$1" ] || { echo "build-rootfs: OUT must not be empty" >&2; exit 1; }
 if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-rootfs.tar.gz}; else OUT=${1:-changxing60-openwrt-$VER-rootfs.tar.gz}; fi
-case $OUT in ''|.|..|*/*|-*|*[[:space:]]*) echo "build-rootfs: OUT must be a bare filename, no leading dash or whitespace (output lands in openwrt/): $OUT" >&2; exit 1 ;; esac
+# Charset-limited, .tar.gz-suffixed, no dot-leading: OUT is interpolated
+# into container paths and the final mv lands in openwrt/, where a name
+# like build-rootfs.sh, the cached base tarball or the lock file would
+# be overwritten by the finished rootfs. Reserved names are refused
+# outright, not just charset-checked.
+case $OUT in ''|.*|-*|*[!A-Za-z0-9._-]*|*.tar.gz.tar.gz)
+    echo "build-rootfs: OUT must be a bare [A-Za-z0-9._-] filename ending .tar.gz: $OUT" >&2; exit 1 ;;
+esac
+case $OUT in *.tar.gz) ;; *)
+    echo "build-rootfs: OUT must end .tar.gz: $OUT" >&2; exit 1 ;;
+esac
+case $OUT in "$FLAVOUR-$VER-armsr-armv8-rootfs.tar.gz"|build-rootfs.sh|.changxing60-build-rootfs.lock)
+    echo "build-rootfs: OUT is a reserved name in openwrt/: $OUT" >&2; exit 1 ;;
+esac
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
@@ -539,9 +552,8 @@ echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/
 # tarball). It writes .$OUT.part there and renames it to $OUT inside the
 # container; the host then moves the finished tarball to openwrt/$OUT,
 # where install.sh and CI have always picked it up.
-OUTBASE=$(basename "$OUT")
 mkdir -p "$TOP/openwrt/.out"
-rm -f "$TOP/openwrt/.out/$OUTBASE" "$TOP/openwrt/.out/.$OUTBASE.part"
+rm -f "$TOP/openwrt/.out/$OUT" "$TOP/openwrt/.out/.$OUT.part"
 # Optional-input mounts accumulate in "$@" (quoted), never in a string
 # expanded unquoted: a checkout/input path containing spaces split into
 # bogus mounts. Absent optional inputs still expand to nothing, which is
@@ -569,7 +581,7 @@ docker run --rm --platform linux/arm64 \
   -v "$TOP/boot/module-order.txt":/in/module-order.txt:ro -v "$IN/out/modules":/in/modules:ro \
   "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
-  -e "KREL=$KREL" -e "VMAGIC=$VMAGIC" -e OUT="$OUTBASE" -e "MU300_REV=$MU300_REV" \
+  -e "KREL=$KREL" -e "VMAGIC=$VMAGIC" -e OUT="$OUT" -e "MU300_REV=$MU300_REV" \
   -e "FW_FILES=$FW_FILES" -e "FLAVOUR=$FLAVOUR" -e "VER=$VER" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
@@ -848,6 +860,16 @@ mkdir -p $R/etc/changxing60
 # (apk update, LuCI package installs, curl). OpenWrt keeps /etc/resolv.conf as a symlink that
 # netifd fills in.
 ln -sfn /tmp/resolv.conf $R/etc/resolv.conf
+# Same Docker injection for /etc/hosts and /etc/hostname: the copy above
+# took the build container entries (container id as hostname, its
+# bridge IP in hosts) into the image. Reset both to the OpenWrt/device
+# defaults; uci-defaults sets system.hostname to changxing60 at boot
+# and 95-changxing60 appends it to the localhost line.
+rm -f $R/etc/hosts $R/etc/hostname
+printf "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\nff02::1 ip6-allnodes\nff02::2 ip6-allrouters\n" > $R/etc/hosts
+echo changxing60 > $R/etc/hostname
+grep -qx "127.0.0.1 localhost" $R/etc/hosts || { echo "build-rootfs: etc/hosts default not written" >&2; exit 1; }
+grep -qx changxing60 $R/etc/hostname || { echo "build-rootfs: etc/hostname default not written" >&2; exit 1; }
 # enable the services (rc.common "enable" needs ubus, which is not running in the build container).
 # Globbed, not listed by hand: the hand-written list silently left a script out of rc.d, and a service
 # that is installed but never enabled does not fail -- it just never runs. (changxing60-power, added
@@ -1073,6 +1095,9 @@ fi
 disp_mods=$(sed -n "s/^for m in \\(.*\\); do$/\\1/p" $R/opt/changxing60/bin/display-modules)
 [ -n "$disp_mods" ] || { echo "build-rootfs: could not read module list from display-modules" >&2; exit 1; }
 for m in $disp_mods; do
+    case $m in *[!a-z0-9_-]*) echo "build-rootfs: bad display module name in display-modules: $m" >&2; exit 1 ;; esac
+done
+for m in $disp_mods; do
     # Existence only here: the every-.ko gate below checks ARM64
     # ET_REL and the whole vermagic string for these six too.
     test -f $M/$m.ko && test -s $M/$m.ko && test ! -L $M/$m.ko || { echo "build-rootfs: display module missing, empty or a symlink in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
@@ -1083,8 +1108,22 @@ echo "display modules included: $(echo $disp_mods | wc -w) in /lib/modules/$KREL
 # (single source), so a renamed or dropped .ko fails here instead of as a
 # silent no-sound boot. Runs after the slimming pass above, so a slimming
 # entry that ever names an audio module also fails here.
-audio_mods=$(sed -n "/^MODULES=/,/^\"$/p" $R/opt/changxing60/bin/changxing60-audio-load | grep -E "^[a-z0-9_-]+$")
-[ -n "$audio_mods" ] || { echo "build-rootfs: could not read MODULES list from changxing60-audio-load" >&2; exit 1; }
+# awk, not sed|grep: the pipeline masked a sed failure, and grep -E
+# silently DROPPED any line it did not match (a renamed module with a
+# dot or uppercase letter vanished from the gate instead of failing
+# it). Every non-empty line inside MODULES= must be one module name,
+# exactly once, and the closing quote must be reached.
+audio_mods=$(awk "
+    /^MODULES=\"$/ { inside=1; next }
+    inside && /^\"$/ { inside=0; done=1; next }
+    inside && NF {
+        if (\$0 !~ /^[a-z0-9_-]+\$/) { print \"bad MODULES entry: \" \$0 > \"/dev/stderr\"; bad=1; next }
+        if (seen[\$0]++) { print \"duplicate MODULES entry: \" \$0 > \"/dev/stderr\"; bad=1; next }
+        print
+    }
+    END { if (!done || bad) exit 1 }
+" $R/opt/changxing60/bin/changxing60-audio-load) || { echo "build-rootfs: could not read MODULES list from changxing60-audio-load (see above)" >&2; exit 1; }
+[ -n "$audio_mods" ] || { echo "build-rootfs: MODULES list in changxing60-audio-load is empty" >&2; exit 1; }
 for m in $audio_mods; do
     test -f $M/$m.ko || { echo "build-rootfs: audio module missing from image: $m.ko" >&2; exit 1; }
     test -s $M/$m.ko || { echo "build-rootfs: audio module is empty: $m.ko" >&2; exit 1; }
@@ -1265,7 +1304,7 @@ ls -la /out/$OUT'
 rm -rf "$REGDB"
 # Container succeeded and renamed its .part; move the tarball to the
 # openwrt/ location callers expect. A failed container run leaves any
-# previous openwrt/$OUTBASE untouched and no partial file beside it.
-[ -f "$TOP/openwrt/.out/$OUTBASE" ] || { echo "build-rootfs: container produced no $OUTBASE" >&2; exit 1; }
-mv "$TOP/openwrt/.out/$OUTBASE" "$TOP/openwrt/$OUTBASE"
-ls -la "$TOP/openwrt/$OUTBASE"
+# previous openwrt/$OUT untouched and no partial file beside it.
+[ -f "$TOP/openwrt/.out/$OUT" ] || { echo "build-rootfs: container produced no $OUT" >&2; exit 1; }
+mv "$TOP/openwrt/.out/$OUT" "$TOP/openwrt/$OUT"
+ls -la "$TOP/openwrt/$OUT"

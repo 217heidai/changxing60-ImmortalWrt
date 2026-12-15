@@ -3,6 +3,10 @@ Description=changxing60 Bluetooth controller (SC2355/Marlin3 H4 over PCIe)
 After=changxing60-wifi.service
 Requires=changxing60-wifi.service
 Before=bluetooth.service
+# Same cap as the procd respawn: unlimited restarts power-cycle a
+# permanently broken controller every RestartSec for the whole boot.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
 
 [Service]
 Type=simple

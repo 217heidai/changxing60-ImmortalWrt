@@ -34,6 +34,8 @@ ROOT="$(cd "$here/.." && pwd)"
 pass=0
 fail=0
 skipped=0
+allowlisted=0
+skipped_list=
 
 # Interpreter for a file, from its shebang: the first word, and for `env X` the word after it. Returns
 # non-zero (and prints nothing) when there is no shebang to go on.
@@ -85,7 +87,7 @@ check() {
             if command -v ash >/dev/null 2>&1; then
                 out=$(ash -n "$f" 2>&1); st=$?
             else
-                skipped=$((skipped + 1)); return 0
+                skipped=$((skipped + 1)); skipped_list="$skipped_list $rel(no ash)"; return 0
             fi ;;
         bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
         python3|python3.[0-9]*|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
@@ -95,16 +97,16 @@ check() {
             if command -v node >/dev/null 2>&1; then
                 out=$(node --check "$f" 2>&1); st=$?
             else
-                skipped=$((skipped + 1)); return 0
+                skipped=$((skipped + 1)); skipped_list="$skipped_list $rel(no node)"; return 0
             fi ;;
         # rc.common scripts are sh fragments behind a wrapper
-        rc.common|*rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
+        *rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
         # Allowlisted, not parsed: no host parser for nft/ucode on the
-        # runner. Both are counted as skipped, never as passed:
+        # runner. Counted separately from skipped, never as passed:
         # crediting them hid that boot/e5-gpt is checked by nothing.
         # Anything else unknown FAILS -- silently skipping it is how
         # boot/init (busybox sh) went unchecked.
-        ucode|nft) skipped=$((skipped + 1)); return 0 ;;
+        ucode|nft) allowlisted=$((allowlisted + 1)); return 0 ;;
         *) fail=$((fail + 1)); echo "FAIL $rel"; echo "       unknown interpreter: $i"; return 0 ;;
     esac
     if [ "$st" -eq 0 ] && [ -z "$out" ]; then
@@ -205,18 +207,22 @@ check_views() {
     # find/sort to a temp file, rc checked: in a process substitution
     # both failures were lost and zero views read as all-pass.
     list=$(mktemp) || { fail=$((fail + 1)); echo "FAIL views (mktemp)"; return; }
-    if ! find "$dir" -name '*.js' -print > "$list.raw"; then
+    if ! find "$dir" -name '*.js' -print0 > "$list.raw"; then
         fail=$((fail + 1)); echo "FAIL views (find could not walk $dir)"
         rm -f "$list" "$list.raw"; return
     fi
-    if ! LC_ALL=C sort "$list.raw" > "$list"; then
+    if ! LC_ALL=C sort -z "$list.raw" > "$list"; then
         fail=$((fail + 1)); echo "FAIL views (sort failed)"
         rm -f "$list" "$list.raw"; return
     fi
     rm -f "$list.raw"
     # E and L are deliberately absent: luci.js defines them as genuine globals.
     local mods="dom ui view rpc baseclass poll request fs uci network session tools firewall"
-    while IFS= read -r f; do
+    # -print0/sort -z/read -d '': a newline in a view filename split
+    # one file into two bogus paths and the count credited both.
+    local nviews=0
+    while IFS= read -r -d '' f; do
+        nviews=$((nviews + 1))
         rel=${f#"$ROOT"/}
         # tr, not just sed: the case match below tests for the name surrounded by spaces, so the
         # newlines grep emits as separators have to become the same delimiter. Leaving them as
@@ -247,6 +253,9 @@ check_views() {
         fi
     done < "$list"
     rm -f "$list"
+    if [ "$nviews" -eq 0 ]; then
+        fail=$((fail + 1)); echo "FAIL views (no .js under $dir)"
+    fi
 }
 
 # The same pages, actually executed. The check above only knows the module names on its list; this runs
@@ -437,12 +446,12 @@ if ! find "$ROOT" \
     -path '*/__pycache__' -prune -o \
     -path '*/node_modules' -prune -o \
     -path "$ROOT/openwrt/overlay/www" -prune -o \
-    \( -type f -o -type l \) -print > "$list_tmp.raw"; then
+    \( -type f -o -type l \) -print0 > "$list_tmp.raw"; then
     echo "FAIL: find could not walk $ROOT"; exit 1
 fi
-LC_ALL=C sort "$list_tmp.raw" > "$list_tmp" || { echo "FAIL: sort failed"; exit 1; }
+LC_ALL=C sort -z "$list_tmp.raw" > "$list_tmp" || { echo "FAIL: sort failed"; exit 1; }
 rm -f "$list_tmp.raw"
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
     check "$f"
 done < "$list_tmp"
 rm -f "$list_tmp"
@@ -453,7 +462,14 @@ check_views_runtime
 check_workflow
 
 echo
-echo "$pass passed, $fail failed, $skipped skipped (no host parser available)"
+echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"
+# Skipped is a hard gate, not a note: a missing ash/node parser used
+# to exit 0, so CI stayed green with scripts checked by nothing.
+# ucode/nft are the named allowlist above; anything else skipped fails.
+if [ "$skipped" -gt 0 ]; then
+    echo "FAIL: $skipped script(s) skipped for lack of a host parser:$skipped_list"
+    exit 1
+fi
 # Zero checked is not a pass: it means ROOT is not the tree this script
 # thinks it is, which is exactly the false green CI must not ship on.
 [ "$pass" -gt 0 ] || { echo "FAIL: no scripts were checked (ROOT=$ROOT)"; exit 1; }

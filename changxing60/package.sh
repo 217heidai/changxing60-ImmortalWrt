@@ -110,7 +110,6 @@ while [ $# -gt 0 ]; do
         --version) VERSION=$2; shift 2;;
         --rootfs-size) ROOTFS_SIZE=$2; shift 2;;
         --out) OUT=$2; shift 2;;
-        *) die "unknown argument: $1";;
     esac
 done
 [ -n "$KERNEL" ] || die "missing --kernel"
@@ -230,7 +229,6 @@ need_file "$BUSYBOX"; need_exec "$BUSYBOX"
 # executable and passes every existence check, then fails on the device
 # with exec format error mid-install. file(1) names the architecture.
 check_arm64() {
-    command -v file >/dev/null 2>&1 || die "missing host tool: file"
     file -b "$1" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "not an ARM64 binary: $1"
 }
 check_arm64 "$BUSYBOX"
@@ -325,13 +323,56 @@ done
 if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then SUDO=sudo;
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
 # logdw inputs are cheap to check too; compiling waits for $WORK below.
+# A provided logdw and the bundle e5-ufs-id get their arch/interp gates
+# HERE, before the lock deletes the previous package: both used to be
+# checked only after rootfs extraction / boot build, so a wrong-arch
+# input destroyed the old package and then failed.
 if [ -n "$LOGDW" ]; then
     need_file "$LOGDW"; need_exec "$LOGDW"
+    check_arm64 "$LOGDW"; check_static "$LOGDW"
 else
     need_file "$MU300_TREE/tools/logdw/logdw.c"
     command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || \
         die "missing aarch64-linux-gnu-gcc (install gcc-aarch64-linux-gnu, or pass --logdw)"
 fi
+check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
+check_interp "$INSTALLER_BUNDLE/e5-ufs-id"
+# Every module-order entry must exist in --modules (build-boot-image.py
+# is the first other reader, after extraction): cheap, pre-lock.
+python3 - "$MU300_TREE/boot/module-order.txt" "$MODULES" <<'PYEOF' || die "module-order.txt names a module missing from --modules $MODULES"
+import sys
+from pathlib import Path
+mods = Path(sys.argv[2])
+bad = []
+for line in Path(sys.argv[1]).read_text().splitlines():
+    name = line.strip()
+    if not name or name.startswith('#'):
+        continue
+    if '/' in name or not (mods / name).is_file():
+        bad.append(name)
+if bad:
+    sys.exit('module-order entries missing from --modules: ' + ', '.join(bad[:10]))
+PYEOF
+# WORK/OUT space, pre-lock: WORK holds the extracted rootfs plus the
+# ext4 image (ROOTFS_SIZE) and OUT the zip; on a small tmpfs the build
+# died mid-mke2fs/gzip after the old package was already deleted.
+# Estimate: ext4 size + rootfs tarball (extracted tree is larger, so
+# also count it twice) for WORK, tarball + half the ext4 for OUT.
+python3 - "$ROOTFS_SIZE" "$ROOTFS" "${TMPDIR:-/tmp}" "$OUT" <<'PYEOF' || die "not enough free space for packaging (see above)"
+import os, re, shutil, sys
+m = re.fullmatch(r'([0-9]+)([KMG]?)', sys.argv[1])
+ext4 = int(m.group(1)) * {'': 1, 'K': 1024, 'M': 1024**2, 'G': 1024**3}[m.group(2)]
+tar = os.path.getsize(sys.argv[2])
+for label, path, need in (('WORK', sys.argv[3], ext4 + 2 * tar),
+                          ('OUT', sys.argv[4], tar + ext4 // 2)):
+    probe = path
+    while not os.path.isdir(probe):
+        probe = os.path.dirname(probe) or '.'
+    free = shutil.disk_usage(probe).free
+    if free < need:
+        sys.exit('%s filesystem %s: %d MiB free, need about %d MiB'
+                 % (label, probe, free // 1048576, need // 1048576))
+PYEOF
 
 # Cheap validation passed: now lock --out and delete the previous
 # package (see lock_outdir above), so a failure from here on cannot
@@ -358,19 +399,13 @@ echo "$PROG: building $PKGNAME"
 
 # --- logdw (static arm64 helper the boot ramdisk needs) ---
 if [ -z "$LOGDW" ]; then
-    LOGDW_SRC="$MU300_TREE/tools/logdw/logdw.c"
-    need_file "$LOGDW_SRC"
-    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || \
-        die "missing aarch64-linux-gnu-gcc (install gcc-aarch64-linux-gnu, or pass --logdw)"
+    # Source/gcc/a provided logdw were all gated pre-lock above; only
+    # the freshly compiled binary still needs its arch/static gate.
     LOGDW="$WORK/logdw"
-    aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$LOGDW" "$LOGDW_SRC"
+    aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$LOGDW" "$MU300_TREE/tools/logdw/logdw.c"
     chmod 755 "$LOGDW"
-else
-    need_file "$LOGDW"; need_exec "$LOGDW"
+    check_arm64 "$LOGDW"; check_static "$LOGDW"
 fi
-# Sanity: it must be a static ARM64 ELF, or the boot ramdisk cannot run it.
-file -b "$LOGDW" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
-check_static "$LOGDW"
 
 # --- rootfs: extract first (boot ramdisk takes its ucode set from here) ---
 ROOT="$WORK/rootfs"
@@ -398,7 +433,7 @@ keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extra
 # anywhere (a host-built tool, an x86_64 .so) passes existence checks
 # and fails on the device. lib/firmware is exempt from the ELF scan:
 # coprocessor blobs there are not executed by the CPU.
-python3 - "$ROOT" <<'PYEOF'
+python3 - "$ROOT" "${VMAGIC#vermagic=}" <<'PYEOF'
 import os, re, struct, sys
 from pathlib import Path
 root = Path(sys.argv[1])
@@ -509,14 +544,27 @@ for dirname, magics in by_dir.items():
         sys.exit('rootfs lib/modules/%s mixes vermagic strings: %s' % (dirname, magics))
     if next(iter(magics)).split()[0].decode() != dirname:
         sys.exit('rootfs lib/modules/%s vermagic release does not name the directory' % dirname)
+# Cross-check against --modules (the boot set): per-directory
+# consistency alone let a rootfs whose vendor modules were built with
+# different config flags (same release, different whole vermagic)
+# package beside this kernel -- insmod then rejects every module.
+# Exactly the vendor directory must carry the boot set whole string;
+# a second directory sharing its release token is the same trap.
+want = sys.argv[2].encode()
+vendor = [d for d, magics in by_dir.items() if want in magics]
+if len(vendor) != 1:
+    sys.exit('rootfs has no lib/modules directory with the --modules vermagic %r (got %s)'
+             % (sys.argv[2], {d: sorted(m) for d, m in by_dir.items()}))
+release = want.split()[0].decode()
+if vendor[0] != release:
+    sys.exit('rootfs vendor modules under lib/modules/%s, vermagic release is %s'
+             % (vendor[0], release))
 print('rootfs gates: firmware 11/11, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
 PYEOF
 # usr/bin too: the flock rm/cp below writes through a symlinked
 # usr/bin onto the build host.
 [ ! -L "$ROOT/usr" ] && [ ! -L "$ROOT/usr/libexec" ] && [ ! -L "$ROOT/usr/bin" ] || die "rootfs usr/libexec or usr/bin is a symlink"
 mkdir -p "$ROOT/usr/libexec"
-check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
-check_interp "$INSTALLER_BUNDLE/e5-ufs-id"
 rm -f "$ROOT/usr/libexec/e5-ufs-id"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
 chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
@@ -836,7 +884,7 @@ find "$STAGE" -exec touch -d "@$EPOCH" {} +
 # --- validate the zip the way openwrt-tools' inspect_package does ---
 # (e5 layout: files/device-profile.json, files/SHA256SUMS, the three
 # payloads, OpenWrt-Installer.py, and RELEASE.json image_version.)
-python3 - "$ARCHIVE_TMP" <<'PYEOF'
+python3 - "$ARCHIVE_TMP" "$VERSION" "$PKGNAME" <<'PYEOF'
 import hashlib, json, re, sys, zipfile
 archive = sys.argv[1]
 with zipfile.ZipFile(archive) as z:
@@ -872,7 +920,12 @@ with zipfile.ZipFile(archive) as z:
     assert prof['profile'] == 'changxing60', 'profile is not changxing60'
     assert isinstance(prof['android_models'], list) and prof['android_models'], 'no android_models'
     rel = json.loads(z.read('files/RELEASE.json'))
-    assert rel['image_version'], 'RELEASE.json has no image_version'
+    # Sidecar/zip filenames carry $VERSION; the stamps inside must be
+    # that same version, not merely non-empty.
+    assert rel['image_version'] == sys.argv[2], 'RELEASE.json image_version != package version'
+    assert rel['package_name'] == sys.argv[3], 'RELEASE.json package_name != zip filename stem'
+    build = json.loads(z.read('files/BUILD.json'))
+    assert build['image_version'] == sys.argv[2], 'BUILD.json image_version != sidecar filename version'
 print('package validated:', archive)
 PYEOF
 unzip -l "$ARCHIVE_TMP"
@@ -881,6 +934,10 @@ mv "$ARCHIVE_TMP" "$ARCHIVE"
 # leave a truncated .sha256/.json beside a good zip.
 (cd "$OUTDIR" && sha256sum "$PKGNAME.zip" > ".$PKGNAME.zip.sha256.part.$$" \
     && mv ".$PKGNAME.zip.sha256.part.$$" "$PKGNAME.zip.sha256")
+# Residual scan: no stale .part from another run may sit beside the
+# sidecars (lock_outdir dropped them; anything new is not ours).
+stale=$(find "$OUTDIR" -maxdepth 1 -name '.*.part.*' ! -name ".$PKGNAME.zip.part.$$") || die "residual .part scan failed in $OUTDIR"
+[ -z "$stale" ] || die "residual .part files in $OUTDIR: $stale"
 cp "$STAGE/files/BUILD.json" "$OUTDIR/.$PKGNAME.json.part.$$"
 mv "$OUTDIR/.$PKGNAME.json.part.$$" "$OUTDIR/$PKGNAME.json"
 # BUILD-RUN.json claims state=verified, so it is written last: only

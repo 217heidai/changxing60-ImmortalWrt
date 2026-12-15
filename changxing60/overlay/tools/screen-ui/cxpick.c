@@ -18,25 +18,51 @@
 #include <arpa/inet.h>
 #include <strings.h>
 #include <sys/time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 
 static int port = 9999;
+/* Whole-run deadline (30 s, matching the panel scripts' timeout):
+ * per-read socket timeouts alone let a trickling controller hold
+ * cxpick (and the panel testing flag) without bound. */
+static long deadline_ms;
+static long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static long left_ms(void) { return deadline_ms - now_ms(); }
 
 /* One HTTP exchange with 3 s socket timeouts, a checked 2xx status and
  * truncation detection: a wedged controller used to hang the panel helper
  * for ever, and a 404/500 body was parsed as if it were data. */
 static int http(const char *method, const char *path, const char *body, char *out, int outsz)
 {
+	if (left_ms() <= 0) return -1;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
-	struct timeval tv = { 3, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+	/* Non-blocking connect bounded by the deadline: SO_SNDTIMEO does
+	 * not bound a blocking connect(). */
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); return -1; }
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+		if (errno != EINPROGRESS) { close(fd); return -1; }
+		long left = left_ms();
+		struct pollfd pfd = { fd, POLLOUT, 0 };
+		int err = 0; socklen_t elen = sizeof err;
+		if (left <= 0 || poll(&pfd, 1, (int)(left < 3000 ? left : 3000)) <= 0 ||
+		    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err) {
+			close(fd); return -1;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) < 0) { close(fd); return -1; }
 
 	char req[1024];
 	int n = snprintf(req, sizeof req,
@@ -47,10 +73,23 @@ static int http(const char *method, const char *path, const char *body, char *ou
 	}
 	n += snprintf(req + n, sizeof req - n, "\r\n");
 	if (n <= 0 || n >= (int)sizeof req) { close(fd); return -1; }
+	{
+		long left = left_ms();
+		if (left <= 0) { close(fd); return -1; }
+		long cap = left < 3000 ? left : 3000;
+		struct timeval tv = { cap / 1000, (cap % 1000) * 1000 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	}
 	if (write(fd, req, n) != n) { close(fd); return -1; }
 	if (body && write(fd, body, strlen(body)) != (int)strlen(body)) { close(fd); return -1; }
 	int total = 0, truncated = 0;
 	for (;;) {
+		long left = left_ms();
+		if (left <= 0) { close(fd); return -1; }
+		long cap = left < 3000 ? left : 3000;
+		struct timeval tv = { cap / 1000, (cap % 1000) * 1000 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 		if (total >= outsz - 1) {
 			char extra;
 			if (read(fd, &extra, 1) > 0) truncated = 1;
@@ -231,7 +270,19 @@ static char *strval(char *p, const char *key, char *out, int n)
 int main(void)
 {
 	const char *env = getenv("CLASH_PORT");
-	if (env) port = atoi(env);
+	if (env) {
+		/* atoi() turned "9999junk"/""/0 into a port and >65535
+		 * wrapped in htons() onto some other service. */
+		char *end = NULL;
+		errno = 0;
+		long v = strtol(env, &end, 10);
+		if (errno || end == env || *end || v < 1 || v > 65535) {
+			fprintf(stderr, "cxpick: bad CLASH_PORT '%s'\n", env);
+			return 2;
+		}
+		port = (int)v;
+	}
+	deadline_ms = now_ms() + 30000;
 
 	char *buf = malloc(1 << 20);
 	if (!buf) return 1;

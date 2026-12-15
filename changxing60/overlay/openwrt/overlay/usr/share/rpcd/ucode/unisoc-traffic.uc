@@ -51,7 +51,8 @@ function valid_bucket(b) {
 	       b.rx >= 0 && b.tx >= 0;
 }
 function load_state() {
-	let st = read_json(RUN_STATE) || read_json(ETC_STATE);
+	let run = read_json(RUN_STATE), etc = read_json(ETC_STATE);
+	let st = run || etc;
 	if (!st || type(st) != 'object' || type(st) == 'array')
 		st = {};
 	let days = {}, months = {};
@@ -67,6 +68,12 @@ function load_state() {
 	st.months = months;
 	if (type(st.config) != 'object' || type(st.config) == 'array')
 		st.config = {};
+	// Config is written by the console into the /etc ledger, never via
+	// this object: re-read it from /etc every round. Taking it from the
+	// /run copy shadowed every console edit until the next 600 s sync,
+	// which then overwrote the edit with the stale /run config.
+	if (etc && type(etc.config) == 'object' && type(etc.config) != 'array')
+		st.config = etc.config;
 	if (type(st.last) != 'object' || type(st.last.dev) != 'string' ||
 	    type(st.last.rx) != 'int' || type(st.last.tx) != 'int' ||
 	    st.last.rx < 0 || st.last.tx < 0)
@@ -172,15 +179,25 @@ function lock_acquire() {
 			// stale. Give the lock up and answer unsaved instead.
 			if (fs.writefile(LOCKDIR + '/token', lock_token) == null) {
 				lock_token = null;
+				fs.unlink(LOCKDIR + '/token');
 				fs.rmdir(LOCKDIR);
 				return false;
 			}
 			// Uptime stamp for staleness: wall-clock mtime jumps with
 			// NTP, which made a fresh lock look stale (or immortal).
-			fs.writefile(LOCKDIR + '/since', sprintf('%d', uptime_s()));
+			// A stamp that did not land leaves staleness to that same
+			// wall clock, so give the lock up like a failed token.
+			if (fs.writefile(LOCKDIR + '/since', sprintf('%d', uptime_s())) == null) {
+				lock_token = null;
+				fs.unlink(LOCKDIR + '/since');
+				fs.unlink(LOCKDIR + '/token');
+				fs.rmdir(LOCKDIR);
+				return false;
+			}
 			return true;
 		}
 		let since = fs.readfile(LOCKDIR + '/since');
+		let seen_token = fs.readfile(LOCKDIR + '/token');
 		let stale = false;
 		if (since != null && match(trim(since), /^[0-9]+$/))
 			stale = uptime_s() - int(trim(since)) > 10;
@@ -189,9 +206,29 @@ function lock_acquire() {
 			stale = st && time() - st.mtime > 10 && st.mtime <= time();
 		}
 		if (stale) {
-			fs.unlink(LOCKDIR + '/since');
-			fs.unlink(LOCKDIR + '/token');
-			fs.rmdir(LOCKDIR);
+			// Steal by rename, not unlink-in-place: between the stale
+			// check and an unlink, the holder can release and a fresh
+			// holder acquire, and unlinking then deletes the fresh
+			// lock. Rename is atomic (one stealer wins); verify the
+			// moved lock is the stale one observed, else put it back.
+			let trash = fs.mkdtemp('/run/.unisoc-traffic-stale-XXXXXX');
+			if (trash == null)
+				continue;
+			fs.rmdir(trash);
+			if (!fs.rename(LOCKDIR, trash))
+				continue;
+			if (fs.readfile(trash + '/token') != seen_token ||
+			    fs.readfile(trash + '/since') != since) {
+				if (!fs.rename(trash, LOCKDIR)) {
+					fs.unlink(trash + '/since');
+					fs.unlink(trash + '/token');
+					fs.rmdir(trash);
+				}
+				continue;
+			}
+			fs.unlink(trash + '/since');
+			fs.unlink(trash + '/token');
+			fs.rmdir(trash);
 			continue;
 		}
 		// brief spin: a sample round is a few file reads, milliseconds
@@ -200,12 +237,25 @@ function lock_acquire() {
 	return false;
 }
 function lock_release() {
-	if (lock_token == null || fs.readfile(LOCKDIR + '/token') != lock_token)
+	if (!lock_mine())
 		return;
-	fs.unlink(LOCKDIR + '/since');
-	fs.unlink(LOCKDIR + '/token');
-	fs.rmdir(LOCKDIR);
+	let mine = lock_token;
 	lock_token = null;
+	// Rename out first, then verify: unlink-in-place after the
+	// lock_mine() check could delete a thief's fresh lock files if
+	// the steal landed between check and unlink.
+	let trash = fs.mkdtemp('/run/.unisoc-traffic-rel-XXXXXX');
+	if (trash == null)
+		return;
+	fs.rmdir(trash);
+	if (!fs.rename(LOCKDIR, trash))
+		return;
+	if (fs.readfile(trash + '/token') != mine &&
+	    fs.rename(trash, LOCKDIR))
+		return;
+	fs.unlink(trash + '/since');
+	fs.unlink(trash + '/token');
+	fs.rmdir(trash);
 }
 
 function sample() {

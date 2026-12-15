@@ -17,10 +17,9 @@ trap 'rm -f /tmp/sc-refreshing' EXIT INT TERM
 } >/tmp/sc-refresh.log 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then
-	echo "changxing60-sc-refresh: menu refresh failed (rc=$rc), core not restarted" >>/tmp/sc-refresh.log
+	echo "changxing60-sc-refresh: menu refresh failed (rc=$rc)" >>/tmp/sc-refresh.log
 	exit "$rc"
 fi
-if ! /etc/init.d/shellcrash restart >>/tmp/sc-refresh.log 2>&1; then
-	echo "changxing60-sc-refresh: shellcrash restart failed" >>/tmp/sc-refresh.log
-	exit 1
-fi
+# No shellcrash restart here: the menu update above already
+# regenerated the config and restarted the core; restarting again
+# dropped every connection a second time for nothing.

@@ -86,7 +86,21 @@ fi
 # or sits under an overlay file.
 while IFS= read -r d || [ -n "$d" ]; do
   case "$d" in ''|'#'*) continue ;; esac
-  d=${d%/}
+  # Normalise before comparing: ./foo, foo//, foo/./bar and foo/bar/
+  # named the same path as foo/bar but matched nothing here, so the
+  # overlay copy was deleted again in step 3 with every step green.
+  # The step-3 validation runs after the copy, so reject escapes and
+  # reserved names here too, before anything is touched.
+  case "$d" in /*|*[[:space:]]*|*[*?]*|*'['*)
+    echo "DELETE-LIST REJECTED: $d" >&2; exit 1 ;;
+  esac
+  while case "$d" in ./*) true ;; *) false ;; esac; do d=${d#./}; done
+  while case "$d" in *//*) true ;; *) false ;; esac; do d=$(printf '%s' "$d" | sed 's|//*|/|g'); done
+  while case "$d" in */./*) true ;; *) false ;; esac; do d=$(printf '%s' "$d" | sed 's|/\./|/|g'); done
+  while case "$d" in */) true ;; *) false ;; esac; do d=${d%/}; done
+  case "$d" in ''|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
+    echo "DELETE-LIST REJECTED: $d (must stay inside the mu300 tree, not a reserved name)" >&2; exit 1 ;;
+  esac
   while IFS= read -r f; do
     case "$f" in
       "$d"|"$d"/*) echo "OVERLAY/DELETE-LIST OVERLAP: overlay $f is deleted by delete-list entry $d" >&2; exit 1 ;;
@@ -96,6 +110,50 @@ while IFS= read -r d || [ -n "$d" ]; do
     esac
   done < "$new_list"
 done < "$OVL/delete-list.txt"
+# Dirty-tree gate: HEAD is pinned above, but uncommitted edits in the
+# mu300 tree were silently overwritten by the copy, restored away by
+# the manifest cleanup, or shipped as if they were overlay content.
+# Dirt is expected only where a previous overlay run put it: the old
+# manifest, the current overlay list, delete-list paths (deleted
+# tracked files) and patch targets. Anything else is a local edit
+# this run would destroy or ship unreviewed -- refuse before touching.
+dirty=$(git -C "$WORK" -c core.quotePath=false status --porcelain) || {
+  echo "OVERLAY REJECTED: cannot read git status of $WORK" >&2; exit 1; }
+if [ -n "$dirty" ]; then
+  allow_list=$(mktemp)
+  trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$" "$allow_list"' EXIT
+  cat "$new_list" > "$allow_list"
+  [ -f "$MANIFEST" ] && cat "$MANIFEST" >> "$allow_list"
+  sed -n 's|^+++ b/||p' "$OVL"/patches/*.patch >> "$allow_list" 2>/dev/null || true
+  grep -vE '^($|#)' "$OVL/delete-list.txt" | sed 's|^\./||; s|//*|/|g; s|/$||' >> "$allow_list" || true
+  printf '%s\n' .changxing60-overlay.lock .changxing60-overlay-files >> "$allow_list"
+  bad_dirty=
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    p=${line#???}
+    case "$p" in *' -> '*) p=${p##* -> } ;; esac
+    ok=
+    case "$p" in .changxing60-overlay-files.part.*) ok=1 ;; esac
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      # p under an allowed path, or an allowed path under p (git
+      # collapses an untracked directory to one "?? dir/" line).
+      case "$p" in "$a"|"$a"/*) ok=1; break ;; esac
+      case "$a" in "$p"*) ok=1; break ;; esac
+    done < "$allow_list"
+    [ -n "$ok" ] || bad_dirty="$bad_dirty
+$line"
+  done <<EOF_DIRTY
+$dirty
+EOF_DIRTY
+  rm -f "$allow_list"
+  if [ -n "$bad_dirty" ]; then
+    echo "OVERLAY REJECTED: mu300 tree has local changes outside the overlay/delete/patch set:" >&2
+    printf '%s\n' "$bad_dirty" >&2
+    echo "Commit, stash or discard them first; apply-overlay would overwrite or ship them." >&2
+    exit 1
+  fi
+fi
 if [ -f "$MANIFEST" ]; then
   # Two passes: validate every entry before deleting any. One pass
   # deleted the entries above a bad one, then died -- a half-cleaned

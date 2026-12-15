@@ -147,8 +147,12 @@ step() {
             [ "$hi" -gt 0 ] && [ "$next" -gt "$hi" ] && next=$hi
             [ "$next" -gt "$cur" ] || next=
         fi
-        eval "[ -n \"\${warned_$name:-}\" ]" || {
-            eval "warned_$name=1"
+        # Own latch per warning: one shared warned_ flag let the
+        # first warning suppress the others, and the success path
+        # clearing it re-armed this one every 5 s tick (the missing
+        # file is permanent, so this latch is never cleared).
+        eval "[ -n \"\${warned_ratio_$name:-}\" ]" || {
+            eval "warned_ratio_$name=1"
             logger -t thermal-guard "$p has no scaling_available_frequencies; stepping by ratio within cpuinfo bounds"
         }
     fi
@@ -159,9 +163,9 @@ step() {
         [ "$next" -gt "$cur" ] || return 0
     fi
     if echo "$next" > "$p/scaling_max_freq" 2>/dev/null; then
-        # A success re-arms the warn-once latch: without this, the
-        # first failure ever was also the last one ever reported.
-        eval "warned_$name="
+        # A success re-arms the write warn-once latch: without this,
+        # the first failure ever was also the last one ever reported.
+        eval "warned_write_$name="
         # ceil is the limit that was in force just before we lowered,
         # whenever that limit was not our own cap: cur != ours means an
         # external hand set it (lower or higher than any earlier ceil),
@@ -176,16 +180,19 @@ step() {
             eval "cap_$name="; eval "ceil_$name="
             rm -f "$STATE_DIR/$name"
         else
-            mkdir -p "$STATE_DIR" 2>/dev/null &&
+            if mkdir -p "$STATE_DIR" 2>/dev/null &&
                 printf '%s %s\n' "$next" "$ceil" > "$STATE_DIR/$name.tmp" &&
-                mv "$STATE_DIR/$name.tmp" "$STATE_DIR/$name" ||
-                { eval "[ -n \"\${warned_$name:-}\" ]" ||
-                  { eval "warned_$name=1"; logger -t thermal-guard "cannot save cap state for $name in $STATE_DIR; a restart will not restore this cap"; }; }
+                mv "$STATE_DIR/$name.tmp" "$STATE_DIR/$name"; then
+                eval "warned_save_$name="
+            else
+                eval "[ -n \"\${warned_save_$name:-}\" ]" ||
+                  { eval "warned_save_$name=1"; logger -t thermal-guard "cannot save cap state for $name in $STATE_DIR; a restart will not restore this cap"; }
+            fi
         fi
     else
         # warn once per policy, not every 5 s tick
-        eval "[ -n \"\${warned_$name:-}\" ]" ||
-            { eval "warned_$name=1"; logger -t thermal-guard "cannot write $p/scaling_max_freq=$next"; }
+        eval "[ -n \"\${warned_write_$name:-}\" ]" ||
+            { eval "warned_write_$name=1"; logger -t thermal-guard "cannot write $p/scaling_max_freq=$next"; }
     fi
 }
 

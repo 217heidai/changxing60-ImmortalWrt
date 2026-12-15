@@ -33,7 +33,10 @@ if [ -z "$repo" ]; then
     exit 0
 fi
 
-list=$(gh cache list --repo "$repo" --key "$key" --limit 100 --json id,key) || {
+# limit 1000 (gh maximum page): at 100 a prefix with many entries
+# could push the exact-key entry past the page and the drop silently
+# did nothing.
+list=$(gh cache list --repo "$repo" --key "$key" --limit 1000 --json id,key) || {
     echo "::warning::failed to list cache entries for $key"
     exit 0
 }
@@ -42,6 +45,10 @@ ids=$(printf '%s' "$list" | jq -r --arg key "$key" '.[] | select(.key == $key) |
     exit 0
 }
 
+count=$(printf '%s' "$list" | jq 'length') || count=0
+if [ "$count" -ge 1000 ]; then
+    echo "::warning::cache list for $key hit the 1000-entry limit; exact-key entries may be truncated"
+fi
 for id in $ids; do
     gh cache delete "$id" --repo "$repo" ||
         echo "::warning::failed to delete cache entry $id ($key)"

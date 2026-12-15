@@ -154,6 +154,13 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 				vals[i][n++] = v;
 				seen++;
 			}
+			/* "field=" with no values silently zero-filled the
+			 * field; fewer values than count is legal, none is a
+			 * truncated ini. */
+			if (!n) {
+				fprintf(stderr, "%s: %s has no values\n", path, name);
+				fclose(fp); return -1;
+			}
 		}
 		if (!matched) {
 			/* An unknown field is a different ini than the table knows:
@@ -256,7 +263,12 @@ static int hci_cmd_off(int fd, uint16_t op, const uint8_t *param, int len, int r
 	uint8_t pkt[260] = { 0x01, op & 0xff, op >> 8, len };
 	memcpy(pkt + 4, param, len);
 	hexdump("<", pkt, len + 4);
-	if (write(fd, pkt, len + 4) != len + 4) { perror("write"); return -1; }
+	for (int off = 0; off < len + 4; ) {
+		int w = write(fd, pkt + off, len + 4 - off);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) { perror("write"); return -1; }
+		off += w;
+	}
 	long deadline = bt_ms() + 5000;   /* whole command, trickle included */
 	for (int tries = 0; tries < 8; tries++) {
 		uint8_t h[3], ev[256];
@@ -287,7 +299,6 @@ int main(int argc, char **argv)
 	char *extra[16];
 	int nextra = 0;
 	static uint32_t pv[PSKEY_FIELDS_MAX][16], rv[RF_FIELDS_MAX][16];
-	uint8_t buf[256];
 	int c, st;
 
 	while ((c = getopt(argc, argv, "d:p:r:a:vx:")) != -1) {
@@ -366,12 +377,57 @@ int main(int argc, char **argv)
 	{
 		int ai = field_index(pskey_fields, "device_addr"), nz = 0;
 		for (int i = 0; i < 6; i++) nz |= pv[ai][i] != 0;
+		/* First octet is pv[ai][5] (little endian): multicast or
+		 * zero there is not a usable unicast identity, from -a or
+		 * the ini alike (bluetooth-start already rejects both). */
+		if (nz && (pv[ai][5] == 0 || (pv[ai][5] & 1))) {
+			fprintf(stderr, "BD address first octet 0x%02x is multicast/zero\n", pv[ai][5]);
+			return 1;
+		}
 		if (!nz) {
 			fprintf(stderr, "BD address is all zero (%s); pass -a AA:BB:CC:DD:EE:FF\n",
 			        addr ? addr : "no -a and ini device_addr unset");
 			return 1;
 		}
 	}
+
+	/* Validate everything before touching the tty: a bad -x or a
+	 * wrong-sized block used to surface only after the PSKey (and
+	 * RF/enable) had already been uploaded to the controller. */
+	static uint8_t extra_pb[16][255];
+	static uint16_t extra_op[16];
+	int extra_pl[16];
+	for (int i = 0; i < nextra; i++) {
+		char *endp = NULL;
+		errno = 0;
+		unsigned long op = strtoul(extra[i], &endp, 16);
+		char *h = strchr(extra[i], ':');
+		if (errno || !h || endp != h || op > 0xffff ||
+		    extra[i][0] == ' ' || extra[i][0] == '+' || extra[i][0] == '-') {
+			fprintf(stderr, "bad -x %s (want OPCODE:HEXPARAMS)\n", extra[i]);
+			return 2;
+		}
+		h++;
+		if (strlen(h) % 2 != 0 || strlen(h) / 2 > sizeof extra_pb[i]) {
+			fprintf(stderr, "bad -x %s: params must be whole hex bytes, <=255\n", extra[i]);
+			return 2;
+		}
+		int pl = 0;
+		for (; h[0] && h[1]; h += 2) {
+			char byte[3] = { h[0], h[1], 0 };
+			char *be = NULL;
+			unsigned long v = strtoul(byte, &be, 16);
+			if (!be || *be) { fprintf(stderr, "bad -x %s: non-hex params\n", extra[i]); return 2; }
+			extra_pb[i][pl++] = (uint8_t)v;
+		}
+		extra_op[i] = (uint16_t)op;
+		extra_pl[i] = pl;
+	}
+	uint8_t pskey_buf2[256], rf_buf2[256];
+	int pskey_n = serialize(pskey_fields, pv, pskey_buf2, sizeof pskey_buf2);
+	if (pskey_n != 160) { fprintf(stderr, "PSKey block is %d bytes, expected 160\n", pskey_n); return 1; }
+	int rf_n = serialize(rf_fields, rv, rf_buf2, sizeof rf_buf2);
+	if (rf_n != 252) { fprintf(stderr, "RF block is %d bytes, expected 252\n", rf_n); return 1; }
 
 	int fd = open(dev, O_RDWR | O_NOCTTY);
 	if (fd < 0) { perror(dev); return 1; }
@@ -382,39 +438,14 @@ int main(int argc, char **argv)
 	if (tcsetattr(fd, TCSANOW, &t) != 0) { perror("tcsetattr"); close(fd); return 1; }
 	tcflush(fd, TCIOFLUSH);
 
-	int pskey_n = serialize(pskey_fields, pv, buf, sizeof buf);
-	if (pskey_n != 160) { fprintf(stderr, "PSKey block is %d bytes, expected 160\n", pskey_n); return 1; }
-	if ((st = hci_cmd(fd, 0xfca0, buf, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
-	int rf_n = serialize(rf_fields, rv, buf, sizeof buf);
-	if (rf_n != 252) { fprintf(stderr, "RF block is %d bytes, expected 252\n", rf_n); return 1; }
-	if ((st = hci_cmd(fd, 0xfca2, buf, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
+	if ((st = hci_cmd(fd, 0xfca0, pskey_buf2, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
+	if ((st = hci_cmd(fd, 0xfca2, rf_buf2, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
 	/* the enable reply carries mode (2 bytes) before the status */
 	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 2);
 	if (st != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
 	for (int i = 0; i < nextra; i++) {
-		uint8_t pb[255];
-		int pl = 0;
-		char *endp = NULL;
-		unsigned long op = strtoul(extra[i], &endp, 16);
-		char *h = strchr(extra[i], ':');
-		if (!h || endp != h || op > 0xffff) {
-			fprintf(stderr, "bad -x %s (want OPCODE:HEXPARAMS)\n", extra[i]);
-			return 2;
-		}
-		h++;
-		if (strlen(h) % 2 != 0 || strlen(h) / 2 > sizeof pb) {
-			fprintf(stderr, "bad -x %s: params must be whole hex bytes, <=255\n", extra[i]);
-			return 2;
-		}
-		for (; h[0] && h[1]; h += 2) {
-			char byte[3] = { h[0], h[1], 0 };
-			char *be = NULL;
-			unsigned long v = strtoul(byte, &be, 16);
-			if (!be || *be) { fprintf(stderr, "bad -x %s: non-hex params\n", extra[i]); return 2; }
-			pb[pl++] = (uint8_t)v;
-		}
-		st = hci_cmd(fd, (uint16_t)op, pb, pl);
-		printf("0x%04x -> status %d\n", (unsigned)op, st);
+		st = hci_cmd(fd, extra_op[i], extra_pb[i], extra_pl[i]);
+		printf("0x%04x -> status %d\n", extra_op[i], st);
 		if (st != 0) return 1;
 	}
 	printf("Marlin3 Bluetooth initialised on %s (pskey %d bytes, rf %d bytes)\n", dev,
