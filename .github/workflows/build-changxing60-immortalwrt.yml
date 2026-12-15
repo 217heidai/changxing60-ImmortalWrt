@@ -450,7 +450,7 @@ jobs:
           # $CHANGXING60_INPUTS/firmware and copies them to /lib/firmware;
           # they live in inputs/firmware/ in this repo (see its README).
           # Strip the placeholder files so only firmware ships. SHA256SUMS
-      # stays: it is part of the firmware inputs, not a placeholder.
+          # stays: it is part of the firmware inputs, not a placeholder.
           mkdir -p work/inputs/firmware
           cp -a inputs/firmware/. work/inputs/firmware/
           rm -f work/inputs/firmware/.gitkeep work/inputs/firmware/README.md
