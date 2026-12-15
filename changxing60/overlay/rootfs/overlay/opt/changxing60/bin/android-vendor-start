@@ -5,7 +5,7 @@ set -e
 A=/opt/changxing60/android
 # mountpoint comes from /opt/changxing60/busybox-bin on OpenWrt; without it the guards below always fall
 # through to their `|| mount ...` side and /dev, /proc and /sys get re-mounted on every run.
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin"
 mkdir -p /dev/socket /dev/block/by-name
 # Truncate first, under a tight umask: the log is append-only otherwise and grows for the whole
 # boot, and logcat lines are nobody else's business.

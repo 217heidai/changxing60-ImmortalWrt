@@ -37,7 +37,7 @@ lacks(){ case "$2" in *"$3"*) bad "$1" "[$2] holds [$3]" ;; *) ok "$1" ;; esac; 
 # only looks at the env var, and naming it changxing60-at keeps a human reading the test honest.
 cp "$here/fake-at" "$tmp/bin/changxing60-at"
 chmod 755 "$tmp/bin/changxing60-at"
-export PATH="$tmp/bin:$PATH"
+export PATH="$tmp/bin${PATH:+:$PATH}"
 export CHANGXING60_AT_BIN="$tmp/bin/changxing60-at"
 
 # run [ARGS...]: one snapshot. stdout in $out, exit code in $rc. The per-test script is $tmp/script and the

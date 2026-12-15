@@ -32,7 +32,7 @@
 # wrong about it, and the modem cannot. This program's job is to send the command and to knock on the daemon's
 # door (the nudge file) so the answer shows up in a fraction of a second instead of at the next poll.
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 
 . "${CHANGXING60_VOICE_LIB:-/opt/changxing60/lib/voice.sh}" || { echo "changxing60-voice: the voice library is missing" >&2; exit 1; }
 

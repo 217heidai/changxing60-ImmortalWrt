@@ -130,6 +130,20 @@ echo "vendor firmware: $fw_have/11 files in $IN/firmware"
 # swapped blob fails here instead of on the device. A device-pulled
 # local set carries no manifest (its pskey is device-specific) and
 # skips this; the manifest itself never ships (removed in the image).
+# Deleting the manifest from inputs/firmware must not turn the CI set
+# into a "local" one and skip the sha256 + zeroed-pskey gates: CI sets
+# CHANGXING60_REQUIRE_FIRMWARE_MANIFEST=1 (workflow staging + build
+# step), and then a missing manifest is a failed build.
+case ${CHANGXING60_REQUIRE_FIRMWARE_MANIFEST:-0} in
+    0|1) ;;
+    *) echo "build-rootfs: CHANGXING60_REQUIRE_FIRMWARE_MANIFEST must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "${CHANGXING60_REQUIRE_FIRMWARE_MANIFEST:-0}" = 1 ] &&
+   [ ! -e "$IN/firmware/SHA256SUMS" ] && [ ! -L "$IN/firmware/SHA256SUMS" ]; then
+    echo "build-rootfs: $IN/firmware/SHA256SUMS is required (CHANGXING60_REQUIRE_FIRMWARE_MANIFEST=1) but missing" >&2
+    echo "  Without it the firmware sha256 and zeroed-pskey gates are skipped." >&2
+    exit 1
+fi
 if [ -e "$IN/firmware/SHA256SUMS" ] || [ -L "$IN/firmware/SHA256SUMS" ]; then
     # Present but not a regular file -- a directory, a dangling symlink
     # -- used to fail the old [ -f ] test and skip this whole gate
@@ -155,8 +169,11 @@ if [ -e "$IN/firmware/SHA256SUMS" ] || [ -L "$IN/firmware/SHA256SUMS" ]; then
     # at runtime); a real address here clones one identity onto all.
     # Scoped to the manifest set: a device-pulled local set carries no
     # manifest and its pskey is that device's own.
-    [ "$(grep -c '^device_addr[[:space:]]*=' "$IN/firmware/bt_configure_pskey.ini")" -eq 1 ] &&
-    grep -qE '^device_addr[[:space:]]*=[[:space:]]*(0x0+|0)([[:space:]]*,[[:space:]]*(0x0+|0)){5}[[:space:]]*$' \
+    # Leading whitespace counts too: an indented second device_addr
+    # line was invisible to the anchored grep, and the ini parser
+    # still reads it -- a real address after the zeroed one shipped.
+    [ "$(grep -c '^[[:space:]]*device_addr[[:space:]]*=' "$IN/firmware/bt_configure_pskey.ini")" -eq 1 ] &&
+    grep -qE '^[[:space:]]*device_addr[[:space:]]*=[[:space:]]*(0x0+|0)([[:space:]]*,[[:space:]]*(0x0+|0)){5}[[:space:]]*$' \
         "$IN/firmware/bt_configure_pskey.ini" || {
         echo "build-rootfs: bt_configure_pskey.ini device_addr is not all zero (exactly one all-zero device_addr line required)" >&2; exit 1; }
     if command -v sha256sum >/dev/null 2>&1; then
@@ -434,7 +451,7 @@ docker run --rm --platform linux/arm64 \
   -v "$TOP/boot/module-order.txt":/in/module-order.txt:ro -v "$IN/out/modules":/in/modules:ro \
   "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
-  -e "KREL=$KREL" -e OUT="$OUTBASE" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
+  -e "KREL=$KREL" -e OUT="$OUTBASE" -e "MU300_REV=$MU300_REV" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
 # and the outer script stops parsing. That is not hypothetical: exactly that happened to a comment
@@ -612,6 +629,13 @@ for t in changxing60-vbc-dump; do
 done
 echo "debug tools: $(ls $R/opt/changxing60/bin | wc -l) files in /opt/changxing60/bin"
 mv $R/sbin/sysupgrade $R/sbin/sysupgrade.openwrt && mv $R/usr/libexec/changxing60-sysupgrade $R/sbin/sysupgrade
+# The wrapper is the only thing refusing whole-disk sysupgrade images;
+# an overlay copy that lost its exec bit (GitHub API edits store 644)
+# shipped it dead. Set the mode here and gate both halves.
+chmod 755 $R/sbin/sysupgrade $R/sbin/sysupgrade.openwrt
+{ test -f $R/sbin/sysupgrade && test ! -L $R/sbin/sysupgrade && test -x $R/sbin/sysupgrade &&
+  test -x $R/sbin/sysupgrade.openwrt &&
+  grep -q "sysupgrade is disabled on the changxing60" $R/sbin/sysupgrade; } 2>/dev/null || { echo "build-rootfs: sysupgrade wrapper missing, not executable, or not the changxing60 wrapper" >&2; exit 1; }
 M=$R/lib/modules/$KREL; mkdir -p $M
 cp /in/modules/*.ko $M/          # ubox kmodloader expects the modules flat in /lib/modules/<release>/
 for f in modules.builtin modules.builtin.modinfo; do [ -e /in/$f ] && cp /in/$f $M/; done
@@ -642,9 +666,21 @@ fi
 # of the 109-module boot set, plus the status-page binary. They load at S95 from
 # /opt/changxing60/bin/display-modules, not at boot, so a broken panel cannot stop the device booting.
 if [ -d /in/display ]; then
-    drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" /in/display/*.ko | cut -d= -f2 | sort -u)
-    [ "$drel" = "$KREL" ] || { echo "build-rootfs: display modules vermagic $drel != $KREL" >&2; exit 1; }
-    cp /in/display/*.ko $M/
+    # Copy exactly the four external modules, by name: copying the
+    # whole directory let a stray or stale .ko in out/display
+    # overwrite a boot-set module of the same name in $M (the six-
+    # module gate below then checked the impostor), and shipped
+    # anything else that happened to be in the directory.
+    for ko in /in/display/*.ko; do
+        [ -e "$ko" ] || continue
+        b=${ko##*/}
+        case " sprd-drm.ko sprd-vpu-pd.ko pwm-sprd.ko trusty-ipc.ko " in
+            *" $b "*) ;;
+            *) echo "build-rootfs: unexpected module in display dir: $b (only sprd-drm/sprd-vpu-pd/pwm-sprd/trusty-ipc come from there)" >&2; exit 1 ;;
+        esac
+        test ! -e $M/$b || { echo "build-rootfs: display module $b would overwrite the boot-set module in $M" >&2; exit 1; }
+        cp "$ko" $M/
+    done
 fi
 [ -e /in/display ] && echo "display modules: $(ls /in/display/*.ko | wc -l)"
 # The six-module hard gate runs after the slimming pass below, with
@@ -891,12 +927,21 @@ fi
 # files, not symlinks, and each vermagic must equal $KREL: the copy
 # above checked the /in/display set as a whole, never these six in
 # the image, and the two boot-set modules were checked by nobody.
-for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
+# The list is read out of display-modules itself (single source, the
+# same shape as the audio gate below): a second hand-written copy
+# here drifted from the loader it was supposed to gate.
+disp_mods=$(sed -n "s/^for m in \\(.*\\); do$/\\1/p" $R/opt/changxing60/bin/display-modules)
+[ -n "$disp_mods" ] || { echo "build-rootfs: could not read module list from display-modules" >&2; exit 1; }
+for m in $disp_mods; do
     test -f $M/$m.ko && test -s $M/$m.ko && test ! -L $M/$m.ko || { echo "build-rootfs: display module missing, empty or a symlink in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
+    # ARM64 ELF, not just a vermagic string: a text file (or an x86_64
+    # .ko) carrying vermagic=$KREL passed the grep below. ELF64
+    # little-endian magic plus e_machine EM_AARCH64 (b7 00 at 18).
+    head -c 20 $M/$m.ko | od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
     drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" $M/$m.ko | cut -d= -f2 | sort -u)
     [ "$drel" = "$KREL" ] || { echo "build-rootfs: display module $m.ko vermagic $drel != $KREL" >&2; exit 1; }
 done
-echo "display modules included: 6/6 in /lib/modules/$KREL"
+echo "display modules included: $(echo $disp_mods | wc -w) in /lib/modules/$KREL"
 # Audio module list gate: every module changxing60-audio-load loads by name
 # must be in the image module dir. The list is read out of the loader itself
 # (single source), so a renamed or dropped .ko fails here instead of as a
@@ -917,6 +962,13 @@ echo "audio modules: $(echo $audio_mods | wc -w) in image"
 # marker package.sh then rejected, hours later.
 { test -f $R/etc/changxing60/overlay-marker && test ! -L $R/etc/changxing60/overlay-marker &&
   grep -qx "changxing60-overlay v1" $R/etc/changxing60/overlay-marker; } 2>/dev/null || { echo "build-rootfs: overlay marker missing or wrong: etc/changxing60/overlay-marker" >&2; exit 1; }
+# Bind the marker to the mu300 revision this rootfs was built from: a
+# bare v1 marker let a rootfs built from another (older) mu300 tree
+# package cleanly beside this kernel/boot set. package.sh requires
+# exactly this line with its pinned rev.
+[ -n "${MU300_REV:-}" ] || { echo "build-rootfs: MU300_REV not passed into the container" >&2; exit 1; }
+echo "changxing60-overlay v1 $MU300_REV" > $R/etc/changxing60/overlay-marker
+grep -qx "changxing60-overlay v1 $MU300_REV" $R/etc/changxing60/overlay-marker || { echo "build-rootfs: overlay marker rev stamp failed" >&2; exit 1; }
 # sysupgrade.conf keeps the Bluetooth identity across upgrades; the
 # overlay copy is the only source, and nothing else gated it landing
 # in the image. Content, not just presence: both identity paths.

@@ -26,7 +26,7 @@
 # panel; nothing here answers, holds or swaps between two calls, and pretending otherwise would mean a state
 # file that describes something the rest of the system cannot act on.
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 
 . "${CHANGXING60_VOICE_LIB:-/opt/changxing60/lib/voice.sh}" || { echo "changxing60-voiced: the voice library is missing" >&2; exit 1; }
 

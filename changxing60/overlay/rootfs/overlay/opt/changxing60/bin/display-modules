@@ -13,7 +13,7 @@ KREL=$(uname -r)
 MODDIR=/lib/modules/$KREL
 # timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
 # if it is absent run the load directly -- a missing timeout must not skip the module.
-PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 
 loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
@@ -49,6 +49,8 @@ for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm
     fi
 done
 
+# Deferred probe: card0 can appear seconds after insmod returns.
+for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
 if [ -e /dev/dri/card0 ]; then
     echo "OK /dev/dri/card0 present"
 else

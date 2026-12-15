@@ -14,7 +14,7 @@ set -eu
 # od is not in this rootfs's default PATH -- the busybox that has it is the one this port ships
 # (the same export changxing60-next-boot does). Without it the misc line below comes out empty and
 # looks like a partition with no bootloader_control rather than a missing tool.
-PATH="$PATH:/opt/changxing60/busybox-bin"
+PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 export PATH
 
 part() {

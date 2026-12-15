@@ -6,7 +6,7 @@
 #        mobile-data radio-locked CMD... | radio-busy   (the unisoc-modem lib.sh contract)
 # CHANGXING60_NETIFD=1 mobile-data up [APN]: only attach and print IFACE/IP/PREFIX/DNS1/DNS2 (OpenWrt netifd protocol)
 # OpenWrt: od/timeout come from the static busybox in /opt/changxing60/busybox-bin
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 set -euo pipefail
 DEV=${CHANGXING60_AT_DEV:-/dev/stty_nr1}
 CID=1

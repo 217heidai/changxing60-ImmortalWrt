@@ -72,17 +72,23 @@ check() {
     case $i in
         sh|dash|ash)  out=$(sh -n "$f" 2>&1); st=$? ;;
         bash)         out=$(bash -n "$f" 2>&1); st=$? ;;
-        python3|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
+        python3|python3.[0-9]*|python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
+        node)
+            # Parsed for real when node exists; counted skipped, never
+            # passed, when it does not (same rule as ucode below).
+            if command -v node >/dev/null 2>&1; then
+                out=$(node --check "$f" 2>&1); st=$?
+            else
+                skipped=$((skipped + 1)); return 0
+            fi ;;
         # rc.common scripts are sh fragments behind a wrapper
         rc.common|*rc.common) out=$(sh -n "$f" 2>&1); st=$? ;;
         # Allowlisted, not parsed: no host parser for nft/ucode on the
-        # runner, and the one node script is the view-check harness
-        # itself. ucode is counted as skipped, never as passed: crediting
-        # it as a pass hid that boot/e5-gpt is checked by nothing.
+        # runner. Both are counted as skipped, never as passed:
+        # crediting them hid that boot/e5-gpt is checked by nothing.
         # Anything else unknown FAILS -- silently skipping it is how
         # boot/init (busybox sh) went unchecked.
-        ucode) skipped=$((skipped + 1)); return 0 ;;
-        nft|node) pass=$((pass + 1)); return 0 ;;
+        ucode|nft) skipped=$((skipped + 1)); return 0 ;;
         *) fail=$((fail + 1)); echo "FAIL $rel"; echo "       unknown interpreter: $i"; return 0 ;;
     esac
     if [ "$st" -eq 0 ] && [ -z "$out" ]; then
@@ -106,9 +112,14 @@ check() {
 check_embedded() {
     local f=$ROOT/openwrt/build-rootfs.sh open close bad
     [ -f "$f" ] || return 0
-    open=$(grep -n "sh -eu -c '" "$f" | head -1 | cut -d: -f1)
-    close=$(grep -n 'ls -la /out/' "$f" | tail -1 | cut -d: -f1)
-    if [ -z "$open" ] || [ -z "$close" ]; then
+    # Exact delimiters, exactly once each: the old substring search
+    # took the first/last lookalike anywhere (a comment naming the
+    # construct, an ls line elsewhere) and checked the wrong region.
+    open=$(grep -nE "/bin/sh -eu -c '\$" "$f" | cut -d: -f1)
+    close=$(grep -nE "^ls -la /out/\\\$OUT'\$" "$f" | cut -d: -f1)
+    if [ "$(printf '%s\n' "$open" | grep -c .)" -ne 1 ] ||
+       [ "$(printf '%s\n' "$close" | grep -c .)" -ne 1 ] ||
+       [ "$close" -le "$open" ]; then
         fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"
         echo "       cannot locate the embedded docker script delimiters"
         return
@@ -190,7 +201,7 @@ check_views() {
 # Skipped, loudly, when node is absent: a check that quietly does not run reads exactly like one that
 # passed, which is the failure this whole file exists to stop.
 check_views_runtime() {
-    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view out nfiles nfail st
+    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view out nfiles nfail st f
     # CI sets CHANGXING60_REQUIRE_NODE=1: there, a missing node is a
     # failed check, not a note -- the runner image dropping node must
     # not quietly turn this gate off.
@@ -204,27 +215,30 @@ check_views_runtime() {
         echo "note: node not found -- view JS was not executed (static require check only)"
         return 0
     fi
-    nfiles=$(find "$dir" -name '*.js' -print 2>/dev/null | wc -l)
+    # One list, counted and run: the old count walked the whole tree
+    # while the node glob reached only view/*/*.js, so a view at the
+    # top level (or deeper) was credited as passed without running.
+    local files=()
+    while IFS= read -r -d '' f; do files+=("${f#"$ROOT"/}"); done \
+        < <(find "$dir" -name '*.js' -print0 2>/dev/null | LC_ALL=C sort -z)
+    nfiles=${#files[@]}
     [ "$nfiles" -gt 0 ] || return 0
-    # Run from $ROOT with a relative glob so the failures name files the way the rest of this output does.
-    out=$(cd "$ROOT" && node tools/luci-view-check.js openwrt/overlay/www/luci-static/resources/view/*/*.js 2>&1)
+    out=$(cd "$ROOT" && node tools/luci-view-check.js "${files[@]}" 2>&1)
     st=$?
     nfail=$(printf '%s\n' "$out" | grep -c '^FAIL ' || true)
-    # A node crash (harness syntax error, missing file) prints no FAIL
-    # lines; counting only those credited every view as passed. The exit
-    # code is the verdict when there are no FAIL lines to count.
-    if [ "$st" -ne 0 ] && [ "$nfail" -eq 0 ]; then
-        fail=$((fail + 1))
-        echo "FAIL tools/luci-view-check.js (node exited $st, no FAIL lines)"
-        printf '%s\n' "$out" | sed 's/^/       /'
-        return
-    fi
-    if [ "$nfail" -eq 0 ]; then
-        pass=$((pass + nfiles))
-    else
-        fail=$((fail + nfail))
+    # The harness exits 0 (no FAIL lines) or 1 (one FAIL line per bad
+    # file). Anything else -- a crash after some FAIL lines, more FAIL
+    # lines than files, FAIL lines with exit 0 -- is a harness failure,
+    # and no view is credited as passed on its word.
+    if { [ "$st" -eq 0 ] && [ "$nfail" -eq 0 ]; } ||
+       { [ "$st" -eq 1 ] && [ "$nfail" -ge 1 ] && [ "$nfail" -le "$nfiles" ]; }; then
         pass=$((pass + nfiles - nfail))
-        echo "$out" | sed 's/^FAIL /FAIL /'
+        fail=$((fail + nfail))
+        [ "$nfail" -eq 0 ] || echo "$out"
+    else
+        fail=$((fail + 1))
+        echo "FAIL tools/luci-view-check.js (node exited $st, $nfail FAIL lines for $nfiles files)"
+        printf '%s\n' "$out" | sed 's/^/       /'
     fi
 }
 
@@ -276,24 +290,37 @@ def get(node, key):
 # Only jobs.<job>.steps[].run is a script: a run: key anywhere else
 # (an action input, a line inside a block scalar) is data, and the
 # parser has already resolved one-liner, quoted, folded and literal
-# forms to the exact string the runner will execute.
+# forms to the exact string the runner will execute. The shell is the
+# step's own, else defaults.run.shell (job, then workflow), else the
+# runner default bash; a custom command (bash -e {0}) names its
+# interpreter first. An interpreter with no checker here is written
+# as .unknown and failed below, never skipped: skipping shell: steps
+# is how a whole step went unchecked.
+def default_shell(node):
+    run = get(get(node, 'defaults'), 'run')
+    shell = get(run, 'shell')
+    return shell.value if isinstance(shell, yaml.ScalarNode) else None
+
+wf_shell = default_shell(doc)
 jobs = get(doc, 'jobs')
 if isinstance(jobs, yaml.MappingNode):
     for _job, job in jobs.value:
         steps = get(job, 'steps')
         if not isinstance(steps, yaml.SequenceNode):
             continue
+        job_shell = default_shell(job) or wf_shell
         for step in steps.value:
-            shell = get(step, 'shell')
-            if isinstance(shell, yaml.ScalarNode) and shell.value not in ('bash', 'sh'):
-                continue
             if not isinstance(step, yaml.MappingNode):
                 continue
+            shell = get(step, 'shell')
+            raw = shell.value if isinstance(shell, yaml.ScalarNode) else job_shell
+            interp = (raw or 'bash').split()[0].rsplit('/', 1)[-1]
+            ext = interp if interp in ('bash', 'sh', 'python') else 'unknown'
             for k, v in step.value:
                 if (isinstance(k, yaml.ScalarNode) and k.value == 'run'
                         and isinstance(v, yaml.ScalarNode)):
                     script = re.sub(r'\$\{\{.*?\}\}', '__GHA_EXPR__', v.value, flags=re.S)
-                    (out / ('%d_%d.sh' % (n, v.start_mark.line + 1))).write_text(script + '\n')
+                    (out / ('%d_%d.%s' % (n, v.start_mark.line + 1, ext))).write_text(script + '\n')
                     n += 1
 print(n)
 PYEOF
@@ -307,12 +334,19 @@ PYEOF
         fail=$((fail + 1)); echo "FAIL workflow (no run: blocks extracted from $wf)"
         rm -rf "$tmp"; return
     fi
-    for f in "$tmp"/*.sh; do
-        out=$(bash -n "$f" 2>&1); st=$?
+    for f in "$tmp"/*; do
+        # Checked with the interpreter the step names: bash -n on an
+        # sh: step passes bashisms the runner's sh then rejects.
+        case $f in
+            *.bash) out=$(bash -n "$f" 2>&1); st=$? ;;
+            *.sh)   out=$(sh -n "$f" 2>&1); st=$? ;;
+            *.python) out=$(python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" 2>&1); st=$? ;;
+            *)      out="unsupported shell: step (no checker for its interpreter)"; st=1 ;;
+        esac
         if [ "$st" -eq 0 ] && [ -z "$out" ]; then
             pass=$((pass + 1))
         else
-            base=$(basename "$f" .sh)
+            base=$(basename "$f"); base=${base%.*}
             fail=$((fail + 1))
             echo "FAIL workflow run: block at line ${base##*_} of $wf"
             [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/       /'
@@ -343,7 +377,7 @@ check_views_runtime
 check_workflow
 
 echo
-echo "$pass passed, $fail failed, $skipped skipped (ucode: no host parser)"
+echo "$pass passed, $fail failed, $skipped skipped (no host parser available)"
 # Zero checked is not a pass: it means ROOT is not the tree this script
 # thinks it is, which is exactly the false green CI must not ship on.
 [ "$pass" -gt 0 ] || { echo "FAIL: no scripts were checked (ROOT=$ROOT)"; exit 1; }

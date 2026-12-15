@@ -4,7 +4,7 @@
 set -e
 A=/opt/changxing60/android
 # mountpoint lives in /opt/changxing60/busybox-bin on OpenWrt; see android-run.
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin"
 [ -e /dev/mali0 ] || { modprobe sprd_gpu_cooling; modprobe mali_kbase; }
 for n in $(seq 1 60); do mountpoint -q $A/dev && break; sleep 1; done
 # OpenWrt's procd preloads /lib/libsetlbf.so into services; the bionic linker in the chroot cannot load it

@@ -11,6 +11,19 @@ TOP=$(cd "$(dirname "$0")/.." && pwd)
 OVL=$TOP/changxing60
 WORK=$TOP/mu300
 [ -d "$WORK/.git" ] || { echo "mu300/ not found. Run sh scripts/fetch-mu300.sh first." >&2; exit 1; }
+# One run at a time: two concurrent runs race the manifest, the copy
+# and the delete list, and each can delete what the other just copied.
+command -v flock >/dev/null 2>&1 || { echo "missing host tool: flock" >&2; exit 1; }
+exec 9>"$WORK/.changxing60-overlay.lock"
+flock -n 9 || { echo "another apply-overlay.sh run holds $WORK" >&2; exit 1; }
+# An overlay .git (top-level or nested) would be copied over the mu300
+# checkout's own .git and silently repoint HEAD/index at another repo.
+git_in_overlay=$(find "$OVL/overlay" -name .git -print) || {
+  echo "OVERLAY LIST FAILED: cannot walk $OVL/overlay" >&2; exit 1; }
+if [ -n "$git_in_overlay" ]; then
+  echo "OVERLAY REJECTED: .git inside the overlay:" >&2
+  echo "$git_in_overlay" >&2; exit 1
+fi
 
 # 1. Copy overlay files into the mu300 tree (overwrites same-path files, adds new ones).
 # cp only adds/overwrites: a file removed from the overlay would stay in
@@ -22,7 +35,12 @@ WORK=$TOP/mu300
 # First run has no manifest and just records one.
 MANIFEST="$WORK/.changxing60-overlay-files"
 new_list=$(mktemp)
-trap 'rm -f "$new_list" "$new_list.raw" "$MANIFEST.part.$$"' EXIT INT TERM
+# Signal traps must exit: a handler that only cleans up lets the script
+# resume after SIGTERM/SIGINT and keep copying into a tree the caller
+# believes is stopped. The EXIT trap then does the cleanup once.
+trap 'rm -f "$new_list" "$new_list.raw" "$MANIFEST.part.$$"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # find to a file first, rc checked: piped into sed/sort, a find that
 # could not walk part of the overlay would report sort's rc and record
 # a partial manifest, and the next run would delete the missing paths.
@@ -82,8 +100,14 @@ cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
 # Overlay scripts edited through the GitHub API lose their executable bit
 # (stored 100644), so the cp above can overwrite mu300's executable script
 # with a non-executable one and direct invocation fails (run #19:
-# openwrt/build-rootfs.sh Permission denied). Restore +x on all scripts.
-find "$WORK" -path "$WORK/.git" -prune -o -type f -name '*.sh' -exec chmod +x {} +
+# openwrt/build-rootfs.sh Permission denied). Restore +x on overlay scripts.
+# Only overlay scripts: chmodding every .sh in the whole mu300 tree
+# also flipped upstream/data scripts the overlay never touched.
+while IFS= read -r f; do
+  case "$f" in
+    *.sh) if [ -f "$WORK/$f" ] && [ ! -L "$WORK/$f" ]; then chmod +x "$WORK/$f"; fi ;;
+  esac
+done < "$new_list"
 
 # 2. Apply unified-diff patches. A patch that does not apply cleanly stops the
 # build: it means upstream changed the same lines, and the change needs review
@@ -169,6 +193,27 @@ if [ -n "$leftover" ]; then
   echo "$leftover" >&2
   exit 1
 fi
+# The allowlisted etc/mu300 directory itself is excluded above, so a
+# payload dropped inside it (etc/mu300/evil.sh, or etc/mu300 as a
+# symlink out of the tree) matched nothing: only the model file may
+# live there.
+for d in openwrt rootfs; do
+  mu_dir="$WORK/$d/overlay/etc/mu300"
+  if [ -L "$mu_dir" ]; then
+    echo "RESIDUAL mu300: $d/overlay/etc/mu300 is a symlink" >&2; exit 1
+  fi
+  if [ -d "$mu_dir" ]; then
+    extra=$(find "$mu_dir" -mindepth 1 ! -path "$mu_dir/model" -print) || {
+      echo "RESIDUAL mu300 scan failed (cannot walk $mu_dir)" >&2; exit 1; }
+    if [ -n "$extra" ] || { [ "$d" = rootfs ] && [ -e "$mu_dir/model" ]; }; then
+      echo "RESIDUAL mu300 FILES under $d/overlay/etc/mu300 (only openwrt etc/mu300/model may ship):" >&2
+      echo "$extra" >&2; exit 1
+    fi
+    if [ -L "$mu_dir/model" ]; then
+      echo "RESIDUAL mu300: etc/mu300/model is a symlink" >&2; exit 1
+    fi
+  fi
+done
 
 # 3c. No SSH authorized_keys ships (dropbear is password + LAN-only): a key
 # file in either shipped overlay -- ours or an upstream addition -- would

@@ -44,7 +44,7 @@
 # `vendor-modules bisect` from cron, whose PATH is /usr/sbin:/usr/bin:/sbin:/bin.  There, every load
 # failed with "timeout: not found" and nothing was ever loaded -- while the bisect still certified the
 # batch (2026-10-16).  One script, one PATH: this must not depend on who calls it.
-PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 MODDIR=/lib/modules/$(uname -r)
 GROUPS="${CHANGXING60_VENDOR_GROUPS:-crypto usbnet}"
 GOOD=/etc/changxing60/vendor-good

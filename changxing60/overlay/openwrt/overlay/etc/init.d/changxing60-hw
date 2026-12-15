@@ -1,7 +1,7 @@
 #!/bin/sh /etc/rc.common
 # Hardware bring-up before netifd: vendor drivers, zram, Wi-Fi (SC2355), first-boot Wi-Fi config, Bluetooth off
 START=12
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 boot() {
 	/opt/changxing60/bin/extra-modules >/tmp/changxing60-extra-modules.log 2>&1

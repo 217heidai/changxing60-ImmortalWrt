@@ -5,7 +5,7 @@
 # exact key sequence used by hand (9 更新与支持 -> 3 更新数据库文件 -> 8 更新全部 -> 1 MetaCubeX ->
 # 1 BundleMRS -> back out) can be fed to it.  The core is restarted afterwards so the new rules load.
 # Progress is shown by the panel through /tmp/sc-updating.
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 touch /tmp/sc-updating
 {

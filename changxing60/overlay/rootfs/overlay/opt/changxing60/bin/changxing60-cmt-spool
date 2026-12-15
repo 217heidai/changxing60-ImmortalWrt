@@ -17,7 +17,7 @@
 # nothing here follows a name somebody else may have planted.
 set -u
 umask 077
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 POOL=${CHANGXING60_SMS_POOL:-/etc/changxing60/sms-pool}
 SPOOL=$POOL/incoming
 CR=$(printf '\r')

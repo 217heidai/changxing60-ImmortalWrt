@@ -2,7 +2,7 @@
 # Pick the fastest node of the selector group (cxpick does the API work) and hand the resulting
 # latency to the panel.  No throughput test here: the button is "switch to a faster node", and what
 # the user wants to see afterwards is the new node's delay.
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 touch /tmp/sc-testing
 trap 'rm -f /tmp/sc-testing' EXIT INT TERM

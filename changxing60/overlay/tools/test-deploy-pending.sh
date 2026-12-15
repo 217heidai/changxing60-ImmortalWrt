@@ -52,7 +52,7 @@ STUB
 chmod +x "$tmp/ssh" "$tmp/scp"
 
 # A password file that does not exist keeps AUTH_CMD empty, so the stub ssh is what gets run.
-out=$(CHANGXING60_PASSWORD_FILE="$tmp/absent" PATH="$tmp:$PATH" bash "$script" --apply 2>&1)
+out=$(CHANGXING60_PASSWORD_FILE="$tmp/absent" PATH="$tmp${PATH:+:$PATH}" bash "$script" --apply 2>&1)
 
 echo "== the payloads survived (no truncation) =="
 # A payload that closed early runs its remainder locally, and these are the signatures of that: the

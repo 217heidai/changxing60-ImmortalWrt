@@ -59,24 +59,57 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 {
 	char line[1024];
 	int seen = 0;
+	int seen_field[64] = { 0 };
 	FILE *fp = fopen(path, "r");
 	if (!fp) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); return -1; }
 	while (fgets(line, sizeof(line), fp)) {
 		char *eq, *name, *end, *tok, *save;
+		/* A line that fills the buffer with no newline is truncated:
+		 * parsing its first half would upload a cut-off value list. */
+		size_t len = strlen(line);
+		if (len == sizeof(line) - 1 && line[len - 1] != '\n' && !feof(fp)) {
+			fprintf(stderr, "%s: line too long (truncated ini?)\n", path);
+			fclose(fp); return -1;
+		}
 		if (line[0] == '#' || !(eq = strchr(line, '='))) continue;
 		*eq = 0;
 		for (name = line; *name == ' ' || *name == '\t'; name++);
 		for (end = eq; end > name && (end[-1] == ' ' || end[-1] == '\t'); *--end = 0);
 		for (int i = 0; f[i].name; i++) {
 			if (strcmp(f[i].name, name)) continue;
+			if (seen_field[i]) {
+				fprintf(stderr, "%s: duplicate field %s\n", path, name);
+				fclose(fp); return -1;
+			}
+			seen_field[i] = 1;
 			int n = 0;
-			for (tok = strtok_r(eq + 1, ", \t\r\n#", &save); tok && n < f[i].count;
+			for (tok = strtok_r(eq + 1, ", \t\r\n#", &save); tok;
 			     tok = strtok_r(NULL, ", \t\r\n#", &save)) {
-				vals[i][n++] = strtoul(tok, NULL, 0);
+				/* Every token must be a whole number that fits its
+				 * field: strtoul alone turned garbage into 0,
+				 * "12junk" into 12, -1 into a wrapped value, and
+				 * serialize() silently truncated over-wide ones.
+				 * Fewer values than count stays legal (the vendor
+				 * rf ini ships 15 of 16 LE power values; the rest
+				 * is the vendor memset's zero), more does not. */
+				char *endp;
+				if (n >= f[i].count) {
+					fprintf(stderr, "%s: %s has more than %d values\n", path, name, f[i].count);
+					fclose(fp); return -1;
+				}
+				errno = 0;
+				unsigned long v = strtoul(tok, &endp, 0);
+				unsigned long max = f[i].size >= 4 ? 0xffffffffUL : (1UL << (8 * f[i].size)) - 1;
+				if (errno || endp == tok || *endp || tok[0] == '-' || tok[0] == '+' || v > max) {
+					fprintf(stderr, "%s: %s: bad value '%s'\n", path, name, tok);
+					fclose(fp); return -1;
+				}
+				vals[i][n++] = v;
 				seen++;
 			}
 		}
 	}
+	if (ferror(fp)) { fprintf(stderr, "%s: read error\n", path); fclose(fp); return -1; }
 	fclose(fp);
 	/* An empty (or field-less) ini used to upload an all-zero block and
 	 * report success; bluetooth-start already refuses empty files. */

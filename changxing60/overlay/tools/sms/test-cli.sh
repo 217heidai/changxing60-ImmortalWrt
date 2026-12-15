@@ -31,7 +31,7 @@ chmod 755 "$tmp/bin/changxing60-at"
 printf '#!/bin/sh\nexec sleep "$@"\n' > "$tmp/bin/changxing60busybox"
 chmod 755 "$tmp/bin/changxing60busybox"
 
-export PATH="$tmp/bin:$PATH"
+export PATH="$tmp/bin${PATH:+:$PATH}"
 export FAKE_AT_SIM="$tmp/sim" FAKE_AT_SENT="$tmp/sent"
 export CHANGXING60_SMS_POOL="$tmp/pool"
 export CHANGXING60_AT_DIR="$tmp/atdir"

@@ -13,7 +13,7 @@
 # SIPC channel leaves the modem silent until a reboot. See changxing60-voiced for that whole story.
 START=21
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	procd_open_instance voiced

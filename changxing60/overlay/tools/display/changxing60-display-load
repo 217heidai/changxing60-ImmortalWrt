@@ -10,6 +10,10 @@ for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm
     echo "== $m"
     if modprobe "$m"; then echo ok; else echo FAIL; rc=1; fi
 done
+# sprd-drm can sit in deferred probe after modprobe returns; card0
+# then appears seconds later, and checking at once reported FAIL on
+# a panel that was about to come up. Wait for it, bounded.
+for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
 ls -la /dev/dri || rc=1
 [ -e /dev/dri/card0 ] || { echo "NO /dev/dri/card0"; rc=1; }
 exit $rc

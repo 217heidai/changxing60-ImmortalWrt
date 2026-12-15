@@ -28,7 +28,7 @@
 # Port of the fork's changxing60-smsd (kanoqwq/clean-tf-7.2, cd4fb28, and its direct +CMT delivery), with the pool in
 # /etc/changxing60/sms-pool (D11).
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 # A client that is stuck or busy on the AT channel must not hold the receiver behind changxing60-at's 90 s default: a
 # message waits for its acknowledgement meanwhile. A send holds the lock for its whole transaction (changxing60-sms), so 8 s
 # of waiting still gets most of them.

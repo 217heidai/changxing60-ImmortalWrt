@@ -52,7 +52,7 @@ PART=$(dev_sh 'readlink -f /dev/block/by-name/boot_b')
 [ -n "$PART" ] || { echo "cannot resolve boot_b on the device" >&2; exit 1; }
 echo "device boot_b -> $PART"
 
-live_bc=$(dev_sh 'export PATH=$PATH:/opt/changxing60/busybox-bin; dd if=/dev/block/by-name/misc bs=1 skip=2048 count=32 2>/dev/null | od -An -tx1 -v | tr -d " \n"')
+live_bc=$(dev_sh 'export PATH=${PATH:+$PATH:}/opt/changxing60/busybox-bin; dd if=/dev/block/by-name/misc bs=1 skip=2048 count=32 2>/dev/null | od -An -tx1 -v | tr -d " \n"')
 if [ "$live_bc" = "$BC_B" ]; then
     echo "misc already holds this image's slot-b block; leaving misc untouched"
 elif [ "$FORCE" = 1 ]; then

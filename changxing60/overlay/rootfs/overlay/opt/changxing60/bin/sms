@@ -19,7 +19,7 @@
 # rather than a number - "144414+4140224P444" where the real sender is "ADANA BLD" - and it cannot say that two
 # messages are halves of one. The PDU carries both correctly; /opt/changxing60/lib/sms-pdu.awk decodes it.
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 
 AWK=${CHANGXING60_SMS_AWK:-/opt/changxing60/lib/sms-pdu.awk}
 STATE=${CHANGXING60_SMS_STATE:-/etc/changxing60/sms}

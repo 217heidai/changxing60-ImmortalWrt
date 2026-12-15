@@ -1,3 +1,4 @@
+#!/usr/bin/ucode
 // Drive the changxing60net rpcd backend against a stubbed collector and assert the page's data
 // contract, from inside the OpenWrt image (where ucode lives). tools/net/test-rpcd.sh runs this.
 //

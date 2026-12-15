@@ -31,7 +31,7 @@
 # ("Name: value", repeated), telegram, telegram_token, telegram_chat, email, email_host, email_port,
 # email_tls (starttls|tls|off), email_user, email_password, email_from, email_to, sms, sms_number.
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 # bytes, not characters: the template, the text and the cut to one SMS work on UTF-8 bytes
 export LC_ALL=C
 umask 077

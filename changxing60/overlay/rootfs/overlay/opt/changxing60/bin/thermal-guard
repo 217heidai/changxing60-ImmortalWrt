@@ -68,6 +68,13 @@ step() {
         # past the limit that was there before we capped. Void it whole.
         case $ours in ''|*[!0-9]*) ours=; ceil= ;; esac
         case $ceil in ''|*[!0-9]*) ours=; ceil= ;; esac
+        if [ -z "$ours" ]; then
+            # Corrupt state: say so once and remove it -- leaving it
+            # meant re-reading (and silently voiding) it every tick,
+            # and a cap it described was never restored or reported.
+            logger -t thermal-guard "corrupt cap state in $STATE_DIR/$name; discarding it"
+            rm -f "$STATE_DIR/$name"
+        fi
         eval "cap_$name=$ours"; eval "ceil_$name=$ceil"
     fi
     read -r cur < "$p/scaling_max_freq" 2>/dev/null || return 0
@@ -89,6 +96,9 @@ step() {
         [ "$next" -gt "$cur" ] || return 0
     fi
     if echo "$next" > "$p/scaling_max_freq" 2>/dev/null; then
+        # A success re-arms the warn-once latch: without this, the
+        # first failure ever was also the last one ever reported.
+        eval "warned_$name="
         # ceil is the limit that was in force just before we lowered,
         # whenever that limit was not our own cap: cur != ours means an
         # external hand set it (lower or higher than any earlier ceil),

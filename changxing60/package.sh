@@ -71,7 +71,27 @@ MU300_TREE=mu300 LOGDW= VERSION= OUT= ROOTFS_SIZE=2048M
 # actually built and the version stamped on the package cannot drift.
 WRT_VER=${MU300_WRT_VER:-25.12.2}
 KERNEL_VER=${CHANGXING60_KERNEL_VER:-5.4.254}
+case "$WRT_VER" in ''|*[!A-Za-z0-9._-]*) die "bad MU300_WRT_VER: $WRT_VER";; esac
+case "$KERNEL_VER" in ''|*[!A-Za-z0-9._-]*) die "bad CHANGXING60_KERNEL_VER: $KERNEL_VER";; esac
+# Build epoch, honouring SOURCE_DATE_EPOCH: every timestamp stamped
+# into the package (zip/tar entries, RELEASE/BUILD) derives from it.
+EPOCH=${SOURCE_DATE_EPOCH:-$(date -u +%s)}
+case "$EPOCH" in ''|*[!0-9]*) die "bad SOURCE_DATE_EPOCH: $EPOCH";; esac
+[ "${#EPOCH}" -le 10 ] || die "bad SOURCE_DATE_EPOCH: $EPOCH"
+SOURCE_DATE_EPOCH=$EPOCH; export SOURCE_DATE_EPOCH
+# Every option takes a value, exactly once. Validated here, before
+# the output lock below deletes the previous package: a missing value
+# used to die on an unbound $2, a duplicate silently took the last,
+# and a bad --rootfs-size only failed at mke2fs, after the boot image
+# was built and the old package already deleted.
+seen_args=
 while [ $# -gt 0 ]; do
+    case "$1" in --kernel|--modules|--rootfs|--busybox|--dumps|--profile|--installer-bundle|--mu300-tree|--logdw|--version|--rootfs-size|--out) ;;
+        *) die "unknown argument: $1";; esac
+    [ $# -ge 2 ] || die "missing value for $1"
+    [ -n "$2" ] || die "empty value for $1"
+    case " $seen_args " in *" $1 "*) die "duplicate argument: $1";; esac
+    seen_args="$seen_args $1"
     case "$1" in
         --kernel) KERNEL=$2; shift 2;;
         --modules) MODULES=$2; shift 2;;
@@ -95,7 +115,15 @@ done
 [ -n "$DUMPS" ] || die "missing --dumps"
 [ -n "$INSTALLER_BUNDLE" ] || die "missing --installer-bundle"
 [ -n "$OUT" ] || die "missing --out"
-[ -z "$PROFILE" ] && PROFILE=changxing60/files/device-profile.json
+# Default profile located from this script, not the cwd (same rule as
+# the rev stamps above): running from elsewhere failed late on a
+# missing changxing60/files/device-profile.json.
+[ -z "$PROFILE" ] && PROFILE=$SCRIPT_DIR/files/device-profile.json
+case "$ROOTFS_SIZE" in
+    [0-9]*[KMG]|[0-9]*) ;;
+    *) die "bad --rootfs-size: $ROOTFS_SIZE (want e.g. 2048M)";;
+esac
+case "$ROOTFS_SIZE" in *[KMG][0-9]*|*[KMG][KMG]*|0|0[KMG]|00*) die "bad --rootfs-size: $ROOTFS_SIZE";; esac
 
 # A previous run's package must not survive this run: as soon as the
 # version is known -- before any check below can fail -- take the
@@ -112,13 +140,26 @@ done
 lock_outdir() {
     PKGNAME="changxing60-$VERSION"
     OUTDIR="$OUT/$VERSION"
-    mkdir -p "$OUTDIR" || die "cannot create output directory: $OUTDIR"
+    mkdir -p "$OUT" || die "cannot create output directory: $OUT"
     command -v flock >/dev/null 2>&1 || die "missing host tool: flock"
-    exec 9>"$OUTDIR/.package.lock"
-    flock -n 9 || die "another package.sh run holds $OUTDIR"
-    rm -f "$OUTDIR"/.*.part.* \
-        "$OUTDIR/$PKGNAME.zip" "$OUTDIR/$PKGNAME.zip.sha256" \
-        "$OUTDIR/$PKGNAME.json" "$OUTDIR/BUILD-RUN.json"
+    # Lock the whole --out, not just this version: the cleanup below
+    # removes old packages of every version, which a concurrent run
+    # for another version would be rewriting.
+    exec 9>"$OUT/.package.lock"
+    flock -n 9 || die "another package.sh run holds $OUT"
+    mkdir -p "$OUTDIR" || die "cannot create output directory: $OUTDIR"
+    # Old packages of OTHER versions too: deleting only this version
+    # left a previous release zip in --out for a glob upload (or a
+    # human) to pick up as this run's output. Only the known package
+    # names are removed, never other files in --out.
+    rm -f "$OUT"/changxing60-*.zip "$OUT"/changxing60-*.zip.sha256 \
+        "$OUT"/changxing60-*.json "$OUT"/BUILD-RUN.json
+    for d in "$OUT"/*/; do
+        [ -d "$d" ] && [ ! -L "${d%/}" ] || continue
+        rm -f "$d".*.part.* "$d"changxing60-*.zip \
+            "$d"changxing60-*.zip.sha256 "$d"changxing60-*.json \
+            "$d"BUILD-RUN.json
+    done
 }
 if [ -n "$VERSION" ]; then
     # Dot-leading (., .., .hidden) rejected too: the version becomes a
@@ -183,8 +224,16 @@ check_arm64() {
 check_arm64 "$BUSYBOX"
 # Static, like logdw below: the boot ramdisk and installer run it
 # where no loader exists, so a dynamically linked busybox passes the
-# architecture gate and fails only on the device.
-file -b "$BUSYBOX" | grep -q 'dynamically linked' && die "busybox is dynamically linked (must be static): $BUSYBOX"
+# architecture gate and fails only on the device. Judged by PT_INTERP,
+# not file(1) wording: a static-pie binary has no interpreter segment
+# but file calls it neither "statically" nor "dynamically" linked.
+check_static() {
+    prog=$(readelf -l "$1" 2>/dev/null) || die "readelf failed on $1"
+    if printf '%s\n' "$prog" | grep -qE '^[[:space:]]*INTERP[[:space:]]'; then
+        die "dynamically linked (PT_INTERP present, must be static): $1"
+    fi
+}
+check_static "$BUSYBOX"
 need_dir "$DUMPS"
 need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
@@ -227,7 +276,18 @@ if [ "$(id -u)" -eq 0 ]; then SUDO=; elif command -v sudo >/dev/null 2>&1; then 
 else die "run as root or install sudo (mke2fs/chown need it)"; fi
 
 WORK=$(mktemp -d)
-trap '$SUDO rm -rf "$WORK"' EXIT INT TERM
+ARCHIVE_TMP=
+cleanup_package() {
+    $SUDO rm -rf "$WORK"
+    if [ -n "$ARCHIVE_TMP" ]; then rm -f "$ARCHIVE_TMP" "$OUTDIR"/.*.part.$$; fi
+    return 0
+}
+# Signal traps must exit: a cleanup-only handler lets the script
+# resume after SIGTERM/SIGINT and keep packaging (and finally stamp
+# BUILD-RUN verified) for a run the caller believes is stopped.
+trap cleanup_package EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 STAGE="$WORK/pkg"
 mkdir -p "$STAGE/files" "$STAGE/scripts/installer" "$STAGE/scripts/tools"
 echo "$PROG: building $PKGNAME"
@@ -246,7 +306,7 @@ else
 fi
 # Sanity: it must be a static ARM64 ELF, or the boot ramdisk cannot run it.
 file -b "$LOGDW" | grep -q '^ELF 64-bit LSB.*ARM aarch64' || die "logdw is not an ARM64 binary: $LOGDW"
-file -b "$LOGDW" | grep -q 'dynamically linked' && die "logdw is dynamically linked (must be static): $LOGDW"
+check_static "$LOGDW"
 
 # --- rootfs: extract first (boot ramdisk takes its ucode set from here) ---
 ROOT="$WORK/rootfs"
@@ -264,8 +324,60 @@ keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extra
 # without the changxing60 services. build-rootfs.sh gates the marker in
 # the image it builds; re-check the extracted tree that actually ships.
 { [ -f "$ROOT/etc/changxing60/overlay-marker" ] && [ ! -L "$ROOT/etc/changxing60/overlay-marker" ] &&
-  grep -qx 'changxing60-overlay v1' "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
-    die "rootfs has no changxing60 overlay marker (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built before the marker existed"
+  grep -qx "changxing60-overlay v1 $MU300_REV" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
+    die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision"
+# Re-gate what actually ships in the image, not what build-rootfs.sh
+# claimed: the tarball is an input here. The eleven vendor firmware
+# files with a zeroed pskey device_addr (leading whitespace counts,
+# the ini parser reads indented lines too), the executable sysupgrade
+# wrapper, and every ELF in the tree ARM64 -- a wrong-arch binary
+# anywhere (a host-built tool, an x86_64 .so) passes existence checks
+# and fails on the device. lib/firmware is exempt from the ELF scan:
+# coprocessor blobs there are not executed by the CPU.
+python3 - "$ROOT" <<'PYEOF'
+import os, re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+fw = ('wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini '
+      'wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini '
+      'bt_configure_rf.ini audio_structure dsp_vbc cvs').split()
+for name in fw:
+    p = root / 'lib/firmware' / name
+    if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
+        sys.exit('rootfs firmware missing, empty or a symlink: lib/firmware/' + name)
+pskey = (root / 'lib/firmware/bt_configure_pskey.ini').read_text(errors='replace')
+addrs = [l for l in pskey.splitlines() if re.match(r'\s*device_addr\s*=', l)]
+zero = r'\s*device_addr\s*=\s*(0x0+|0)(\s*,\s*(0x0+|0)){5}\s*$'
+if len(addrs) != 1 or not re.fullmatch(zero, addrs[0]):
+    sys.exit('rootfs bt_configure_pskey.ini device_addr is not exactly one all-zero line')
+wrap = root / 'sbin/sysupgrade'
+if wrap.is_symlink() or not wrap.is_file() or not os.access(wrap, os.X_OK):
+    sys.exit('rootfs sbin/sysupgrade wrapper missing or not executable')
+if b'sysupgrade is disabled on the changxing60' not in wrap.read_bytes():
+    sys.exit('rootfs sbin/sysupgrade is not the changxing60 wrapper')
+if not os.access(root / 'sbin/sysupgrade.openwrt', os.X_OK):
+    sys.exit('rootfs sbin/sysupgrade.openwrt missing or not executable')
+bad, checked = [], 0
+for dirpath, dirnames, filenames in os.walk(root):
+    rel = Path(dirpath).relative_to(root)
+    if rel.parts[:2] == ('lib', 'firmware'):
+        dirnames[:] = []
+        continue
+    for name in filenames:
+        p = Path(dirpath) / name
+        if p.is_symlink():
+            continue
+        with p.open('rb') as fh:
+            head = fh.read(20)
+        if head[:4] != b'\x7fELF':
+            continue
+        checked += 1
+        if len(head) < 20 or head[4] != 2 or head[5] != 1 or head[18:20] != b'\xb7\x00':
+            bad.append(str(p.relative_to(root)))
+if bad:
+    sys.exit('rootfs ELF files that are not ARM64: ' + ', '.join(bad[:10]))
+print('rootfs gates: firmware 11/11, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
+PYEOF
 mkdir -p "$ROOT/usr/libexec"
 check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
@@ -305,9 +417,14 @@ PYEOF
 # --- rootfs ext4 image ---
 # The rootfs must be owned by root inside the image; chown it now.
 $SUDO chown -R 0:0 "$ROOT"
+# File times at $EPOCH, like the zip/tar entries below: extraction
+# preserved the tarball builder's clock, so inode times in the image
+# (and every archive entry) changed on each rebuild. The ext4
+# superblock mkfs time is mke2fs's own and still varies.
+find "$ROOT" -exec touch -h -d "@$EPOCH" {} +
 $SUDO mke2fs -q -t ext4 -L changxing60 -m 1 -d "$ROOT" "$WORK/openwrt.ext4" "$ROOTFS_SIZE"
 $SUDO e2fsck -fn "$WORK/openwrt.ext4" >/dev/null
-gzip -1 -c "$WORK/openwrt.ext4" > "$STAGE/files/openwrt.ext4.gz"
+gzip -n -1 -c "$WORK/openwrt.ext4" > "$STAGE/files/openwrt.ext4.gz"
 rm -f "$WORK/openwrt.ext4"
 
 # --- ext4-tools.tar (e2fsck + resize2fs + musl loader + deps, from rootfs) ---
@@ -435,7 +552,7 @@ for p in sorted(stage.rglob('*')):
 (stage / 'manifest.json').write_text(json.dumps({'sha256': hashes}, indent=2) + '\n')
 (stage / 'SHA256SUMS').write_text(''.join(v + '  ' + k + '\n' for k, v in sorted(hashes.items())))
 PYEOF
-tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/ext4-tools.tar" -C "$EXT" .
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf "$STAGE/files/ext4-tools.tar" -C "$EXT" .
 
 # --- install-lock-tools.tar (flock addon, same format as e5's lock_addon) ---
 # part-write.sh extracts this over the ext4-tools stage and verifies
@@ -453,7 +570,7 @@ hashes = {p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdig
 (stage / 'INSTALL-LOCK-SHA256SUMS').write_text(
     ''.join(v + '  ' + k + '\n' for k, v in sorted(hashes.items())))
 PYEOF2
-tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$STAGE/files/install-lock-tools.tar" -C "$LOCK" .
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf "$STAGE/files/install-lock-tools.tar" -C "$LOCK" .
 
 # --- installer bundle files (copied verbatim, never edited) ---
 cp "$INSTALLER_BUNDLE/flash.py" "$STAGE/OpenWrt-Installer.py"
@@ -506,7 +623,6 @@ open(sys.argv[2], 'a').write('\n')
 PYEOF
 
 # --- RELEASE.json + BUILD.json + VERSION ---
-EPOCH=$(date -u +%s)
 python3 - "$STAGE/files" "$VERSION" "$MU300_REV" "$EPOCH" "$E5_REV" "$WRT_VER" "$KERNEL_VER" <<'PYEOF'
 import hashlib, json, sys
 from pathlib import Path
@@ -582,9 +698,12 @@ PYEOF
 mkdir -p "$OUTDIR"
 ARCHIVE="$(cd "$OUTDIR" && pwd)/$PKGNAME.zip"
 ARCHIVE_TMP="$(cd "$OUTDIR" && pwd)/.$PKGNAME.zip.part.$$"
-trap '$SUDO rm -rf "$WORK"; rm -f "$ARCHIVE_TMP" "$OUTDIR"/.*.part.$$' EXIT INT TERM
 rm -f "$ARCHIVE_TMP"
-(cd "$STAGE" && zip -q -r "$ARCHIVE_TMP" .)
+# Reproducible zip: every entry stamped at $EPOCH, entries in sorted
+# order, no host extra attributes (-X). Stage names are packager-made
+# (no newlines), so the sorted list is one name per line.
+find "$STAGE" -exec touch -d "@$EPOCH" {} +
+(cd "$STAGE" && find . -mindepth 1 -print | sed 's|^\./||' | LC_ALL=C sort | zip -q -X -@ "$ARCHIVE_TMP")
 [ -f "$ARCHIVE_TMP" ] || die "zip failed: $ARCHIVE_TMP"
 
 # --- validate the zip the way openwrt-tools' inspect_package does ---

@@ -24,7 +24,7 @@
 # readers on one SIPC tty.
 START=19
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 # Wait for the SIPC node inside the procd command, never in start_service: the nodes appear only once the CP
 # is alive, and an init script that returns without opening an instance never gets a second chance. Bounded

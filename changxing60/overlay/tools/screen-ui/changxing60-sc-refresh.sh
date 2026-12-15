@@ -5,7 +5,7 @@
 # (管理配置文件) -> 7 (更新配置文件) -> 1 (确认).  It downloads the subscription, regenerates the
 # config and restarts the core, which is exactly "刷新节点".  The menu reads stdin, so the keys can
 # be piped in; a timeout keeps a wedged download from leaving the button stuck forever.
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 touch /tmp/sc-refreshing
 {

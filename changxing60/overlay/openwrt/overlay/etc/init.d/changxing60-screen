@@ -6,7 +6,7 @@
 # still boots and serves LuCI, so every step logs and continues.
 START=95
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	/opt/changxing60/bin/display-modules >/tmp/changxing60-display-modules.log 2>&1

@@ -2,7 +2,7 @@
 # Android vendor services in a chroot: modem_control (PM watchdog + modem boot), cp_diskserver (modem NV), refnotify
 START=11
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	# Wait for the modem node inside the procd commands, never in

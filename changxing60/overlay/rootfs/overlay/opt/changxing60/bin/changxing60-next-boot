@@ -7,7 +7,7 @@
 # Slot b is armed with tries=2 and successful=0. LK decrements tries on boot; if Linux never reaches
 # changxing60-boot-ok, the next boot sees tries=1 and rolls back to slot a (Android) by itself.
 # OpenWrt: od/timeout come from the static busybox in /opt/changxing60/busybox-bin
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 set -eu
 CONF=/etc/changxing60/default-boot
 BC_A=/run/changxing60/misc-bc-slot-a.bin

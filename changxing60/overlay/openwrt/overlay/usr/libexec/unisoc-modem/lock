@@ -18,16 +18,39 @@
 # timeout(1) is not in OpenWrt's busybox; it comes from the static busybox.
 # Without a bound, a hung net-status / lock.real hangs the plugin call (and
 # the apply lock it may hold) forever. Missing timeout must not skip work.
-export PATH="$PATH:/opt/changxing60/busybox-bin"
-if command -v timeout >/dev/null 2>&1; then TO30="timeout 30"; TO240="timeout 240"; else TO30=; TO240=; fi
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
+# 45 s, not 30: net-status has its own 30 s round deadline and needs
+# the margin to print its error JSON; killing it at 30 turned that
+# error into a bare "no serving cell". 360 s, not 240: lock.real may
+# legitimately wait out another apply (180 s) plus the radio lock
+# (120 s) = 300 s, and killing it inside that window then resetting
+# cleared locks a still-running apply was about to set.
+if command -v timeout >/dev/null 2>&1; then TO45="timeout 45"; TO360="timeout 360"; else TO45=; TO360=; fi
 case "${1:-} ${2:-}" in
-    "apply reset") exec /usr/libexec/unisoc-modem/lock.real reset ;;
+    "apply reset") exec $TO360 /usr/libexec/unisoc-modem/lock.real reset ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
         exit 1 ;;
     "apply cell")
         if [ "${3:-}" = auto ]; then
-            snap=$($TO30 /opt/changxing60/bin/changxing60-net-status --json 2>/dev/null) || snap=
+            snap=$($TO45 /opt/changxing60/bin/changxing60-net-status --json 2>/dev/null); snap_rc=$?
+            # The collector's own error (busy channel, dead daemon,
+            # deadline) is the answer, not "no serving cell": pass it
+            # through in the plugin's shape. A killed collector (124)
+            # or silence says so too, instead of inventing a cell state.
+            snap_err=$(printf '%s' "$snap" | jsonfilter -e '@.error' 2>/dev/null)
+            if [ -n "$snap_err" ]; then
+                printf '{"ok":0,"error":"%s"}\n' "$(printf '%s' "$snap_err" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+                exit 1
+            fi
+            if [ -z "$snap" ]; then
+                if [ "$snap_rc" = 124 ]; then
+                    printf '{"ok":0,"error":"net-status timed out resolving the serving cell"}\n'
+                else
+                    printf '{"ok":0,"error":"net-status gave no answer resolving the serving cell"}\n'
+                fi
+                exit 1
+            fi
             # jsonfilter (libubox), not jfilter: that is a lib.sh shell
             # function this wrapper never sources, so it never existed here.
             # A null/absent serving cell extracts as empty; anything that is
@@ -58,9 +81,7 @@ case "${1:-} ${2:-}" in
                 # diagnostic line merged into it breaks the parse of
                 # an otherwise good answer.
                 tried=1
-                # 240 s: lock.real may wait out another apply (180 s) and
-                # the radio lock (120 s); the bound is for a true hang.
-                last_out=$($TO240 /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
+                last_out=$($TO360 /usr/libexec/unisoc-modem/lock.real apply cell "$rat:$fr,$pc")
                 last_rc=$?
                 if [ "$last_rc" = 0 ]; then
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"
@@ -76,11 +97,20 @@ case "${1:-} ${2:-}" in
                 # LTE lock ships on top of a half NR lock. If the reset
                 # itself fails, say so and do not layer LTE over it.
                 if [ "$rat" = nr ]; then
+                    # A timeout kill (124) is not a refusal and not a
+                    # known half-apply either: the apply may still be
+                    # queued behind the locks it was waiting for, and
+                    # resetting under it (or layering LTE over it)
+                    # races it. Stop and say so.
+                    if [ "$last_rc" = 124 ]; then
+                        printf '{"ok":0,"error":"NR cell lock timed out; not resetting or falling back over a possibly still-queued apply"}\n'
+                        exit 1
+                    fi
                     case $last_out in
                         *'"The modem refused a write"'*|*'"The saved locks could not be cleared"'*|*'"No serving cell to lock to"'*)
                             ;;
                         *)
-                            if ! $TO240 /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
+                            if ! $TO360 /usr/libexec/unisoc-modem/lock.real reset >/dev/null 2>&1; then
                                 printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
                                 exit 1
                             fi
@@ -95,5 +125,12 @@ case "${1:-} ${2:-}" in
             printf '{"ok":0,"error":"No serving cell to lock to"}\n'
             exit 1
         fi ;;
+esac
+# Band/mode (and explicit cell) applies take the same locks and can
+# hang the same way: bound them too. status/replay stay unbounded
+# here -- replay carries its own adapter timeout (90 s, bounded by
+# changxing60-ufi) and status is the plugin's read path.
+case "${1:-} ${2:-}" in
+    "apply band"|"apply mode"|"apply cell") exec $TO360 /usr/libexec/unisoc-modem/lock.real "$@" ;;
 esac
 exec /usr/libexec/unisoc-modem/lock.real "$@"

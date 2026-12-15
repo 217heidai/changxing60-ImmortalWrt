@@ -91,7 +91,7 @@
 #                                   moved relative to /sys)
 #   CHANGXING60_NET_STATUS_DEADLINE seconds for the whole round (default 30, 15 with --fast)
 set -u
-export PATH="$PATH:/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/bin:/opt/changxing60/busybox-bin:/usr/sbin:/sbin"
 export LC_ALL=C
 
 usage() {

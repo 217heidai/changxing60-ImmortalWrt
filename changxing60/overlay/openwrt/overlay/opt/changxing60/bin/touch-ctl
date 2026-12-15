@@ -23,7 +23,7 @@ MODDIR=/lib/modules/$(uname -r)
 FLAG=/etc/changxing60/touch
 # timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and
 # if it is absent run the load directly -- a missing timeout must not skip the module.
-PATH="$PATH:/opt/changxing60/busybox-bin:/opt/changxing60/bin"
+PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 # spi-sprd first: the touch controller hangs off its bus, so zte-tpd's probe has nothing to bind to
 # until the SPI master is there. lcd-state-notify before zte-tpd -- zte_tpd links against it.

@@ -2,7 +2,7 @@
 # After boot: keep mobile data up across modem resets, and mark the boot successful (re-arm slot b if Linux is default)
 START=99
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	# Why did this boot happen? Write it down. /proc/cmdline's bootcause is generated per boot by the

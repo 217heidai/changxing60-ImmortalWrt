@@ -21,7 +21,7 @@
 # tools/modem/changxing60-modemd.c; the whole story is in docs/changxing60/telephony.md.
 START=12
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	[ -x /opt/changxing60/bin/changxing60-modemd ] || { logger -t changxing60-modemd "no binary"; return 0; }

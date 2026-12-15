@@ -23,6 +23,7 @@
 #
 #   usage: tools/net/test-rpcd.sh        (exit 0 = all passed)
 set -uo pipefail
+[ $# -eq 0 ] || { echo "usage: tools/net/test-rpcd.sh (no arguments)" >&2; exit 2; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$here/../.." && pwd)"

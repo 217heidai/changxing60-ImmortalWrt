@@ -33,7 +33,7 @@ cat > "$BIN/logger" <<EOS
 echo "\$*" >> "$T/logger.log"
 EOS
 chmod 755 "$BIN"/*
-export PATH="$BIN:$PATH"
+export PATH="$BIN${PATH:+:$PATH}"
 
 # drop the two sysfs existence guards (they test the chip, not the logic) and move the lock
 sed -e '/sys\/class/d' \

@@ -22,7 +22,8 @@ static int touch_max_x = 479, touch_max_y = 853;
 /* ---- cellular snapshot (from changxing60-net-status --json) ---- */
 static double sig_rsrp = 0, sig_rsrq = 0, sig_sinr = 0;
 static int sig_band = 0, sig_pci = 0, sig_act = 0, sig_ok = 0;
-static int sig_arfcn = 0, sig_bw = 0, sig_mcs_ul = -1, sig_mcs_dl = -1, sig_neigh = 0;
+static int sig_arfcn = 0, sig_mcs_ul = -1, sig_mcs_dl = -1, sig_neigh = 0;
+static double sig_bw = 0;   /* MHz; LTE 1.4M is not 1, and not 1+4 either */
 static double sig_bler_ul = -1, sig_bler_dl = -1;
 static int nb_pci[4]; static double nb_rsrp[4]; static int nb_n = 0;
 static char sig_tac[16] = "-", sig_gnb[16] = "-", sig_cid[16] = "-";
@@ -477,7 +478,19 @@ static size_t sig_alen = 0;
 
 static void sig_parse(char *buf)
 {
+	/* Clear first, unconditionally: a snapshot with no serving cell
+	 * (or no snapshot at all) must not keep showing the previous
+	 * cell's band/PLMN/TAC as if it were current. */
 	sig_ok = 0;
+	sig_rsrp = sig_rsrq = sig_sinr = 0;
+	sig_band = sig_pci = sig_arfcn = 0; sig_bw = 0; sig_act = 0;
+	sig_mcs_ul = sig_mcs_dl = -1;
+	sig_bler_ul = sig_bler_dl = -1;
+	sig_neigh = 0; nb_n = 0;
+	snprintf(sig_tac, sizeof sig_tac, "-");
+	snprintf(sig_gnb, sizeof sig_gnb, "-");
+	snprintf(sig_cid, sizeof sig_cid, "-");
+	snprintf(sig_plmn, sizeof sig_plmn, "-");
 	const char *srv = strstr(buf, "\"serving\"");
 	const char *sig = strstr(buf, "\"sig\":");
 	if (!srv) return;
@@ -492,25 +505,27 @@ static void sig_parse(char *buf)
 		if (nr && nr > sig) nr = NULL;
 	}
 	const char *cell = NULL, *cell_end = sig;
+	const char *nr_obj = NULL, *lte_obj = NULL;
+	double v;
 	if (nr) {
 		const char *p = nr + 5;
 		while (*p == ' ' || *p == '\t') p++;
-		if (*p == '{') cell = nr;
+		if (*p == '{') nr_obj = nr;
 	}
-	if (!cell && lte) {
+	if (lte) {
 		const char *p = lte + 6;
 		while (*p == ' ' || *p == '\t') p++;
-		if (*p == '{') { cell = lte; if (nr && nr > lte) cell_end = nr; }
+		if (*p == '{') lte_obj = lte;
 	}
+	/* An NR object whose rsrp is null must not mask a usable LTE
+	 * cell (NSA anchor with no NR measurement): prefer NR only when
+	 * it carries a reading, then LTE with one, then either object. */
+	if (nr_obj && json_num_in(nr_obj, sig, "rsrp", &v)) cell = nr_obj;
+	else if (lte_obj && json_num_in(lte_obj, (nr && nr > lte) ? nr : sig, "rsrp", &v)) {
+		cell = lte_obj; if (nr && nr > lte) cell_end = nr;
+	} else if (nr_obj) cell = nr_obj;
+	else if (lte_obj) { cell = lte_obj; if (nr && nr > lte) cell_end = nr; }
 	if (!cell) return;
-	/* no stale fields from the other RAT / an earlier snapshot */
-	sig_rsrp = sig_rsrq = sig_sinr = 0;
-	sig_band = sig_pci = sig_arfcn = sig_bw = 0;
-	sig_mcs_ul = sig_mcs_dl = -1;
-	sig_bler_ul = sig_bler_dl = -1;
-	snprintf(sig_gnb, sizeof sig_gnb, "-");
-	snprintf(sig_cid, sizeof sig_cid, "-");
-	double v;
 	if (json_num_in(cell, cell_end, "rsrp", &v)) { sig_rsrp = v; sig_ok = 1; }
 	if (json_num_in(cell, cell_end, "rsrq", &v)) sig_rsrq = v;
 	if (json_num_in(cell, cell_end, "sinr", &v)) sig_sinr = v;
@@ -524,13 +539,15 @@ static void sig_parse(char *buf)
 	/* serving.lte: earfcn + bw ("10M", CA "10M+20M" -- a string, so the
 	 * numeric read gave atof("\"10M\"") = 0); serving.nr: arfcn + bw_mhz */
 	if (json_num_in(cell, cell_end, "arfcn", &v) || json_num_in(cell, cell_end, "earfcn", &v)) sig_arfcn = (int)v;
-	if (json_num_in(cell, cell_end, "bw_mhz", &v)) sig_bw = (int)v;
+	if (json_num_in(cell, cell_end, "bw_mhz", &v)) sig_bw = v;
 	else {
 		char bws[32];
 		if (json_str_in(cell, cell_end, "bw", bws, sizeof bws)) {
-			int sum = 0;
+			/* "1.4M", CA "1.4M+20M": strtod each carrier -- the old
+			 * digit walk read 1.4 as 1+4=5 MHz. */
+			double sum = 0;
 			for (const char *p = bws; *p; p++)
-				if (*p >= '0' && *p <= '9') { sum += strtol(p, (char **)&p, 10); p--; }
+				if (*p >= '0' && *p <= '9') { char *e; sum += strtod(p, &e); p = e - 1; }
 			sig_bw = sum;
 		}
 	}
@@ -1123,7 +1140,7 @@ static void page_signal(int P, int CW)
 	draw_cn(P + 18, 122, 1, "网络", DIM);
 	snprintf(b, sizeof b, "PLMN %s   %s", sig_plmn, rat);
 	draw_text(P + 18, 146, 1, TXT, b);
-	snprintf(b, sizeof b, "band %d   %d MHz", sig_band, sig_bw);
+	snprintf(b, sizeof b, "band %d   %g MHz", sig_band, sig_bw);
 	draw_text(P + 18, 170, 1, TXT, b);
 	snprintf(b, sizeof b, "ARFCN %d   PCI %d", sig_arfcn, sig_pci);
 	draw_text(P + 18, 194, 1, TXT, b);

@@ -1,3 +1,4 @@
+#!/usr/bin/ucode
 // Drive one method of an rpcd ucode plugin from the shell, the way rpcd does: load the plugin file, look the
 // method up by its name, call it with { args: ... }, and print what it returned as JSON.
 //
@@ -18,7 +19,7 @@ let plugin = ARGV[0];
 let method = ARGV[1];
 let args = ARGV[2];
 
-if (!plugin || !method) {
+if (!plugin || !method || length(ARGV) > 3) {
 	printerr("usage: rpcd-harness.uc PLUGIN.uc METHOD [JSON]\n");
 	exit(2);
 }
@@ -54,8 +55,11 @@ let request = { args: {} };
 if (args) {
 	try {
 		let parsed = json(args);
-		if (type(parsed) == 'object')
-			request = parsed;
+		if (type(parsed) != 'object') {
+			printerr("the arguments are not a JSON object: ", args, "\n");
+			exit(2);
+		}
+		request = parsed;
 	} catch (e) {
 		printerr("the arguments are not JSON: ", args, "\n");
 		exit(2);
@@ -63,5 +67,9 @@ if (args) {
 }
 if (request.args == null)
 	request.args = {};
+else if (type(request.args) != 'object') {
+	printerr("the arguments' args is not a JSON object\n");
+	exit(2);
+}
 
 print(sprintf("%J\n", m.call(request) ?? null));

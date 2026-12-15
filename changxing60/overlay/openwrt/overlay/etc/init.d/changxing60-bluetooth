@@ -16,7 +16,7 @@
 # takes the controller with it, so procd restarts the whole sequence.
 START=44
 USE_PROCD=1
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
 	[ -x /opt/changxing60/bin/bluetooth-start ] || { logger -t changxing60-bluetooth "no bluetooth-start"; return 0; }

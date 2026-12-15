@@ -4,7 +4,7 @@
 # Downloads the usual 204 probe *through the local mixed-port proxy*, so the number reflects the
 # currently selected node rather than the bare carrier.  Timing comes from /proc/uptime (10 ms
 # resolution) because this busybox date does not implement %N.
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 PORT=7890
 touch /tmp/sc-testing

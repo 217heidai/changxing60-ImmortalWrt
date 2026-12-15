@@ -4,7 +4,7 @@
 #   changxing60-os openwrt     boot OpenWrt from now on (reboot to apply)
 #   changxing60-os ubuntu
 # OpenWrt: od/timeout come from the static busybox in /opt/changxing60/busybox-bin
-export PATH="$PATH:/opt/changxing60/busybox-bin"
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 set -e
 if mountpoint -q /mnt/changxing60-disk 2>/dev/null; then
     DISK=/mnt/changxing60-disk
