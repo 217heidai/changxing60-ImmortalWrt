@@ -40,7 +40,6 @@ case $FLAVOUR:$VER in
     *) echo "no pinned usign key for $FLAVOUR $VER (openwrt/keys/usign, openwrt/build-rootfs.sh)" >&2; exit 1 ;;
 esac
 if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-rootfs.tar.gz}; else OUT=${1:-changxing60-openwrt-$VER-rootfs.tar.gz}; fi
-case $OUT in */*) echo "build-rootfs: OUT must be a bare filename (output lands in openwrt/): $OUT" >&2; exit 1 ;; esac
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
