@@ -4,6 +4,8 @@ index 3475e6a..7a21191 100644
 +++ b/upstream/parity-5.4.txt
 @@ -96 +95,0 @@ builtin usb_f_serial ok cfg:USB_CONFIGFS_SERIAL
 -builtin usb_f_ecm_subset ok cfg:USB_CONFIGFS_ECM_SUBSET
+@@ -141 +140,0 @@ module sprd_bc1p2 ok = cfg:SPRD_BC1P2 bind:platform/sprd-bc1p2 # BC1.2 charger-port detection (bc1p2@239c): upstream/port/drivers/usb/phy/sprd-bc1p2.c, charger_type in sysfs; the U30 Air's charger reads the same result itself (patch 0009)
+-module bq2560x_charger ok cfg:CHARGER_BQ256XX bind:i2c/bq256xx-charger # patches 0009-0029 (U30 Air)
 @@ -230 +229 @@ extra sprd_drm missing group:display boards:f50,u30air,v50 # Unisoc DRM (DPU1 +
 -extra mu300_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
 +extra changxing60_dp_enable missing group:display boards:f50,u30air,v50 # turns the disabled PD and DPTX nodes on at runtime
