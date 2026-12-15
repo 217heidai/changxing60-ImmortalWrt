@@ -6,7 +6,7 @@ diff --git a/kernel/build-all.sh b/kernel/build-all.sh
 +fetch /src/realme "$MODULES_REPO" "$MODULES_REV" $M/wcn/wlan/wlan_combo $M/wcn/bluetooth/driver $M/gpu/natt/mali $M/audio_driver
 @@ -70 +70 @@
 -    local sum; sum=$(cat /work/patches/$3 | sha256sum | cut -d" " -f1)
-+    local sum; sum=$({ printf '%s\n' "$MODULES_REV"; cat /work/patches/$3; } | sha256sum | cut -d" " -f1)
++    local sum; sum=$({ echo "$MODULES_REV"; cat /work/patches/$3; } | sha256sum | cut -d" " -f1)
 @@ -95,0 +96,16 @@
 +echo "==> internal display + audio modules (changxing60 panel/sound)"
 +# phy-sprd-dummy (7552N usb3 dummy PHY) has no in-tree symbol; build-dummyphy.sh
