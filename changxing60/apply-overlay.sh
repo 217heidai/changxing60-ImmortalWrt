@@ -14,6 +14,7 @@ WORK=$TOP/mu300
 # One run at a time: two concurrent runs race the manifest, the copy
 # and the delete list, and each can delete what the other just copied.
 command -v flock >/dev/null 2>&1 || { echo "missing host tool: flock" >&2; exit 1; }
+[ ! -L "$WORK/.changxing60-overlay.lock" ] || { echo "OVERLAY REJECTED: lock is a symlink" >&2; exit 1; }
 exec 9>"$WORK/.changxing60-overlay.lock"
 flock -n 9 || { echo "another apply-overlay.sh run holds $WORK" >&2; exit 1; }
 # An overlay .git (top-level or nested) would be copied over the mu300
@@ -41,6 +42,7 @@ new_list=$(mktemp)
 trap 'rm -f "$new_list" "$new_list.raw" "$MANIFEST.part.$$"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 # find to a file first, rc checked: piped into sed/sort, a find that
 # could not walk part of the overlay would report sort's rc and record
 # a partial manifest, and the next run would delete the missing paths.
@@ -57,7 +59,7 @@ if [ -f "$MANIFEST" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
     case "$f" in ''|'#'*) continue ;; esac
     case "$f" in
-      /*|.|..|../*|*/..|*/../*|*[[:space:]]*|*[*?]*|*'['*)
+      /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|*[[:space:]]*|*[*?]*|*'['*)
         echo "OVERLAY MANIFEST REJECTED: $f" >&2; exit 1 ;;
     esac
     grep -qxF "$f" "$new_list" && continue
@@ -95,7 +97,19 @@ fi
 # root forever and count as changed files in the summary below.
 rm -f "$MANIFEST".part.*
 cp "$new_list" "$MANIFEST.part.$$" && mv "$MANIFEST.part.$$" "$MANIFEST"
-cp -a --no-preserve=ownership "$OVL/overlay/." "$WORK/"
+# Reject symlinked intermediate components in the destination: cp
+# --remove-destination unlinks a destination symlink file, but a
+# symlinked directory component still redirects the copy outside.
+while IFS= read -r f; do
+  p= rest=$f
+  while case "$rest" in */*) true ;; *) false ;; esac; do
+    p=${p:+$p/}${rest%%/*}; rest=${rest#*/}
+    if [ -L "$WORK/$p" ]; then
+      echo "OVERLAY REJECTED: $f (destination component $p is a symlink)" >&2; exit 1
+    fi
+  done
+done < "$new_list"
+cp -a --remove-destination --no-preserve=ownership "$OVL/overlay/." "$WORK/"
 
 # Overlay scripts edited through the GitHub API lose their executable bit
 # (stored 100644), so the cp above can overwrite mu300's executable script
@@ -136,7 +150,7 @@ done
 while IFS= read -r f || [ -n "$f" ]; do
   case "$f" in ''|'#'*) continue ;; esac
   case "$f" in
-    /*|.|..|../*|*/..|*/../*)
+    /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*)
       echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree)" >&2
       exit 1 ;;
     # Whitespace (incl. a CRLF carriage return) or a glob character makes

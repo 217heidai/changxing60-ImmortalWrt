@@ -40,6 +40,7 @@ case $FLAVOUR:$VER in
     *) echo "no pinned usign key for $FLAVOUR $VER (openwrt/keys/usign, openwrt/build-rootfs.sh)" >&2; exit 1 ;;
 esac
 if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-rootfs.tar.gz}; else OUT=${1:-changxing60-openwrt-$VER-rootfs.tar.gz}; fi
+case $OUT in */*) echo "build-rootfs: OUT must be a bare filename (output lands in openwrt/): $OUT" >&2; exit 1 ;; esac
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
@@ -61,6 +62,14 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 trap 'exit 1' INT TERM
+trap 'exit 129' HUP
+# One build at a time per checkout (apply-overlay/package already lock):
+# concurrent runs race the tarball cache, .out and staged tool outputs.
+if command -v flock >/dev/null 2>&1; then
+    [ ! -L "$TOP/.changxing60-build-rootfs.lock" ] || { echo "build-rootfs: lock is a symlink" >&2; exit 1; }
+    exec 8>"$TOP/.changxing60-build-rootfs.lock"
+    flock -n 8 || { echo "build-rootfs: another build holds $TOP" >&2; exit 1; }
+fi
 
 # Kernel release for /lib/modules/<release>, read out of the modules
 # themselves (same approach as the mainline-modules block in the container
@@ -112,8 +121,9 @@ wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt
 audio_structure dsp_vbc cvs"
 fw_missing=
 fw_have=0
+[ ! -L "$IN/firmware" ] || { echo "build-rootfs: $IN/firmware is a symlink" >&2; exit 1; }
 for f in $FW_FILES; do
-    if [ -f "$IN/firmware/$f" ] && [ -s "$IN/firmware/$f" ]; then fw_have=$((fw_have + 1)); else fw_missing="$fw_missing $f"; fi
+    if [ -f "$IN/firmware/$f" ] && [ ! -L "$IN/firmware/$f" ] && [ -s "$IN/firmware/$f" ]; then fw_have=$((fw_have + 1)); else fw_missing="$fw_missing $f"; fi
 done
 if [ -n "$fw_missing" ]; then
     echo "build-rootfs: vendor firmware missing or empty in $IN/firmware:" >&2
@@ -307,8 +317,30 @@ echo "device tools: screen keyinject wifimac modemd bt-init modem-ioctl built"
 # only on the device with exec format error. ELF64 little-endian magic
 # plus e_machine EM_AARCH64 (b7 00 at offset 18), same check package.sh
 # applies to its closure copies; no file(1) dependency on the host.
+command -v od >/dev/null 2>&1 || { echo "build-rootfs: missing host tool: od" >&2; exit 1; }
 arm64_elf() {
-    head -c 20 "$1" | od -An -tx1 | tr -d ' \n' | grep -qE '^7f454c460201[0-9a-f]{24}b700$'
+    head -c 20 "$1" | od -An -tx1 | tr -d ' \n' | grep -qE '^7f454c460201[0-9a-f]{20}(0100|0200|0300)b700$'
+}
+# PT_INTERP whitelist: static, musl or bionic only; a glibc dynamic
+# ARM64 binary passes arm64_elf and fails exec on the musl device.
+interp_ok() {
+    python3 - "$1" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+if len(d) < 64 or d[:4] != b'\x7fELF':
+    sys.exit(1)
+phoff, = struct.unpack_from('<Q', d, 32)
+phentsize, phnum = struct.unpack_from('<HH', d, 54)
+for i in range(phnum):
+    off = phoff + i * phentsize
+    p_type, = struct.unpack_from('<I', d, off)
+    if p_type == 3:
+        p_offset, = struct.unpack_from('<Q', d, off + 8)
+        p_filesz, = struct.unpack_from('<Q', d, off + 32)
+        interp = d[p_offset:p_offset + p_filesz].rstrip(b'\0').decode()
+        sys.exit(0 if interp in ('/lib/ld-musl-aarch64.so.1', '/system/bin/linker64') else 1)
+sys.exit(0)
+PYEOF
 }
 for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyinject" \
     "$TOP/tools/screen/out/wifimac" "$TOP/tools/modem/changxing60-modemd" \
@@ -316,6 +348,7 @@ for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyi
     "$IN/busybox" "$IN/android-subset/vendor/bin/modem_control"; do
     [ -f "$_b" ] || { echo "build-rootfs: key binary missing: $_b" >&2; exit 1; }
     arm64_elf "$_b" || { echo "build-rootfs: key binary is not an ARM64 ELF: $_b" >&2; exit 1; }
+    interp_ok "$_b" || { echo "build-rootfs: key binary interpreter will not run on device: $_b" >&2; exit 1; }
 done
 echo "key binaries: ARM64 ELF verified (device tools, busybox, modem_control)"
 
@@ -352,9 +385,9 @@ fi
 # untracked file under plugin/files/ is copied into the image verbatim, so
 # --untracked-files=no missed exactly the files that ship. Only the cargo
 # build output (vroot/target/) is exempt.
-[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain | grep -v '^?? vroot/target/')" ] || {
+[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain --ignored=matching | grep -vE '^(\?\?|!!) vroot/target/')" ] || {
     echo "build-rootfs: ufi-tools plugin checkout has local modifications" >&2
-    git -C "$UFI_DIR/plugin" status --porcelain >&2; exit 1; }
+    git -C "$UFI_DIR/plugin" status --porcelain --ignored=matching >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || {
     echo "build-rootfs: cargo not found; ufi-vroot cannot be built" >&2; exit 1; }
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
@@ -363,6 +396,7 @@ rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
 cp "$UFI_DIR/plugin/vroot/target/aarch64-unknown-linux-musl/release/ufi-vroot" "$UFI_DIR/ufi-vroot"
 chmod 755 "$UFI_DIR/ufi-vroot"
 arm64_elf "$UFI_DIR/ufi-vroot" || { echo "build-rootfs: ufi-vroot is not an ARM64 ELF" >&2; exit 1; }
+interp_ok "$UFI_DIR/ufi-vroot" || { echo "build-rootfs: ufi-vroot interpreter will not run on device" >&2; exit 1; }
 # apply-overlay deletes openwrt/luci-app-mu300 from the work tree
 # (delete-list.txt), so take lock/lib.sh from the mu300 checkout HEAD.
 # That HEAD must be the pinned mu300 revision (mu300-rev.txt): lock.real
@@ -639,11 +673,13 @@ chmod 755 $R/sbin/sysupgrade $R/sbin/sysupgrade.openwrt
 M=$R/lib/modules/$KREL; mkdir -p $M
 cp /in/modules/*.ko $M/          # ubox kmodloader expects the modules flat in /lib/modules/<release>/
 for f in modules.builtin modules.builtin.modinfo; do [ -e /in/$f ] && cp /in/$f $M/; done
+test ! -L $R/lib && test ! -L $R/lib/firmware || { echo "build-rootfs: lib/firmware path is a symlink in image" >&2; exit 1; }
 mkdir -p $R/lib/firmware
 # Copy exactly the eleven gated files, not the whole staging dir: the
 # sha256 manifest, README and any stray file in $IN/firmware are build
 # inputs, not firmware, and must not ship in /lib/firmware.
 for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini audio_structure dsp_vbc cvs; do
+    rm -f $R/lib/firmware/$f
     cp /in/firmware/$f $R/lib/firmware/$f
 done
 cp /in/regdb/regulatory.db /in/regdb/regulatory.db.p7s $R/lib/firmware/
@@ -652,7 +688,7 @@ cp /in/regdb/regulatory.db /in/regdb/regulatory.db.p7s $R/lib/firmware/
 # instead of shipping a /lib/firmware with only regulatory.db in it.
 fw_included=0
 for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini bt_configure_rf.ini audio_structure dsp_vbc cvs; do
-    test -f $R/lib/firmware/$f && test -s $R/lib/firmware/$f || { echo "build-rootfs: vendor firmware missing, empty or not a regular file in image: lib/firmware/$f" >&2; exit 1; }
+    test -f $R/lib/firmware/$f && test ! -L $R/lib/firmware/$f && test -s $R/lib/firmware/$f || { echo "build-rootfs: vendor firmware missing, empty or not a regular file in image: lib/firmware/$f" >&2; exit 1; }
     fw_included=$((fw_included + 1))
 done
 echo "vendor firmware included: $fw_included/11 in /lib/firmware"
@@ -937,7 +973,7 @@ for m in $disp_mods; do
     # ARM64 ELF, not just a vermagic string: a text file (or an x86_64
     # .ko) carrying vermagic=$KREL passed the grep below. ELF64
     # little-endian magic plus e_machine EM_AARCH64 (b7 00 at 18).
-    head -c 20 $M/$m.ko | $R/opt/changxing60/busybox-bin/od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
+    head -c 20 $M/$m.ko | $R/opt/changxing60/bin/busybox od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
     drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" $M/$m.ko | cut -d= -f2 | sort -u)
     [ "$drel" = "$KREL" ] || { echo "build-rootfs: display module $m.ko vermagic $drel != $KREL" >&2; exit 1; }
 done
@@ -955,6 +991,18 @@ for m in $audio_mods; do
     test ! -L $M/$m.ko || { echo "build-rootfs: audio module is a symlink: $m.ko" >&2; exit 1; }
 done
 echo "audio modules: $(echo $audio_mods | wc -w) in image"
+# Every shipped .ko, not just display/audio lists: ARM64 ET_REL ELF
+# with vermagic equal to $KREL, or insmod fails silently on device.
+ko_count=0
+for ko in $M/*.ko; do
+    test -f "$ko" && test ! -L "$ko" && test -s "$ko" || { echo "build-rootfs: module missing, empty or a symlink: $ko" >&2; exit 1; }
+    head -c 20 "$ko" | $R/opt/changxing60/bin/busybox od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{20}0100b700$" || { echo "build-rootfs: module is not an ARM64 ET_REL ELF: $ko" >&2; exit 1; }
+    krel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" "$ko" | cut -d= -f2 | sort -u)
+    [ "$krel" = "$KREL" ] || { echo "build-rootfs: module vermagic $krel != $KREL: $ko" >&2; exit 1; }
+    ko_count=$((ko_count + 1))
+done
+[ "$ko_count" -gt 0 ] || { echo "build-rootfs: no modules in image" >&2; exit 1; }
+echo "modules: $ko_count ARM64 ET_REL, vermagic $KREL"
 # Overlay marker: proves this image actually carries the changxing60
 # overlay (package.sh refuses a rootfs tarball without it, so a vanilla
 # or stale rootfs cannot be packaged as a changxing60 release). Whole

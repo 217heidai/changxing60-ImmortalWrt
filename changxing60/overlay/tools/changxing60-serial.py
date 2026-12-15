@@ -2,7 +2,7 @@
 """Run shell commands on the changxing60 over its USB CDC-ACM console (ttyGS0 getty).
 usage: CHANGXING60_PASS=... changxing60-serial.py [--user U] [--port /dev/cu.usbmodem...] 'command; command'
 (stdlib only; password via env only, never argv -- argv is world-readable in ps)"""
-import argparse, glob, os, select, sys, termios, time, tty
+import argparse, glob, math, os, re, select, stat, sys, termios, time, tty
 
 def open_port(want):
     ports = sorted(glob.glob('/dev/cu.usbmodem*'))
@@ -16,9 +16,17 @@ def open_port(want):
             print(f'changxing60-serial: {len(ports)} usbmodem ports {ports}, using {port} '
                   f'(--port to choose another)', file=sys.stderr)
     try:
+        if not stat.S_ISCHR(os.stat(port).st_mode):
+            sys.exit(f'{port} is not a character device (serial port expected)')
+    except OSError as e:
+        sys.exit(f'cannot stat {port}: {e.strerror}')
+    try:
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError as e:
         sys.exit(f'cannot open {port}: {e.strerror}')
+    if not os.isatty(fd):
+        os.close(fd)
+        sys.exit(f'{port} is not a tty (serial port expected)')
     attrs = termios.tcgetattr(fd)
     tty.setraw(fd)
     attrs = termios.tcgetattr(fd)
@@ -45,9 +53,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--user', default='ubuntu')
     ap.add_argument('--port', help='serial device (default: last /dev/cu.usbmodem*)')
-    ap.add_argument('--timeout', type=float, default=60)
+    ap.add_argument('--timeout', type=float, default=60,
+                    help='seconds to wait for the command (must be > 0)')
     ap.add_argument('command')
     a = ap.parse_args()
+    if not math.isfinite(a.timeout) or a.timeout <= 0:
+        ap.error('--timeout must be a positive number of seconds')
     password = os.environ.get('CHANGXING60_PASS')
     fd = open_port(a.port)
     os.write(fd, b'\r')
@@ -65,13 +76,24 @@ def main():
             sys.exit('login failed: no shell prompt (wrong user/password?)')
     elif b'$ ' not in out and b'# ' not in out:
         sys.exit('no login or shell prompt on the serial port within 10s')
-    marker = b'__CHANGXING60_DONE__'
-    os.write(fd, b"stty -echo; " + a.command.encode() + b"; echo __CHANGXING60_DONE__\r")
-    out = read_until(fd, [marker + b'\r\n', marker + b'\n'], a.timeout)
+    # The marker carries the remote command's exit status ($? of the
+    # last command in the string): without it a failed remote command
+    # exited 0 here and callers chaining on $? saw success. The
+    # marker is matched with its :<digits> suffix so command output
+    # containing the bare marker text cannot fake completion.
+    os.write(fd, b"stty -echo; " + a.command.encode() +
+             b"; echo __CHANGXING60_DONE__:$?\r")
+    out = read_until(fd, [b'__CHANGXING60_DONE__:'], a.timeout)
+    # read_until stops at the colon; the digits and newline may still
+    # be in flight, so read a little more for the whole line.
+    if b'__CHANGXING60_DONE__:' in out and not re.search(rb'__CHANGXING60_DONE__:\d+\r?\n', out):
+        out += read_until(fd, [b'\n'], 2)
     text = out.decode(errors='replace').replace('\r', '')
-    sys.stdout.write(text.split('__CHANGXING60_DONE__')[0])
-    if marker.decode() not in text:
+    m = re.search(r'__CHANGXING60_DONE__:(\d+)\n', text)
+    sys.stdout.write(text[:m.start()] if m else text.split('__CHANGXING60_DONE__')[0])
+    if not m:
         sys.exit(f'command did not finish within {a.timeout:g}s (output above is partial)')
+    sys.exit(int(m.group(1)))
 
 if __name__ == '__main__':
     main()

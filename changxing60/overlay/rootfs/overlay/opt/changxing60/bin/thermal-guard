@@ -25,25 +25,40 @@ is_cpu_zone() {
         *) return 1 ;;
     esac
 }
-is_virtual_zone() { case $(zone_type "$1") in *virtual*) return 0 ;; *) return 1 ;; esac; }
 
 for z in /sys/class/thermal/thermal_zone*; do
     [ -d "$z" ] || continue
-    is_cpu_zone "$z" && [ -e "$z/trip_point_0_temp" ] &&
-        { echo "kernel CPU thermal trips present, nothing to do"; exit 0; }
+    if is_cpu_zone "$z" && [ -e "$z/trip_point_0_temp" ]; then
+        # Stay resident, do not exit: procd respawns this guard
+        # (changxing60-post), and an exit 0 here would spin it every
+        # respawn interval for the whole boot on the vendor kernel.
+        echo "kernel CPU thermal trips present, nothing to do"
+        while :; do sleep 3600; done
+    fi
 done
 
 # hottest: the hottest CPU-zone reading, or empty when nothing readable.
-# Zones with no CPU type at all (naming we do not know) fall back to every
-# non-virtual zone; a virtual zone is never believed.
+# The any-zone fallback is only for kernels with no CPU-named zone at
+# all (naming we do not know): when a CPU zone exists but its reading
+# fails, falling back fed GPU/battery temperatures into the CPU
+# cap/poweroff decisions. Even in the fallback, known non-CPU zones
+# (virtual, GPU, battery) are never believed.
 hottest() {
-    local max= t z pass
+    local max= t z pass have_cpu=
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ -d "$z" ] && is_cpu_zone "$z" && { have_cpu=1; break; }
+    done
     for pass in cpu any; do
+        [ "$pass" = any ] && [ -n "$have_cpu" ] && break
         max=
         for z in /sys/class/thermal/thermal_zone*; do
             [ -d "$z" ] || continue
             if [ "$pass" = cpu ]; then is_cpu_zone "$z" || continue
-            else is_virtual_zone "$z" && continue; fi
+            else
+                case $(zone_type "$z") in
+                    *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*) continue ;;
+                esac
+            fi
             read -r t < "$z/temp" 2>/dev/null || continue
             case $t in ''|*[!0-9-]*) continue ;; esac
             [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
@@ -63,11 +78,17 @@ step() {
     eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
     if [ -z "$ours" ] && [ -f "$STATE_DIR/$name" ]; then
         read -r ours ceil < "$STATE_DIR/$name" 2>/dev/null || { ours=; ceil=; }
-        # A partly corrupt state (cap ok, ceil junk/empty) must not be
-        # half-trusted: without a ceil, raising is unbounded and walks
-        # past the limit that was there before we capped. Void it whole.
         case $ours in ''|*[!0-9]*) ours=; ceil= ;; esac
-        case $ceil in ''|*[!0-9]*) ours=; ceil= ;; esac
+        # Cap ok but ceil junk/empty/below the cap: keep the cap and
+        # pin ceil=$ours. Voiding both (the old way) forgot the cap was
+        # ours, so the next hot tick re-derived ceil from the already
+        # capped frequency and the original limit was never restored;
+        # an unbounded ceil would walk past it. ceil=$ours can only
+        # raise back to the cap we already set, never above it.
+        if [ -n "$ours" ]; then
+            case $ceil in ''|*[!0-9]*) ceil=$ours ;; esac
+            [ "$ceil" -ge "$ours" ] || ceil=$ours
+        fi
         if [ -z "$ours" ]; then
             # Corrupt state: say so once and remove it -- leaving it
             # meant re-reading (and silently voiding) it every tick,

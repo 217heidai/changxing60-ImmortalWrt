@@ -21,7 +21,7 @@ static int touch_max_x = 479, touch_max_y = 853;
 
 /* ---- cellular snapshot (from changxing60-net-status --json) ---- */
 static double sig_rsrp = 0, sig_rsrq = 0, sig_sinr = 0;
-static int sig_band = 0, sig_pci = 0, sig_act = 0, sig_ok = 0;
+static int sig_band = 0, sig_pci = 0, sig_act = 0, sig_ok = 0, sig_cell_nr = 0;
 static int sig_arfcn = 0, sig_mcs_ul = -1, sig_mcs_dl = -1, sig_neigh = 0;
 static double sig_bw = 0;   /* MHz; LTE 1.4M is not 1, and not 1+4 either */
 static double sig_bler_ul = -1, sig_bler_dl = -1;
@@ -483,7 +483,7 @@ static void sig_parse(char *buf)
 	 * cell's band/PLMN/TAC as if it were current. */
 	sig_ok = 0;
 	sig_rsrp = sig_rsrq = sig_sinr = 0;
-	sig_band = sig_pci = sig_arfcn = 0; sig_bw = 0; sig_act = 0;
+	sig_band = sig_pci = sig_arfcn = 0; sig_bw = 0; sig_act = 0; sig_cell_nr = 0;
 	sig_mcs_ul = sig_mcs_dl = -1;
 	sig_bler_ul = sig_bler_dl = -1;
 	sig_neigh = 0; nb_n = 0;
@@ -526,6 +526,11 @@ static void sig_parse(char *buf)
 	} else if (nr_obj) cell = nr_obj;
 	else if (lte_obj) { cell = lte_obj; if (nr && nr > lte) cell_end = nr; }
 	if (!cell) return;
+	/* The RAT label follows the cell whose band/PCI/ARFCN are shown,
+	 * not ops.act alone: in NSA (act 13, EN-DC) the old label said
+	 * LTE over NR cell fields, and act 10 (E-UTRA to 5GC) said NR5G
+	 * over LTE fields. */
+	sig_cell_nr = (cell == nr_obj);
 	if (json_num_in(cell, cell_end, "rsrp", &v)) { sig_rsrp = v; sig_ok = 1; }
 	if (json_num_in(cell, cell_end, "rsrq", &v)) sig_rsrq = v;
 	if (json_num_in(cell, cell_end, "sinr", &v)) sig_sinr = v;
@@ -1134,7 +1139,8 @@ static void page_signal(int P, int CW)
 {
 	const u32 TXT = 0x00FFFFFF, DIM = 0x008E8E93, OK = 0x0030D158, WARN = 0x00FF9F0A, BAD = 0x00FF453A;
 	char b[64];
-	const char *rat = (sig_act == 11 || sig_act == 10) ? "NR5G" : (sig_act ? "LTE" : "--");
+	const char *rat = sig_cell_nr ? (sig_act == 13 ? "5G NSA" : "NR5G")
+	                              : (sig_act ? "LTE" : "--");
 
 	card(P, 106, CW, 200);
 	draw_cn(P + 18, 122, 1, "网络", DIM);

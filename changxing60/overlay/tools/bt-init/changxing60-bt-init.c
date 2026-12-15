@@ -52,6 +52,20 @@ static const struct field rf_fields[] = {
 	{"RF_common_rfu_b3", 1, 1}, {"RF_common_rfu_w", 4, 5}, {NULL, 0, 0}
 };
 
+/* The value arrays in main() and seen_field[] in load_ini() are sized
+ * for these field counts; a table edit past them would overflow both
+ * silently, so fail the build instead. (Serialized size is checked
+ * at runtime in serialize(): it is a sum over the table, which is
+ * not a constant expression in C.) */
+#define PSKEY_FIELDS_MAX 64
+#define RF_FIELDS_MAX 32
+_Static_assert(sizeof(pskey_fields) / sizeof(pskey_fields[0]) - 1 <= PSKEY_FIELDS_MAX,
+               "pskey_fields exceeds pv/seen_field capacity");
+_Static_assert(sizeof(rf_fields) / sizeof(rf_fields[0]) - 1 <= RF_FIELDS_MAX,
+               "rf_fields exceeds rv capacity");
+_Static_assert(RF_FIELDS_MAX <= PSKEY_FIELDS_MAX,
+               "seen_field[] is sized for the larger table");
+
 static int verbose;
 
 /* values[field][i]; unset entries stay 0 like the vendor library's memset */
@@ -59,7 +73,7 @@ static int load_ini(const char *path, const struct field *f, uint32_t vals[][16]
 {
 	char line[1024];
 	int seen = 0;
-	int seen_field[64] = { 0 };
+	int seen_field[PSKEY_FIELDS_MAX] = { 0 };
 	FILE *fp = fopen(path, "r");
 	if (!fp) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); return -1; }
 	while (fgets(line, sizeof(line), fp)) {
@@ -141,9 +155,14 @@ static int field_index(const struct field *f, const char *name)
 	return -1;
 }
 
-static int serialize(const struct field *f, uint32_t vals[][16], uint8_t *out)
+/* Returns the byte count, or -1 when the table serializes past cap
+ * (rf is already 252 of buf's 256: one added field overflowed it). */
+static int serialize(const struct field *f, uint32_t vals[][16], uint8_t *out, int cap)
 {
+	int total = 0;
 	uint8_t *p = out;
+	for (int i = 0; f[i].name; i++) total += f[i].size * f[i].count;
+	if (total > cap) return -1;
 	for (int i = 0; f[i].name; i++)
 		for (int n = 0; n < f[i].count; n++)
 			for (int b = 0; b < f[i].size; b++) *p++ = vals[i][n] >> (8 * b);
@@ -179,6 +198,9 @@ static int read_full(int fd, uint8_t *b, int n, int timeout_ms)
  * reading ev[3] there returns the mode's low byte, always 0, never a failure) */
 static int hci_cmd_off(int fd, uint16_t op, const uint8_t *param, int len, int ret_off)
 {
+	/* len goes in one HCI parameter-length byte: past 255 it
+	 * truncated there while memcpy still copied all of it. */
+	if (len < 0 || len > 255) { fprintf(stderr, "HCI param len %d out of range\n", len); return -1; }
 	uint8_t pkt[260] = { 0x01, op & 0xff, op >> 8, len };
 	memcpy(pkt + 4, param, len);
 	hexdump("<", pkt, len + 4);
@@ -210,9 +232,9 @@ int main(int argc, char **argv)
 	int pskey_given = 0, rf_given = 0;
 	char *extra[16];
 	int nextra = 0;
-	static uint32_t pv[64][16], rv[32][16];
+	static uint32_t pv[PSKEY_FIELDS_MAX][16], rv[RF_FIELDS_MAX][16];
 	uint8_t buf[256];
-	int c, n, st;
+	int c, st;
 
 	while ((c = getopt(argc, argv, "d:p:r:a:vx:")) != -1) {
 		switch (c) {
@@ -303,10 +325,12 @@ int main(int argc, char **argv)
 	}
 	tcflush(fd, TCIOFLUSH);
 
-	n = serialize(pskey_fields, pv, buf);
-	if ((st = hci_cmd(fd, 0xfca0, buf, n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
-	n = serialize(rf_fields, rv, buf);
-	if ((st = hci_cmd(fd, 0xfca2, buf, n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
+	int pskey_n = serialize(pskey_fields, pv, buf, sizeof buf);
+	if (pskey_n < 0) { fprintf(stderr, "PSKey block exceeds %zu-byte buffer\n", sizeof buf); return 1; }
+	if ((st = hci_cmd(fd, 0xfca0, buf, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
+	int rf_n = serialize(rf_fields, rv, buf, sizeof buf);
+	if (rf_n < 0) { fprintf(stderr, "RF block exceeds %zu-byte buffer\n", sizeof buf); return 1; }
+	if ((st = hci_cmd(fd, 0xfca2, buf, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
 	/* the enable reply carries mode (2 bytes) before the status */
 	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 2);
 	if (st != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
@@ -322,7 +346,7 @@ int main(int argc, char **argv)
 		printf("0x%04x -> status %d\n", op, hci_cmd(fd, op, pb, pl));
 	}
 	printf("Marlin3 Bluetooth initialised on %s (pskey %d bytes, rf %d bytes)\n", dev,
-	       serialize(pskey_fields, pv, buf), serialize(rf_fields, rv, buf));
+	       pskey_n, rf_n);
 	close(fd);
 	return 0;
 }

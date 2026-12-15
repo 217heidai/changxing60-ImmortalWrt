@@ -30,7 +30,7 @@ loaded() { grep -q "^$(echo "$1" | tr - _) " /proc/modules 2>/dev/null; }
 # trusty-ipc before sprd-drm: the DRM module contains disp_trusty.o, which links against the TIPC
 # channel API, so the symbol has to exist by the time sprd-drm is insmod'ed. Its own dependency,
 # trusty, is already up from the boot module set.
-rc=0
+rc=0; drm_loaded=
 for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm; do
     if [ ! -f "$MODDIR/$m.ko" ]; then
         echo "MISSING $m.ko in $MODDIR"
@@ -39,18 +39,25 @@ for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm
     fi
     if loaded "$m"; then
         echo "already loaded $m"
+        [ "$m" = sprd-drm ] && drm_loaded=1
         continue
     fi
     if $TO insmod "$MODDIR/$m.ko" 2>/tmp/changxing60-$m.err; then
         echo "loaded $m"
+        [ "$m" = sprd-drm ] && drm_loaded=1
     else
         echo "FAILED $m: $(cat /tmp/changxing60-$m.err)"
         rc=1
     fi
 done
 
-# Deferred probe: card0 can appear seconds after insmod returns.
-for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
+# Deferred probe: card0 can appear seconds after insmod returns --
+# but only when sprd-drm actually loaded. Waiting the full 10 s when
+# it is missing/failed (all-fail included) just delays the failure
+# report; card0 cannot appear without the driver.
+if [ -n "$drm_loaded" ]; then
+    for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
+fi
 if [ -e /dev/dri/card0 ]; then
     echo "OK /dev/dri/card0 present"
 else

@@ -48,7 +48,7 @@ interp() {
         # interpreter and failed a valid script as unknown.
         while [ $# -gt 0 ]; do
             case $1 in
-                -u|-C|--unset|--chdir) shift 2 ;;
+                -u|-C|--unset|--chdir) [ $# -ge 2 ] || break; shift 2 ;;
                 -*) shift ;;
                 *=*) shift ;;
                 *) break ;;
@@ -64,6 +64,7 @@ interp() {
 
 check() {
     local f=$1 rel=${1#"$ROOT"/} i out st
+    if [ ! -r "$f" ]; then fail=$((fail + 1)); echo "FAIL unreadable: $rel"; return 0; fi
     i=$(interp "$f") || return 0
     # Judge the exit code, not just the output: a checker that fails
     # silently (or is missing) used to count as a pass. Python is checked
@@ -358,9 +359,8 @@ PYEOF
 # Everything that could plausibly be a script. git ls-files would miss the working-tree rename that is
 # in flight (the whole point is to check what is on disk, not what is committed), so this walks the
 # tree -- minus the heavy or foreign parts.
-while IFS= read -r f; do
-    check "$f"
-done < <(find "$ROOT" \
+list_tmp=$(mktemp)
+if ! find "$ROOT" \
     -path "$ROOT/.git" -prune -o \
     -path "$ROOT/out" -prune -o \
     -path "$ROOT/work" -prune -o \
@@ -369,7 +369,14 @@ done < <(find "$ROOT" \
     -path '*/__pycache__' -prune -o \
     -path '*/node_modules' -prune -o \
     -path "$ROOT/openwrt/overlay/www" -prune -o \
-    -type f -print 2>/dev/null | LC_ALL=C sort)
+    -type f -print > "$list_tmp.raw"; then
+    echo "FAIL: find could not walk $ROOT"; exit 1
+fi
+LC_ALL=C sort "$list_tmp.raw" > "$list_tmp"; rm -f "$list_tmp.raw"
+while IFS= read -r f; do
+    check "$f"
+done < "$list_tmp"
+rm -f "$list_tmp"
 
 check_embedded
 check_views

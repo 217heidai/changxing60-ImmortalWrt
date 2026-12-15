@@ -38,13 +38,13 @@ for n in $(seq 1 10); do [ -c /dev/ttyBT0 ] && break; sleep 1; done
 # deleting every space made "0 2:00:..." a valid address, and the old
 # ^BDADDR= anchor silently ignored "BDADDR = ..." / " BDADDR=...".
 # Anything else (internal spaces included) reaches valid_bdaddr and warns.
-# Last NON-EMPTY value wins: a trailing empty BDADDR= (an editor
-# stub, a half-finished edit) used to erase the valid line above it
-# and silently fall back to a generated address. CR is stripped
-# explicitly: a CRLF conf/state made every address "invalid" and
-# regenerated it, breaking pairings.
-BDADDR=$(sed -n 's/^[[:space:]]*BDADDR[[:space:]]*=[[:space:]]*//p' "$CONF" 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]*$//' | grep . | tail -n1)
-state_addr() { tr -d '\r' < "$STATE" 2>/dev/null | sed 's/[[:space:]]*$//'; }
+# Last VALID value wins: a trailing empty BDADDR= (an editor stub,
+# a half-finished edit) used to erase the valid line above it and
+# silently fall back to a generated address, and a trailing invalid
+# one did the same. CR is stripped explicitly: a CRLF conf/state
+# made every address "invalid" and regenerated it, breaking
+# pairings. The state file gets the same end-trimming as the conf:
+# a leading space there used to fail validation and regenerate.
 # reject multicast and zero first octet from conf or state alike: a
 # 00:xx:... address is not a usable unicast identity either
 valid_bdaddr() {
@@ -52,12 +52,24 @@ valid_bdaddr() {
     first=$((0x$(echo "$1" | cut -c1-2)))
     [ "$first" -ne 0 ] && [ $((first & 1)) -eq 0 ]
 }
+BDADDR=
 # A BDADDR= line that does not parse must say so, not silently fall
-# back to a generated address the user did not ask for.
-if [ -n "$BDADDR" ] && ! valid_bdaddr "$BDADDR"; then
-    echo "bluetooth-start: ignoring invalid BDADDR in $CONF: $BDADDR" >&2
-    BDADDR=
-fi
+# back to a generated address the user did not ask for -- but it
+# must not override a valid line above it either.
+# Split on newlines only (internal spaces stay in the value and fail
+# validation); -f so a value like * is not glob-expanded.
+set -f
+_old_ifs=$IFS; IFS='
+'
+for _v in $(sed -n 's/^[[:space:]]*BDADDR[[:space:]]*=[[:space:]]*//p' "$CONF" 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]*$//'); do
+    if valid_bdaddr "$_v"; then
+        BDADDR=$_v
+    else
+        echo "bluetooth-start: ignoring invalid BDADDR in $CONF: $_v" >&2
+    fi
+done
+IFS=$_old_ifs; set +f
+state_addr() { tr -d '\r' < "$STATE" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 if [ -z "$BDADDR" ]; then
     if ! valid_bdaddr "$(state_addr)"; then
         [ -s "$STATE" ] && echo "bluetooth-start: regenerating invalid BDADDR state in $STATE" >&2

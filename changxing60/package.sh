@@ -73,8 +73,10 @@ WRT_VER=${MU300_WRT_VER:-25.12.2}
 KERNEL_VER=${CHANGXING60_KERNEL_VER:-5.4.254}
 case "$WRT_VER" in ''|*[!A-Za-z0-9._-]*) die "bad MU300_WRT_VER: $WRT_VER";; esac
 case "$KERNEL_VER" in ''|*[!A-Za-z0-9._-]*) die "bad CHANGXING60_KERNEL_VER: $KERNEL_VER";; esac
-# Build epoch, honouring SOURCE_DATE_EPOCH: every timestamp stamped
-# into the package (zip/tar entries, RELEASE/BUILD) derives from it.
+# Build epoch, honouring SOURCE_DATE_EPOCH: timestamps stamped into
+# the package (zip/tar entries, RELEASE/BUILD) derive from it. This
+# does NOT make the package reproducible: mke2fs UUID/superblock,
+# rootfs tar contents, apk/regdb/hosts inputs still vary per build.
 EPOCH=${SOURCE_DATE_EPOCH:-$(date -u +%s)}
 case "$EPOCH" in ''|*[!0-9]*) die "bad SOURCE_DATE_EPOCH: $EPOCH";; esac
 [ "${#EPOCH}" -le 10 ] || die "bad SOURCE_DATE_EPOCH: $EPOCH"
@@ -138,6 +140,8 @@ case "$ROOTFS_SIZE" in *[KMG][0-9]*|*[KMG][KMG]*|0|0[KMG]|00*) die "bad --rootfs
 # from a killed run are dropped under the lock, where no live run
 # can own them. The new stamp is written last, after validation.
 lock_outdir() {
+    case "$OUT" in /|//|.|..|"$HOME"|"$HOME"/)
+        die "refusing --out $OUT (cleanup would run in a system/home directory)";; esac
     PKGNAME="changxing60-$VERSION"
     OUTDIR="$OUT/$VERSION"
     mkdir -p "$OUT" || die "cannot create output directory: $OUT"
@@ -234,10 +238,22 @@ check_static() {
     fi
 }
 check_static "$BUSYBOX"
+# PT_INTERP whitelist: a dynamic glibc ARM64 tool passes the arch gate
+# and fails on the musl device. Static (no INTERP) or musl/bionic only.
+check_interp() {
+    interp=$(readelf -l "$1" 2>/dev/null | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+    case "$interp" in ''|/lib/ld-musl-aarch64.so.1|/system/bin/linker64) ;;
+        *) die "interpreter $interp will not run on the device: $1";; esac
+}
 need_dir "$DUMPS"
 need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
 need_file "$PROFILE"
+python3 - "$PROFILE" <<'PYEOF' || die "invalid device profile (need profile + non-empty android_models): $PROFILE"
+import json, sys
+src = json.load(open(sys.argv[1]))
+assert src.get('profile') and isinstance(src.get('android_models'), list) and src['android_models']
+PYEOF
 need_dir "$INSTALLER_BUNDLE"
 BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
 need_file "$BOOT_BUILD"
@@ -288,6 +304,7 @@ cleanup_package() {
 trap cleanup_package EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 STAGE="$WORK/pkg"
 mkdir -p "$STAGE/files" "$STAGE/scripts/installer" "$STAGE/scripts/tools"
 echo "$PROG: building $PKGNAME"
@@ -338,10 +355,17 @@ python3 - "$ROOT" <<'PYEOF'
 import os, re, sys
 from pathlib import Path
 root = Path(sys.argv[1])
+def no_link_components(rel):
+    p = root
+    for part in Path(rel).parts:
+        p = p / part
+        if p.is_symlink():
+            sys.exit('rootfs path component is a symlink: ' + str(p.relative_to(root)))
 fw = ('wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini '
       'wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini '
       'bt_configure_rf.ini audio_structure dsp_vbc cvs').split()
 for name in fw:
+    no_link_components('lib/firmware/' + name)
     p = root / 'lib/firmware' / name
     if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
         sys.exit('rootfs firmware missing, empty or a symlink: lib/firmware/' + name)
@@ -350,6 +374,9 @@ addrs = [l for l in pskey.splitlines() if re.match(r'\s*device_addr\s*=', l)]
 zero = r'\s*device_addr\s*=\s*(0x0+|0)(\s*,\s*(0x0+|0)){5}\s*$'
 if len(addrs) != 1 or not re.fullmatch(zero, addrs[0]):
     sys.exit('rootfs bt_configure_pskey.ini device_addr is not exactly one all-zero line')
+no_link_components('etc/changxing60/overlay-marker')
+no_link_components('sbin/sysupgrade')
+no_link_components('sbin/sysupgrade.openwrt')
 wrap = root / 'sbin/sysupgrade'
 if wrap.is_symlink() or not wrap.is_file() or not os.access(wrap, os.X_OK):
     sys.exit('rootfs sbin/sysupgrade wrapper missing or not executable')
@@ -372,14 +399,24 @@ for dirpath, dirnames, filenames in os.walk(root):
         if head[:4] != b'\x7fELF':
             continue
         checked += 1
-        if len(head) < 20 or head[4] != 2 or head[5] != 1 or head[18:20] != b'\xb7\x00':
+        if len(head) < 20 or head[4] != 2 or head[5] != 1 or head[18:20] != b'\xb7\x00' or head[16:18] not in (b'\x01\x00', b'\x02\x00', b'\x03\x00'):
             bad.append(str(p.relative_to(root)))
+        elif p.suffix == '.ko' and head[16:18] != b'\x01\x00':
+            bad.append(str(p.relative_to(root)) + ' (.ko not ET_REL)')
+kos = list((root / 'lib/modules').glob('*/*.ko'))
+if any(p.is_symlink() for p in kos):
+    sys.exit('rootfs lib/modules contains a symlinked .ko')
+if not kos:
+    sys.exit('rootfs has no lib/modules/*/*.ko modules')
 if bad:
     sys.exit('rootfs ELF files that are not ARM64: ' + ', '.join(bad[:10]))
 print('rootfs gates: firmware 11/11, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
 PYEOF
+[ ! -L "$ROOT/usr" ] && [ ! -L "$ROOT/usr/libexec" ] || die "rootfs usr/libexec is a symlink"
 mkdir -p "$ROOT/usr/libexec"
 check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
+check_interp "$INSTALLER_BUNDLE/e5-ufs-id"
+rm -f "$ROOT/usr/libexec/e5-ufs-id"
 cp "$INSTALLER_BUNDLE/e5-ufs-id" "$ROOT/usr/libexec/e5-ufs-id"
 chmod 755 "$ROOT/usr/libexec/e5-ufs-id"
 # flock may ship as util-linux-flock (ALTERNATIVES) with /usr/bin/flock a
