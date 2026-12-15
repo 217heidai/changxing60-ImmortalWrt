@@ -62,6 +62,17 @@ jobs:
           sh changxing60/apply-overlay.sh
           git -C mu300 rev-parse HEAD
 
+      # Parse-check every script before building anything: check-scripts
+      # covers the mu300+overlay tree, the repo-root scripts sit outside
+      # its ROOT and get sh -n here. A syntax error must fail this job,
+      # not surface (or silently truncate a build) hours in.
+      - name: Syntax-check scripts
+        run: |
+          for f in changxing60/apply-overlay.sh changxing60/package.sh scripts/fetch-mu300.sh; do
+            sh -n "$f" || { echo "sh -n failed: $f" >&2; exit 1; }
+          done
+          bash mu300/tools/check-scripts.sh
+
       - name: Install host tools
         run: |
           sudo apt-get update
@@ -169,6 +180,11 @@ jobs:
           file work/busybox/ext/usr/bin/busybox | grep -q 'ARM aarch64'
 
       - name: Build the vendor 5.4 kernel
+        env:
+          # build-all.sh otherwise deletes its scratch kernel/ copy -- merge.log,
+          # fragment-rejected.txt and build-linux.log (full kernel build log)
+          # with it. Naming a directory keeps them for the upload below.
+          MU300_KBUILD_LOGS: ${{ runner.temp }}/kernel-5.4-logs
         run: |
           cd mu300
           # build-all.sh downloads the pinned ZTE 5.4 kernel source and the
@@ -177,6 +193,14 @@ jobs:
           # Outputs: out/Image, out/modules/*.ko, out/modules.builtin*.
           sh kernel/build-all.sh
           ls -la out/Image out/modules/ | head -20
+
+      - name: Upload the kernel build logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: changxing60-kernel-5.4-logs
+          path: ${{ runner.temp }}/kernel-5.4-logs
+          if-no-files-found: ignore
 
       # Pack the kernel volume back to cache so the next run restores it
       # instead of rebuilding from scratch. Runs only when the kernel build
@@ -254,7 +278,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always()
+        if: always() && inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: changxing60-intermediates-kernel-${{ github.run_id }}
@@ -362,6 +386,17 @@ jobs:
           [ -x work/inputs/android-subset/vendor/bin/modem_control ] || { echo "modem_control missing" >&2; exit 1; }
           echo "android-subset: $(du -sh work/inputs/android-subset | cut -f1)"
           
+      - name: Stage the vendor firmware
+        run: |
+          # build-rootfs.sh hard-gates eleven vendor files in
+          # $CHANGXING60_INPUTS/firmware and copies them to /lib/firmware;
+          # they live in inputs/firmware/ in this repo (see its README).
+          # Strip the placeholder files so only firmware ships.
+          mkdir -p work/inputs/firmware
+          cp -a inputs/firmware/. work/inputs/firmware/
+          rm -f work/inputs/firmware/.gitkeep work/inputs/firmware/README.md
+          ls -la work/inputs/firmware/
+
       - name: Build the ImmortalWrt rootfs
         run: |
           cd mu300
@@ -387,7 +422,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always()
+        if: always() && inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: changxing60-intermediates-rootfs-${{ github.run_id }}
@@ -563,7 +598,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload intermediate build outputs
-        if: always()
+        if: always() && inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: changxing60-intermediates-package-${{ github.run_id }}
