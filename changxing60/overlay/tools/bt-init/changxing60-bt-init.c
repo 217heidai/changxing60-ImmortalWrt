@@ -68,6 +68,26 @@ _Static_assert(RF_FIELDS_MAX <= PSKEY_FIELDS_MAX,
 
 static int verbose;
 
+/* Runtime table sanity: count must fit vals[][16], size a power-of-two
+ * width serialize() can emit, and device_addr must exist for -a. */
+static int check_tables(void)
+{
+	const struct field *tabs[2] = { pskey_fields, rf_fields };
+	for (int t = 0; t < 2; t++)
+		for (int i = 0; tabs[t][i].name; i++)
+			if (tabs[t][i].count < 1 || tabs[t][i].count > 16 ||
+			    (tabs[t][i].size != 1 && tabs[t][i].size != 2 && tabs[t][i].size != 4)) {
+				fprintf(stderr, "bad field table entry %s\n", tabs[t][i].name);
+				return -1;
+			}
+	for (int i = 0; pskey_fields[i].name; i++)
+		if (!strcmp(pskey_fields[i].name, "device_addr") &&
+		    pskey_fields[i].size == 1 && pskey_fields[i].count == 6)
+			return 0;
+	fprintf(stderr, "pskey table lacks device_addr[6]\n");
+	return -1;
+}
+
 /* values[field][i]; unset entries stay 0 like the vendor library's memset */
 static int load_ini(const char *path, const struct field *f, uint32_t vals[][16])
 {
@@ -225,6 +245,7 @@ static int hci_cmd(int fd, uint16_t op, const uint8_t *param, int len)
 
 int main(int argc, char **argv)
 {
+	if (check_tables()) return 1;
 	/* build-rootfs.sh installs the vendor firmware in /lib/firmware;
 	 * /usr/lib/firmware is only the fallback (same order as bluetooth-start). */
 	const char *dev = "/dev/ttyBT0", *pskey = "/lib/firmware/bt_configure_pskey.ini";

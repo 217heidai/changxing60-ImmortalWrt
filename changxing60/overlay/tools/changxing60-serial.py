@@ -2,7 +2,7 @@
 """Run shell commands on the changxing60 over its USB CDC-ACM console (ttyGS0 getty).
 usage: CHANGXING60_PASS=... changxing60-serial.py [--user U] [--port /dev/cu.usbmodem...] 'command; command'
 (stdlib only; password via env only, never argv -- argv is world-readable in ps)"""
-import argparse, glob, math, os, re, select, stat, sys, termios, time, tty
+import argparse, glob, math, os, re, secrets, select, stat, sys, termios, time, tty
 
 def open_port(want):
     ports = sorted(glob.glob('/dev/cu.usbmodem*'))
@@ -44,6 +44,8 @@ def read_until(fd, needles, timeout):
                 chunk = os.read(fd, 4096)
             except BlockingIOError:
                 continue
+            if not chunk:
+                break  # EOF: USB unplugged; spinning to timeout burns CPU
             buf += chunk
             if any(n in buf for n in needles):
                 return buf
@@ -81,19 +83,23 @@ def main():
     # exited 0 here and callers chaining on $? saw success. The
     # marker is matched with its :<digits> suffix so command output
     # containing the bare marker text cannot fake completion.
+    nonce = secrets.token_hex(8).encode()
+    marker = b'__CHANGXING60_DONE_' + nonce + b'__'
     os.write(fd, b"stty -echo; " + a.command.encode() +
-             b"; echo __CHANGXING60_DONE__:$?\r")
-    out = read_until(fd, [b'__CHANGXING60_DONE__:'], a.timeout)
+             b"; echo " + marker + b":$?\r")
+    out = read_until(fd, [marker + b':'], a.timeout)
     # read_until stops at the colon; the digits and newline may still
     # be in flight, so read a little more for the whole line.
-    if b'__CHANGXING60_DONE__:' in out and not re.search(rb'__CHANGXING60_DONE__:\d+\r?\n', out):
+    pat = re.escape(marker) + rb':\d+\r?\n'
+    if marker + b':' in out and not re.search(pat, out):
         out += read_until(fd, [b'\n'], 2)
     text = out.decode(errors='replace').replace('\r', '')
-    m = re.search(r'__CHANGXING60_DONE__:(\d+)\n', text)
-    sys.stdout.write(text[:m.start()] if m else text.split('__CHANGXING60_DONE__')[0])
+    m = re.search(re.escape(marker.decode()) + r':(\d+)\n', text)
+    sys.stdout.write(text[:m.start()] if m else text.split(marker.decode())[0])
     if not m:
         sys.exit(f'command did not finish within {a.timeout:g}s (output above is partial)')
-    sys.exit(int(m.group(1)))
+    rc = int(m.group(1))
+    sys.exit(rc if rc <= 255 else 255)
 
 if __name__ == '__main__':
     main()

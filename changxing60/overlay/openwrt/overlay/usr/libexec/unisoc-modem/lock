@@ -50,7 +50,7 @@ budget() {
     TO="timeout $_left"
 }
 case "${1:-} ${2:-}" in
-    "apply reset") budget $TOTAL; exec $TO /usr/libexec/unisoc-modem/lock.real reset ;;
+    "apply reset") budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }; exec $TO /usr/libexec/unisoc-modem/lock.real reset ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
         exit 1 ;;
@@ -151,6 +151,10 @@ case "${1:-} ${2:-}" in
                 fi
             done
             if [ -n "$tried" ]; then
+                if [ "$last_rc" = 124 ]; then
+                    printf '{"ok":0,"error":"cell lock timed out; do not retry immediately, the apply may still be queued"}\n'
+                    exit 1
+                fi
                 [ -n "$last_out" ] && printf '%s\n' "$last_out"
                 exit "$last_rc"
             fi
@@ -163,6 +167,14 @@ esac
 # here -- replay carries its own adapter timeout (90 s, bounded by
 # changxing60-ufi) and status is the plugin's read path.
 case "${1:-} ${2:-}" in
-    "apply band"|"apply mode"|"apply cell") budget $TOTAL; exec $TO /usr/libexec/unisoc-modem/lock.real "$@" ;;
+    "apply band"|"apply mode"|"apply cell")
+        budget $TOTAL || { printf '{"ok":0,"error":"lock apply timed out before starting"}\n'; exit 1; }
+        out=$($TO /usr/libexec/unisoc-modem/lock.real "$@"); rc=$?
+        if [ "$rc" = 124 ]; then
+            printf '{"ok":0,"error":"lock apply timed out; do not retry immediately, it may still be queued"}\n'
+            exit 1
+        fi
+        [ -n "$out" ] && printf '%s\n' "$out"
+        exit "$rc" ;;
 esac
 exec /usr/libexec/unisoc-modem/lock.real "$@"

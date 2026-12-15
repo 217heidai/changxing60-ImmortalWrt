@@ -39,7 +39,16 @@ case $FLAVOUR:$VER in
     immortalwrt:25.12.*) USIGN_KEY=467a35c14d7fbc5c ;;
     *) echo "no pinned usign key for $FLAVOUR $VER (openwrt/keys/usign, openwrt/build-rootfs.sh)" >&2; exit 1 ;;
 esac
+# OUT is a bare filename: the tarball always lands in openwrt/ (the
+# container writes it via the .out mount), so a full path was silently
+# reduced to its basename and the caller looked for it where it never
+# was. Callers (install.sh, the CI workflow) pass the bare name and
+# move openwrt/$OUT themselves. Extra arguments are likewise refused
+# instead of ignored.
+[ $# -le 1 ] || { echo "build-rootfs: usage: build-rootfs.sh [OUT.tar.gz]" >&2; exit 1; }
+[ $# -eq 0 ] || [ -n "$1" ] || { echo "build-rootfs: OUT must not be empty" >&2; exit 1; }
 if [ "$FLAVOUR" = immortalwrt ]; then OUT=${1:-changxing60-immortalwrt-$VER-rootfs.tar.gz}; else OUT=${1:-changxing60-openwrt-$VER-rootfs.tar.gz}; fi
+case $OUT in ''|.|..|*/*) echo "build-rootfs: OUT must be a bare filename (output lands in openwrt/): $OUT" >&2; exit 1 ;; esac
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 # build inputs (out/, firmware/, android-subset/, tools binaries, busybox) may live outside the checkout
 IN=${CHANGXING60_INPUTS:-$TOP}
@@ -64,22 +73,26 @@ trap 'exit 1' INT TERM
 trap 'exit 129' HUP
 # One build at a time per checkout (apply-overlay/package already lock):
 # concurrent runs race the tarball cache, .out and staged tool outputs.
-if command -v flock >/dev/null 2>&1; then
-    [ ! -L "$TOP/.changxing60-build-rootfs.lock" ] || { echo "build-rootfs: lock is a symlink" >&2; exit 1; }
-    exec 8>"$TOP/.changxing60-build-rootfs.lock"
-    flock -n 8 || { echo "build-rootfs: another build holds $TOP" >&2; exit 1; }
-fi
+command -v flock >/dev/null 2>&1 || { echo "build-rootfs: missing host tool: flock (concurrent builds would race unchecked)" >&2; exit 1; }
+[ ! -L "$TOP/.changxing60-build-rootfs.lock" ] || { echo "build-rootfs: lock is a symlink" >&2; exit 1; }
+exec 8>"$TOP/.changxing60-build-rootfs.lock"
+flock -n 8 || { echo "build-rootfs: another build holds $TOP" >&2; exit 1; }
 
 # Kernel release for /lib/modules/<release>, read out of the modules
 # themselves (same approach as the mainline-modules block in the container
 # below): a hardcoded release silently goes stale on the next kernel build,
 # and a mismatched directory means kmodloader finds nothing at boot. Every
 # staged module must agree on one vermagic release.
-KREL=$(grep -aoh 'vermagic=[0-9][0-9A-Za-z._+-]*' "$IN"/out/modules/*.ko 2>/dev/null | cut -d= -f2 | sort -u)
-if [ -z "$KREL" ] || [ "$(printf '%s\n' "$KREL" | wc -l)" -ne 1 ]; then
-    echo "build-rootfs: no single vermagic release in $IN/out/modules/*.ko (got: $KREL)" >&2
+# Whole vermagic string, not just the release token: modules built
+# with different config flags share the release but insmod rejects
+# them, and the in-image gate below compares whole strings.
+VMAGIC=$(grep -aoh 'vermagic=[ -~]*' "$IN"/out/modules/*.ko 2>/dev/null | sed 's/^vermagic=//' | sort -u)
+if [ -z "$VMAGIC" ] || [ "$(printf '%s\n' "$VMAGIC" | wc -l)" -ne 1 ]; then
+    echo "build-rootfs: no single vermagic in $IN/out/modules/*.ko (got: $VMAGIC)" >&2
     exit 1
 fi
+KREL=${VMAGIC%% *}
+case $KREL in ''|[!0-9]*|*[!0-9A-Za-z._+-]*) echo "build-rootfs: bad vermagic release: $KREL" >&2; exit 1 ;; esac
 echo "kernel release from module vermagic: $KREL"
 
 # Required inputs, checked FIRST -- before the tarball download, the checksum fetch and the two
@@ -350,6 +363,14 @@ for _b in "$TOP/tools/screen/out/changxing60-screen" "$TOP/tools/screen/out/keyi
     interp_ok "$_b" || { echo "build-rootfs: key binary interpreter will not run on device: $_b" >&2; exit 1; }
 done
 echo "key binaries: ARM64 ELF verified (device tools, busybox, modem_control)"
+# logdw/cltest are optional mounts, so they are not in the list
+# above; when present they get the same arch/interp gate (a glibc
+# cltest shipped unchecked). package.sh re-scans every rootfs ELF.
+for _b in "$IN/tools/logdw/logdw" "$IN/tools/gpu/cltest"; do
+    [ -e "$_b" ] || continue
+    arm64_elf "$_b" || { echo "build-rootfs: key binary is not an ARM64 ELF: $_b" >&2; exit 1; }
+    interp_ok "$_b" || { echo "build-rootfs: key binary interpreter will not run on device: $_b" >&2; exit 1; }
+done
 
 # ufi-tools console (kanoqwq/ufi_tools_openwrt_plugin, GPL-3.0): Web console
 # on :2333 plus the Android-compat plugin runtime, fetched at a pinned
@@ -384,9 +405,14 @@ fi
 # untracked file under plugin/files/ is copied into the image verbatim, so
 # --untracked-files=no missed exactly the files that ship. Only the cargo
 # build output (vroot/target/) is exempt.
-[ -z "$(git -C "$UFI_DIR/plugin" status --porcelain --ignored=matching | grep -vE '^(\?\?|!!) vroot/target/')" ] || {
+# Capture first, rc checked: piped into grep, a failed git status
+# (corrupt checkout) reported grep's rc and passed as clean.
+ufi_status=$(git -C "$UFI_DIR/plugin" status --porcelain --ignored=matching) || {
+    echo "build-rootfs: cannot read ufi-tools plugin status" >&2; exit 1; }
+if printf '%s\n' "$ufi_status" | grep -vE '^(\?\?|!!) vroot/target/' | grep -q .; then
     echo "build-rootfs: ufi-tools plugin checkout has local modifications" >&2
-    git -C "$UFI_DIR/plugin" status --porcelain --ignored=matching >&2; exit 1; }
+    printf '%s\n' "$ufi_status" >&2; exit 1
+fi
 command -v cargo >/dev/null 2>&1 || {
     echo "build-rootfs: cargo not found; ufi-vroot cannot be built" >&2; exit 1; }
 rustup target add aarch64-unknown-linux-musl >/dev/null 2>&1 || true
@@ -484,7 +510,7 @@ docker run --rm --platform linux/arm64 \
   -v "$TOP/boot/module-order.txt":/in/module-order.txt:ro -v "$IN/out/modules":/in/modules:ro \
   "$@" -v "$TOP/openwrt/.out":/out -v "$REGDB":/in/regdb:ro \
   -v "$UFI_DIR":/in/ufi-tools:ro \
-  -e "KREL=$KREL" -e OUT="$OUTBASE" -e "MU300_REV=$MU300_REV" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
+  -e "KREL=$KREL" -e "VMAGIC=$VMAGIC" -e OUT="$OUTBASE" -e "MU300_REV=$MU300_REV" changxing60-$FLAVOUR-base:$VER /bin/sh -eu -c '
 # NOTE: everything down to the closing quote is ONE single-quoted string. An apostrophe anywhere
 # inside -- even in a comment, where the shell would otherwise ignore it -- ends that string early
 # and the outer script stops parsing. That is not hypothetical: exactly that happened to a comment
@@ -681,7 +707,14 @@ for f in wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.i
     rm -f $R/lib/firmware/$f
     cp /in/firmware/$f $R/lib/firmware/$f
 done
+# rm first, like the eleven above: cp through a symlinked
+# regulatory.db in the base/overlay tree writes to its target and
+# ships the link.
+rm -f $R/lib/firmware/regulatory.db $R/lib/firmware/regulatory.db.p7s
 cp /in/regdb/regulatory.db /in/regdb/regulatory.db.p7s $R/lib/firmware/
+for f in regulatory.db regulatory.db.p7s; do
+    test -f $R/lib/firmware/$f && test ! -L $R/lib/firmware/$f && test -s $R/lib/firmware/$f || { echo "build-rootfs: regulatory database missing, empty or not a regular file in image: lib/firmware/$f" >&2; exit 1; }
+done
 # The host side gated these eleven in $IN/firmware; re-gate what actually
 # landed in the image, so a mount or copy that dropped one fails here
 # instead of shipping a /lib/firmware with only regulatory.db in it.
@@ -959,7 +992,7 @@ fi
 # one) shipped a dark panel with every job green. Four come from
 # build-internal-display.sh via /in/display; unisoc-iommu and
 # zte_lcdbl_vsp_vsn come with the boot module set. Non-empty regular
-# files, not symlinks, and each vermagic must equal $KREL: the copy
+# files, not symlinks (ELF/vermagic are the every-.ko gate below): the copy
 # above checked the /in/display set as a whole, never these six in
 # the image, and the two boot-set modules were checked by nobody.
 # The list is read out of display-modules itself (single source, the
@@ -968,13 +1001,9 @@ fi
 disp_mods=$(sed -n "s/^for m in \\(.*\\); do$/\\1/p" $R/opt/changxing60/bin/display-modules)
 [ -n "$disp_mods" ] || { echo "build-rootfs: could not read module list from display-modules" >&2; exit 1; }
 for m in $disp_mods; do
+    # Existence only here: the every-.ko gate below checks ARM64
+    # ET_REL and the whole vermagic string for these six too.
     test -f $M/$m.ko && test -s $M/$m.ko && test ! -L $M/$m.ko || { echo "build-rootfs: display module missing, empty or a symlink in image: lib/modules/$KREL/$m.ko" >&2; exit 1; }
-    # ARM64 ELF, not just a vermagic string: a text file (or an x86_64
-    # .ko) carrying vermagic=$KREL passed the grep below. ELF64
-    # little-endian magic plus e_machine EM_AARCH64 (b7 00 at 18).
-    head -c 20 $M/$m.ko | $R/opt/changxing60/bin/busybox od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{24}b700$" || { echo "build-rootfs: display module $m.ko is not an ARM64 ELF" >&2; exit 1; }
-    drel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" $M/$m.ko | cut -d= -f2 | sort -u)
-    [ "$drel" = "$KREL" ] || { echo "build-rootfs: display module $m.ko vermagic $drel != $KREL" >&2; exit 1; }
 done
 echo "display modules included: $(echo $disp_mods | wc -w) in /lib/modules/$KREL"
 # Audio module list gate: every module changxing60-audio-load loads by name
@@ -990,18 +1019,52 @@ for m in $audio_mods; do
     test ! -L $M/$m.ko || { echo "build-rootfs: audio module is a symlink: $m.ko" >&2; exit 1; }
 done
 echo "audio modules: $(echo $audio_mods | wc -w) in image"
-# Every shipped .ko, not just display/audio lists: ARM64 ET_REL ELF
-# with vermagic equal to $KREL, or insmod fails silently on device.
+# Out-of-tree modules for the experimental mainline kernel
+# (upstream/), copied BEFORE the every-.ko gate so they are gated
+# too: this used to run after it, copying an unchecked set (any
+# arch, mixed vermagic, symlinks) into the image. The directory is
+# the release token of the one whole vermagic string they share.
+MAIN_REL= MAIN_VMAGIC=
+if ls /in/mainline-modules/*.ko >/dev/null 2>&1; then
+    MAIN_VMAGIC=$(grep -aoh "vermagic=[ -~]*" /in/mainline-modules/*.ko | sed "s/^vermagic=//" | sort -u)
+    [ -n "$MAIN_VMAGIC" ] && [ "$(printf "%s\n" "$MAIN_VMAGIC" | wc -l)" -eq 1 ] || { echo "mainline-modules: no single vermagic in /in/mainline-modules/*.ko (got: $MAIN_VMAGIC)" >&2; exit 1; }
+    MAIN_REL=${MAIN_VMAGIC%% *}
+    case $MAIN_REL in ""|[!0-9]*|*[!0-9A-Za-z._+-]*) echo "mainline-modules: bad vermagic release: $MAIN_REL" >&2; exit 1 ;; esac
+    [ "$MAIN_REL" != "$KREL" ] || { echo "mainline-modules: release $MAIN_REL collides with the vendor module set" >&2; exit 1; }
+    test ! -L $R/lib/modules/$MAIN_REL || { echo "mainline-modules: lib/modules/$MAIN_REL is a symlink in image" >&2; exit 1; }
+    mkdir -p $R/lib/modules/$MAIN_REL
+    for ko in /in/mainline-modules/*.ko; do
+        test -f "$ko" && test ! -L "$ko" && test -s "$ko" || { echo "mainline-modules: module missing, empty or a symlink: $ko" >&2; exit 1; }
+        rm -f $R/lib/modules/$MAIN_REL/${ko##*/}
+        cp "$ko" $R/lib/modules/$MAIN_REL/
+    done
+    echo "mainline modules: $(ls /in/mainline-modules/*.ko | wc -l) in /lib/modules/$MAIN_REL"
+fi
+# Every shipped .ko, not just display/audio lists and not just the
+# vendor set: ARM64 ET_REL ELF whose whole vermagic string equals
+# its set, or insmod fails silently on device.
+# Self-check busybox od first: a broken/missing od applet made every
+# module report "not ET_REL", naming the wrong culprit.
+[ "$(printf "\177ELF" | $R/opt/changxing60/bin/busybox od -An -tx1 | tr -d " \n")" = 7f454c46 ] || { echo "build-rootfs: busybox od self-check failed (opt/changxing60/bin/busybox od)" >&2; exit 1; }
+if ls $R/lib/modules/*.ko >/dev/null 2>&1; then
+    echo "build-rootfs: .ko directly under lib/modules/ (no release directory)" >&2; exit 1
+fi
 ko_count=0
-for ko in $M/*.ko; do
+for ko in $R/lib/modules/*/*.ko; do
     test -f "$ko" && test ! -L "$ko" && test -s "$ko" || { echo "build-rootfs: module missing, empty or a symlink: $ko" >&2; exit 1; }
     head -c 20 "$ko" | $R/opt/changxing60/bin/busybox od -An -tx1 | tr -d " \n" | grep -qE "^7f454c460201[0-9a-f]{20}0100b700$" || { echo "build-rootfs: module is not an ARM64 ET_REL ELF: $ko" >&2; exit 1; }
-    krel=$(grep -aoh "vermagic=[0-9][0-9A-Za-z._+-]*" "$ko" | cut -d= -f2 | sort -u)
-    [ "$krel" = "$KREL" ] || { echo "build-rootfs: module vermagic $krel != $KREL: $ko" >&2; exit 1; }
+    rel=${ko%/*}; rel=${rel##*/}
+    case $rel in
+        "$KREL") want=$VMAGIC ;;
+        "$MAIN_REL") want=$MAIN_VMAGIC ;;
+        *) echo "build-rootfs: modules in unexpected lib/modules/$rel (not vendor $KREL or mainline $MAIN_REL): $ko" >&2; exit 1 ;;
+    esac
+    v=$(grep -aoh "vermagic=[ -~]*" "$ko" | sed "s/^vermagic=//" | sort -u)
+    [ "$v" = "$want" ] || { echo "build-rootfs: module vermagic $v != $want: $ko" >&2; exit 1; }
     ko_count=$((ko_count + 1))
 done
 [ "$ko_count" -gt 0 ] || { echo "build-rootfs: no modules in image" >&2; exit 1; }
-echo "modules: $ko_count ARM64 ET_REL, vermagic $KREL"
+echo "modules: $ko_count ARM64 ET_REL, vermagic $VMAGIC"
 # Overlay marker: proves this image actually carries the changxing60
 # overlay (package.sh refuses a rootfs tarball without it, so a vanilla
 # or stale rootfs cannot be packaged as a changxing60 release). Whole
@@ -1077,16 +1140,6 @@ done
 test ! -e $R/usr/lib/lua/luci/i18n/changxing60.zh-cn.lmo || { echo "build-rootfs: changxing60 panel i18n still present" >&2; exit 1; }
 test -x $R/opt/changxing60/bin/changxing60-next-boot || { echo "build-rootfs: changxing60-next-boot missing" >&2; exit 1; }
 test -e $R/usr/share/luci/menu.d/luci-app-ufi-tools.json || { echo "build-rootfs: ufi-tools LuCI entry missing" >&2; exit 1; }
-# out-of-tree modules for the experimental mainline kernel (upstream/). The release is read out of
-# the modules themselves rather than written here: a hardcoded one silently went stale (6.18.52
-# against modules built for 6.18.56), and a mismatched /lib/modules directory means the kernel
-# finds nothing and every module load fails one by one at boot.
-if ls /in/mainline-modules/*.ko >/dev/null 2>&1; then
-    rel=$(grep -aoh "vermagic=[0-9][0-9.]*" /in/mainline-modules/*.ko | head -1 | cut -d= -f2)
-    [ -n "$rel" ] || { echo "mainline-modules: no vermagic in any module" >&2; exit 1; }
-    mkdir -p $R/lib/modules/$rel && cp /in/mainline-modules/*.ko $R/lib/modules/$rel/
-    echo "mainline modules: $(ls /in/mainline-modules/*.ko | wc -l) in /lib/modules/$rel"
-fi
 # OpenClash is installed on the *device* by hand, not built here: luci-app-openclash 0.48.002, the
 # mihomo core, and 34 dependency packages that were pulled from the network at install time. Nothing
 # in this script puts them in. So every rebuild quietly produces a rootfs without the proxy stack, and

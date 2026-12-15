@@ -64,6 +64,11 @@ interp() {
 
 check() {
     local f=$1 rel=${1#"$ROOT"/} i out st
+    # Symlinked scripts are listed too (find below): a dangling link
+    # or a link to a directory has no script to parse, and skipping
+    # it silently is how a broken script shipped unchecked. A link
+    # to a regular file is parsed through the link.
+    if [ -L "$f" ] && [ ! -f "$f" ]; then fail=$((fail + 1)); echo "FAIL symlink to non-file: $rel"; return 0; fi
     if [ ! -r "$f" ]; then fail=$((fail + 1)); echo "FAIL unreadable: $rel"; return 0; fi
     i=$(interp "$f") || return 0
     # Judge the exit code, not just the output: a checker that fails
@@ -111,7 +116,7 @@ check() {
 # EXIT=0 -- a build that looked successful and produced nothing. Parsing cannot see either, so the
 # region is checked directly here. Use double quotes inside it.
 check_embedded() {
-    local f=$ROOT/openwrt/build-rootfs.sh open close bad
+    local f=$ROOT/openwrt/build-rootfs.sh open close bad st
     [ -f "$f" ] || return 0
     # Exact delimiters, exactly once each: the old substring search
     # took the first/last lookalike anywhere (a comment naming the
@@ -125,7 +130,22 @@ check_embedded() {
         echo "       cannot locate the embedded docker script delimiters"
         return
     fi
-    bad=$(awk -v a="$open" -v b="$close" 'NR>a && NR<b' "$f" | grep -c "'")
+    # Region to a temp file, rc checked at each step: piped into
+    # grep -c, a failed awk reported count 0 and passed as clean.
+    local region
+    region=$(mktemp) || { fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"; echo "       mktemp failed"; return; }
+    if ! awk -v a="$open" -v b="$close" 'NR>a && NR<b' "$f" > "$region"; then
+        fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"
+        echo "       cannot extract the embedded docker script"
+        rm -f "$region"; return
+    fi
+    bad=$(grep -c "'" "$region"); st=$?
+    rm -f "$region"
+    if [ "$st" -gt 1 ]; then
+        fail=$((fail + 1)); echo "FAIL openwrt/build-rootfs.sh"
+        echo "       grep failed scanning the embedded docker script"
+        return
+    fi
     if [ "$bad" -eq 0 ]; then
         pass=$((pass + 1))
     else
@@ -156,8 +176,20 @@ check_embedded() {
 # boundary, and require a match for every name used. Comment lines are skipped, so prose that happens
 # to say "the request." does not trip it.
 check_views() {
-    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view f rel req miss g
+    local dir=$ROOT/openwrt/overlay/www/luci-static/resources/view f rel req miss g list
     [ -d "$dir" ] || return 0
+    # find/sort to a temp file, rc checked: in a process substitution
+    # both failures were lost and zero views read as all-pass.
+    list=$(mktemp) || { fail=$((fail + 1)); echo "FAIL views (mktemp)"; return; }
+    if ! find "$dir" -name '*.js' -print > "$list.raw"; then
+        fail=$((fail + 1)); echo "FAIL views (find could not walk $dir)"
+        rm -f "$list" "$list.raw"; return
+    fi
+    if ! LC_ALL=C sort "$list.raw" > "$list"; then
+        fail=$((fail + 1)); echo "FAIL views (sort failed)"
+        rm -f "$list" "$list.raw"; return
+    fi
+    rm -f "$list.raw"
     # E and L are deliberately absent: luci.js defines them as genuine globals.
     local mods="dom ui view rpc baseclass poll request fs uci network session tools firewall"
     while IFS= read -r f; do
@@ -189,7 +221,8 @@ check_views() {
                     | grep -vE '^[0-9]+:[[:space:]]*(//|/\*|\*)' | head -3 | sed "s/^/         /"
             done
         fi
-    done < <(find "$dir" -name '*.js' -print 2>/dev/null | LC_ALL=C sort)
+    done < "$list"
+    rm -f "$list"
 }
 
 # The same pages, actually executed. The check above only knows the module names on its list; this runs
@@ -219,9 +252,19 @@ check_views_runtime() {
     # One list, counted and run: the old count walked the whole tree
     # while the node glob reached only view/*/*.js, so a view at the
     # top level (or deeper) was credited as passed without running.
-    local files=()
-    while IFS= read -r -d '' f; do files+=("${f#"$ROOT"/}"); done \
-        < <(find "$dir" -name '*.js' -print0 2>/dev/null | LC_ALL=C sort -z)
+    local files=() list
+    list=$(mktemp) || { fail=$((fail + 1)); echo "FAIL views runtime (mktemp)"; return; }
+    if ! find "$dir" -name '*.js' -print0 > "$list.raw"; then
+        fail=$((fail + 1)); echo "FAIL views runtime (find could not walk $dir)"
+        rm -f "$list" "$list.raw"; return
+    fi
+    if ! LC_ALL=C sort -z "$list.raw" > "$list"; then
+        fail=$((fail + 1)); echo "FAIL views runtime (sort failed)"
+        rm -f "$list" "$list.raw"; return
+    fi
+    rm -f "$list.raw"
+    while IFS= read -r -d '' f; do files+=("${f#"$ROOT"/}"); done < "$list"
+    rm -f "$list"
     nfiles=${#files[@]}
     [ "$nfiles" -gt 0 ] || return 0
     out=$(cd "$ROOT" && node tools/luci-view-check.js "${files[@]}" 2>&1)
@@ -359,7 +402,8 @@ PYEOF
 # Everything that could plausibly be a script. git ls-files would miss the working-tree rename that is
 # in flight (the whole point is to check what is on disk, not what is committed), so this walks the
 # tree -- minus the heavy or foreign parts.
-list_tmp=$(mktemp)
+list_tmp=$(mktemp) || { echo "FAIL: mktemp failed"; exit 1; }
+trap 'rm -f "$list_tmp" "$list_tmp.raw"' EXIT
 if ! find "$ROOT" \
     -path "$ROOT/.git" -prune -o \
     -path "$ROOT/out" -prune -o \
@@ -369,10 +413,11 @@ if ! find "$ROOT" \
     -path '*/__pycache__' -prune -o \
     -path '*/node_modules' -prune -o \
     -path "$ROOT/openwrt/overlay/www" -prune -o \
-    -type f -print > "$list_tmp.raw"; then
+    \( -type f -o -type l \) -print > "$list_tmp.raw"; then
     echo "FAIL: find could not walk $ROOT"; exit 1
 fi
-LC_ALL=C sort "$list_tmp.raw" > "$list_tmp"; rm -f "$list_tmp.raw"
+LC_ALL=C sort "$list_tmp.raw" > "$list_tmp" || { echo "FAIL: sort failed"; exit 1; }
+rm -f "$list_tmp.raw"
 while IFS= read -r f; do
     check "$f"
 done < "$list_tmp"

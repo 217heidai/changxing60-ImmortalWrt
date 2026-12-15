@@ -55,7 +55,10 @@ done
 # but only when sprd-drm actually loaded. Waiting the full 10 s when
 # it is missing/failed (all-fail included) just delays the failure
 # report; card0 cannot appear without the driver.
-if [ -n "$drm_loaded" ]; then
+# Built-in sprd-drm (=y) is in neither /proc/modules nor insmod's
+# reach: card0 may still be probing, so wait when the driver dir
+# exists even though drm_loaded is empty.
+if [ -n "$drm_loaded" ] || [ -d /sys/bus/platform/drivers/sprd-drm ]; then
     for n in $(seq 1 10); do [ -e /dev/dri/card0 ] && break; sleep 1; done
 fi
 if [ -e /dev/dri/card0 ]; then

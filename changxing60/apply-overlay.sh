@@ -39,7 +39,7 @@ new_list=$(mktemp)
 # Signal traps must exit: a handler that only cleans up lets the script
 # resume after SIGTERM/SIGINT and keep copying into a tree the caller
 # believes is stopped. The EXIT trap then does the cleanup once.
-trap 'rm -f "$new_list" "$new_list.raw" "$MANIFEST.part.$$"' EXIT
+trap 'rm -f "$new_list" "$new_list.raw" "$new_list.sorted" "$MANIFEST.part.$$"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -48,21 +48,38 @@ trap 'exit 129' HUP
 # a partial manifest, and the next run would delete the missing paths.
 (cd "$OVL/overlay" && find . \( -type f -o -type l \) -print) > "$new_list.raw" || {
   echo "OVERLAY LIST FAILED: cannot walk $OVL/overlay" >&2; exit 1; }
-sed 's|^\./||' "$new_list.raw" | LC_ALL=C sort > "$new_list"
-rm -f "$new_list.raw"
+# sort/sed rc checked separately: piped, a failed sort recorded a
+# truncated manifest and the next run deleted the missing paths.
+LC_ALL=C sort "$new_list.raw" > "$new_list.sorted" || {
+  echo "OVERLAY LIST FAILED: cannot sort overlay file list" >&2; exit 1; }
+sed 's|^\./||' "$new_list.sorted" > "$new_list" || {
+  echo "OVERLAY LIST FAILED: cannot strip overlay file list" >&2; exit 1; }
+rm -f "$new_list.raw" "$new_list.sorted"
 # One path per line: whitespace/glob names cannot be represented safely.
 if grep -q '[[:space:]*?[]' "$new_list"; then
   echo "OVERLAY LIST REJECTED: overlay path with whitespace or glob character:" >&2
   grep '[[:space:]*?[]' "$new_list" >&2; exit 1
 fi
+# Reserved root names: an overlay copy of the lock/manifest would
+# unlink the held lock (cp --remove-destination) or overwrite the
+# manifest just written. A root #-name is unrepresentable in the
+# manifest (read back as a comment, so cleanup would skip it).
+if grep -qE '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..*)?|#)' "$new_list"; then
+  echo "OVERLAY LIST REJECTED: reserved or #-leading root name:" >&2
+  grep -E '^(\.changxing60-overlay\.lock|\.changxing60-overlay-files(\.part\..*)?|#)' "$new_list" >&2; exit 1
+fi
 if [ -f "$MANIFEST" ]; then
+  # Two passes: validate every entry before deleting any. One pass
+  # deleted the entries above a bad one, then died -- a half-cleaned
+  # tree the next run could not tell from a finished cleanup.
+  for pass in 1 2; do
   while IFS= read -r f || [ -n "$f" ]; do
-    case "$f" in ''|'#'*) continue ;; esac
+    case "$f" in '' ) continue ;; esac
     case "$f" in
-      /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|*[[:space:]]*|*[*?]*|*'['*)
+      /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|*[[:space:]]*|*[*?]*|*'['*|'#'*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
         echo "OVERLAY MANIFEST REJECTED: $f" >&2; exit 1 ;;
     esac
-    grep -qxF "$f" "$new_list" && continue
+    grep -qxF -- "$f" "$new_list" && continue
     # A symlinked intermediate component would redirect the cleanup
     # outside the work tree (same guard as the delete list below).
     p= rest=$f
@@ -74,6 +91,7 @@ if [ -f "$MANIFEST" ]; then
         exit 1
       fi
     done
+    [ "$pass" -eq 2 ] || continue
     if git -C "$WORK" ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
       git -C "$WORK" checkout HEAD -- "$f"
       echo "overlay removed, restored upstream: $f"
@@ -88,6 +106,7 @@ if [ -f "$MANIFEST" ]; then
       d=$(dirname "$d")
     done
   done < "$MANIFEST"
+  done
 fi
 # Manifest lands (atomically) BEFORE the copy: killed mid-copy, the
 # next run still knows the full overlay set and simply re-copies;
@@ -150,8 +169,8 @@ done
 while IFS= read -r f || [ -n "$f" ]; do
   case "$f" in ''|'#'*) continue ;; esac
   case "$f" in
-    /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*)
-      echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree)" >&2
+    /*|.|..|../*|*/..|*/../*|.git|.git/*|*/.git|*/.git/*|.changxing60-overlay.lock|.changxing60-overlay-files|.changxing60-overlay-files.part.*)
+      echo "DELETE-LIST REJECTED: $f (must stay inside the mu300 tree, not a reserved name)" >&2
       exit 1 ;;
     # Whitespace (incl. a CRLF carriage return) or a glob character makes
     # the entry name a path that does not exist: rm -rf silently deletes

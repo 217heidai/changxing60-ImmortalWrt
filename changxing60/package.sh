@@ -140,18 +140,28 @@ case "$ROOTFS_SIZE" in *[KMG][0-9]*|*[KMG][KMG]*|0|0[KMG]|00*) die "bad --rootfs
 # from a killed run are dropped under the lock, where no live run
 # can own them. The new stamp is written last, after validation.
 lock_outdir() {
-    case "$OUT" in /|//|.|..|"$HOME"|"$HOME"/)
+    # Canonicalise before judging: --out as a symlink (or ./, ../, a
+    # symlinked parent) to / or $HOME bypassed the old string match
+    # and the cleanup below then deleted package-named files there.
+    [ ! -L "$OUT" ] || die "refusing --out $OUT (symlink)"
+    mkdir -p "$OUT" || die "cannot create output directory: $OUT"
+    OUT=$(cd "$OUT" && pwd -P) || die "cannot resolve output directory: $OUT"
+    _home=$(cd "$HOME" 2>/dev/null && pwd -P) || _home=$HOME
+    case "$OUT" in /|"$_home")
         die "refusing --out $OUT (cleanup would run in a system/home directory)";; esac
     PKGNAME="changxing60-$VERSION"
     OUTDIR="$OUT/$VERSION"
-    mkdir -p "$OUT" || die "cannot create output directory: $OUT"
+    [ ! -L "$OUTDIR" ] || die "refusing output directory $OUTDIR (symlink)"
     command -v flock >/dev/null 2>&1 || die "missing host tool: flock"
     # Lock the whole --out, not just this version: the cleanup below
     # removes old packages of every version, which a concurrent run
-    # for another version would be rewriting.
+    # for another version would be rewriting. A symlinked lock file
+    # would truncate its target before flock ever runs.
+    [ ! -L "$OUT/.package.lock" ] || die "refusing lock file $OUT/.package.lock (symlink)"
     exec 9>"$OUT/.package.lock"
     flock -n 9 || die "another package.sh run holds $OUT"
     mkdir -p "$OUTDIR" || die "cannot create output directory: $OUTDIR"
+    [ ! -L "$OUTDIR" ] || die "refusing output directory $OUTDIR (symlink)"
     # Old packages of OTHER versions too: deleting only this version
     # left a previous release zip in --out for a glob upload (or a
     # human) to pick up as this run's output. Only the known package
@@ -241,7 +251,8 @@ check_static "$BUSYBOX"
 # PT_INTERP whitelist: a dynamic glibc ARM64 tool passes the arch gate
 # and fails on the musl device. Static (no INTERP) or musl/bionic only.
 check_interp() {
-    interp=$(readelf -l "$1" 2>/dev/null | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+    prog=$(readelf -l "$1" 2>/dev/null) || die "readelf failed on $1"
+    interp=$(printf '%s\n' "$prog" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
     case "$interp" in ''|/lib/ld-musl-aarch64.so.1|/system/bin/linker64) ;;
         *) die "interpreter $interp will not run on the device: $1";; esac
 }
@@ -249,10 +260,17 @@ need_dir "$DUMPS"
 need_file "$DUMPS/boot_a.img"
 need_file "$DUMPS/misc-head.bin"
 need_file "$PROFILE"
-python3 - "$PROFILE" <<'PYEOF' || die "invalid device profile (need profile + non-empty android_models): $PROFILE"
-import json, sys
+# Full profile validation here, not only at staging time below: the
+# weak check let a bad profile (or another device's) through the
+# rootfs extraction and boot build before failing.
+python3 - "$PROFILE" <<'PYEOF' || die "invalid device profile (need profile=changxing60 + non-empty android_models): $PROFILE"
+import json, re, sys
 src = json.load(open(sys.argv[1]))
-assert src.get('profile') and isinstance(src.get('android_models'), list) and src['android_models']
+profile, models = src.get('profile'), src.get('android_models', [])
+assert isinstance(profile, str) and re.fullmatch(r'[A-Za-z0-9_-]+', profile)
+assert profile == 'changxing60'
+assert isinstance(models, list) and models
+assert all(isinstance(m, str) and m.strip() for m in models)
 PYEOF
 need_dir "$INSTALLER_BUNDLE"
 BOOT_BUILD="$MU300_TREE/boot/build-boot-image.py"
@@ -281,9 +299,22 @@ n_ko=$(find "$MODULES" -maxdepth 1 -name '*.ko' | wc -l)
 # an otherwise arm64 set is exactly what a sample misses.
 [ "$(od -An -tx1 -j 56 -N 4 "$KERNEL" 2>/dev/null | tr -d ' \n')" = 41524d64 ] ||
     die "kernel is not an ARM64 Image (no ARMd magic at offset 56): $KERNEL"
+# Full vermagic string, not just the release token: modules built
+# with different config flags (SMP/preempt/modversions) share the
+# release but insmod rejects them. Every boot-set module must carry
+# exactly the same whole string, and be ET_REL (check_arm64 alone
+# passes an ET_DYN/ET_EXEC ARM64 file renamed .ko).
+VMAGIC=$(grep -aoh 'vermagic=[ -~]*' "$MODULES"/*.ko | sort -u) || die "cannot read vermagic in --modules $MODULES"
+[ -n "$VMAGIC" ] && [ "$(printf '%s\n' "$VMAGIC" | wc -l)" -eq 1 ] ||
+    die "no single vermagic in --modules $MODULES (got: $VMAGIC)"
 for ko in "$MODULES"/*.ko; do
     [ -f "$ko" ] && [ ! -L "$ko" ] || die "module is not a regular file: $ko"
     check_arm64 "$ko"
+    head -c 20 "$ko" | od -An -tx1 | tr -d ' \n' |
+        grep -qE '^7f454c460201[0-9a-f]{20}0100b700$' ||
+        die "module is not an ARM64 ET_REL ELF: $ko"
+    v=$(grep -aoh 'vermagic=[ -~]*' "$ko") || die "module has no vermagic: $ko"
+    [ "$v" = "$VMAGIC" ] || die "module vermagic $v != $VMAGIC: $ko"
 done
 
 # Root (or sudo) is needed: mke2fs -d populates the image from the rootfs
@@ -352,7 +383,7 @@ keys=$(find "$ROOT" -name authorized_keys) || die "authorized_keys scan of extra
 # and fails on the device. lib/firmware is exempt from the ELF scan:
 # coprocessor blobs there are not executed by the CPU.
 python3 - "$ROOT" <<'PYEOF'
-import os, re, sys
+import os, re, struct, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 def no_link_components(rel):
@@ -384,7 +415,12 @@ if b'sysupgrade is disabled on the changxing60' not in wrap.read_bytes():
     sys.exit('rootfs sbin/sysupgrade is not the changxing60 wrapper')
 if not os.access(root / 'sbin/sysupgrade.openwrt', os.X_OK):
     sys.exit('rootfs sbin/sysupgrade.openwrt missing or not executable')
-bad, checked = [], 0
+for name in ('regulatory.db', 'regulatory.db.p7s'):
+    no_link_components('lib/firmware/' + name)
+    p = root / 'lib/firmware' / name
+    if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
+        sys.exit('rootfs regulatory database missing, empty or a symlink: lib/firmware/' + name)
+bad, bad_interp, checked = [], [], 0
 for dirpath, dirnames, filenames in os.walk(root):
     rel = Path(dirpath).relative_to(root)
     if rel.parts[:2] == ('lib', 'firmware'):
@@ -401,8 +437,31 @@ for dirpath, dirnames, filenames in os.walk(root):
         checked += 1
         if len(head) < 20 or head[4] != 2 or head[5] != 1 or head[18:20] != b'\xb7\x00' or head[16:18] not in (b'\x01\x00', b'\x02\x00', b'\x03\x00'):
             bad.append(str(p.relative_to(root)))
-        elif p.suffix == '.ko' and head[16:18] != b'\x01\x00':
+            continue
+        if p.suffix == '.ko' and head[16:18] != b'\x01\x00':
             bad.append(str(p.relative_to(root)) + ' (.ko not ET_REL)')
+            continue
+        # PT_INTERP whitelist over EVERY ELF in the tree (logdw,
+        # cltest, overlay tools included), not just the named key
+        # binaries: a glibc dynamic binary anywhere passes the arch
+        # check and fails exec on the musl device.
+        if head[16:18] == b'\x01\x00':
+            continue
+        data = p.read_bytes()
+        try:
+            phoff, = struct.unpack_from('<Q', data, 32)
+            phentsize, phnum = struct.unpack_from('<HH', data, 54)
+            for i in range(phnum):
+                off = phoff + i * phentsize
+                p_type, = struct.unpack_from('<I', data, off)
+                if p_type == 3:
+                    p_offset, = struct.unpack_from('<Q', data, off + 8)
+                    p_filesz, = struct.unpack_from('<Q', data, off + 32)
+                    interp = data[p_offset:p_offset + p_filesz].rstrip(b'\0').decode()
+                    if interp not in ('/lib/ld-musl-aarch64.so.1', '/system/bin/linker64'):
+                        bad_interp.append(str(p.relative_to(root)) + ' (' + interp + ')')
+        except Exception:
+            bad.append(str(p.relative_to(root)) + ' (unparseable program headers)')
 kos = list((root / 'lib/modules').glob('*/*.ko'))
 if any(p.is_symlink() for p in kos):
     sys.exit('rootfs lib/modules contains a symlinked .ko')
@@ -410,9 +469,26 @@ if not kos:
     sys.exit('rootfs has no lib/modules/*/*.ko modules')
 if bad:
     sys.exit('rootfs ELF files that are not ARM64: ' + ', '.join(bad[:10]))
+if bad_interp:
+    sys.exit('rootfs ELF files with a non-musl/bionic interpreter: ' + ', '.join(bad_interp[:10]))
+# Whole vermagic per module directory (vendor and mainline sets):
+# one string per directory, and its release token names the directory.
+by_dir = {}
+for p in kos:
+    found = set(re.findall(rb'vermagic=([ -~]+)', p.read_bytes()))
+    if len(found) != 1:
+        sys.exit('rootfs module without exactly one vermagic: ' + str(p.relative_to(root)))
+    by_dir.setdefault(p.parent.name, set()).update(found)
+for dirname, magics in by_dir.items():
+    if len(magics) != 1:
+        sys.exit('rootfs lib/modules/%s mixes vermagic strings: %s' % (dirname, magics))
+    if next(iter(magics)).split()[0].decode() != dirname:
+        sys.exit('rootfs lib/modules/%s vermagic release does not name the directory' % dirname)
 print('rootfs gates: firmware 11/11, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
 PYEOF
-[ ! -L "$ROOT/usr" ] && [ ! -L "$ROOT/usr/libexec" ] || die "rootfs usr/libexec is a symlink"
+# usr/bin too: the flock rm/cp below writes through a symlinked
+# usr/bin onto the build host.
+[ ! -L "$ROOT/usr" ] && [ ! -L "$ROOT/usr/libexec" ] && [ ! -L "$ROOT/usr/bin" ] || die "rootfs usr/libexec or usr/bin is a symlink"
 mkdir -p "$ROOT/usr/libexec"
 check_arm64 "$INSTALLER_BUNDLE/e5-ufs-id"
 check_interp "$INSTALLER_BUNDLE/e5-ufs-id"

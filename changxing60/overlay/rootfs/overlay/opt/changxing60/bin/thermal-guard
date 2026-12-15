@@ -12,6 +12,17 @@ CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
 # there anyway), or a restarted guard never raises a cap it set
 # before dying and the policy stays capped until reboot.
 STATE_DIR=${CHANGXING60_THERMAL_STATE:-/run/changxing60-thermal-guard}
+# Thresholds must be plain integers in order, else every comparison
+# errors and the guard silently never acts.
+for _v in "$HOT" "$COOL" "$CRIT"; do
+    case $_v in ''|*[!0-9]*) HOT=85000; COOL=75000; CRIT=105000; break ;; esac
+done
+if ! [ "$COOL" -lt "$HOT" ] || ! [ "$HOT" -lt "$CRIT" ]; then
+    HOT=85000; COOL=75000; CRIT=105000
+fi
+# Singleton: a manual run beside the procd one double-caps.
+exec 9>>/run/changxing60-thermal-guard.lock
+flock -n 9 || exit 0
 
 zone_type() { cat "$1/type" 2>/dev/null; }
 is_cpu_zone() {
@@ -60,7 +71,7 @@ hottest() {
                 esac
             fi
             read -r t < "$z/temp" 2>/dev/null || continue
-            case $t in ''|*[!0-9-]*) continue ;; esac
+            case ${t#-} in ''|*[!0-9]*) continue ;; esac
             [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
         done
         [ -n "$max" ] && { echo "$max"; return 0; }
@@ -86,7 +97,9 @@ step() {
         # an unbounded ceil would walk past it. ceil=$ours can only
         # raise back to the cap we already set, never above it.
         if [ -n "$ours" ]; then
-            case $ceil in ''|*[!0-9]*) ceil=$ours ;; esac
+            case $ceil in ''|*[!0-9]*)
+                logger -t thermal-guard "corrupt ceil in $STATE_DIR/$name; cap pinned at $ours until reboot"
+                ceil=$ours ;; esac
             [ "$ceil" -ge "$ours" ] || ceil=$ours
         fi
         if [ -z "$ours" ]; then

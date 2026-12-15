@@ -58,6 +58,12 @@ BDADDR=
 # must not override a valid line above it either.
 # Split on newlines only (internal spaces stay in the value and fail
 # validation); -f so a value like * is not glob-expanded.
+if [ -e "$CONF" ] && [ ! -r "$CONF" ]; then
+    echo "bluetooth-start: $CONF exists but is not readable; ignoring configured BDADDR" >&2
+fi
+if [ -e "$STATE" ] && [ ! -f "$STATE" ]; then
+    echo "bluetooth-start: $STATE is not a regular file" >&2; exit 1
+fi
 set -f
 _old_ifs=$IFS; IFS='
 '
