@@ -107,6 +107,9 @@ boot() {
 		logger -t changxing60-hw "net-split failed (rc=$?) -- the hotspot may have no firewall zone and no client will get an address"
 }
 
+# Backgrounded: a wedged vendor-module/wifi load here must not stall the
+# init queue before netifd (S20) -- run #85 trial timed out with LAN
+# config correct but nothing listening, and no bootdiag evidence.
 start() {
-	boot
+	( boot ) &
 }

@@ -1,7 +1,7 @@
 #!/bin/sh /etc/rc.common
 # Load the Unisoc ASoC / AGDSP audio driver set, so that card 0 (sprdphone-sc2730) exists at all.
 #
-# START=20: after init.d/changxing60-hw (S12), which fixes the Wi-Fi MAC and the other per-boot
+# START=25: after init.d/changxing60-hw (S12), which fixes the Wi-Fi MAC and the other per-boot
 # hardware bits, and before init.d/changxing60-voiced (S21), which is what will drive call audio
 # once its voice-audio half exists. Nothing else in the boot depends on the sound card, so this is
 # not on the critical path: a module that will not load is logged and the boot carries on.
@@ -14,7 +14,7 @@
 # The set is 27 modules and the whole story is in the loader and in docs/changxing60/telephony.md.
 # If it fails, /root/audio-load.log says where it stopped; the console will not, because the
 # console is pinned to ERR and above and a module that will not load is not a kernel error.
-START=20
+START=25
 STOP=20
 
 start() {
