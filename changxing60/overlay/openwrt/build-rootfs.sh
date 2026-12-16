@@ -371,7 +371,7 @@ REGDB=$(mktemp -d)
 docker run --rm --platform linux/arm64 -v "$REGDB":/o -e "REGDB_VER=$REGDB_VER" ubuntu:26.04 sh -c \
   'apt-get update -qq >/dev/null && cd /tmp && apt-get download -qq "wireless-regdb=$REGDB_VER" >/dev/null &&
    dpkg-deb -x wireless-regdb_*.deb /tmp/regdb &&
-   cp /tmp/regdb/usr/lib/firmware/regulatory.db /tmp/regdb/usr/lib/firmware/regulatory.db.p7s /o/' || {
+   cp /tmp/regdb/lib/firmware/regulatory.db /tmp/regdb/lib/firmware/regulatory.db.p7s /o/' || {
     echo "build-rootfs: cannot fetch pinned wireless-regdb $REGDB_VER from ubuntu:26.04" >&2; exit 1; }
 for _pair in "regulatory.db $REGDB_DB_SHA256" "regulatory.db.p7s $REGDB_P7S_SHA256"; do
     set -- $_pair
