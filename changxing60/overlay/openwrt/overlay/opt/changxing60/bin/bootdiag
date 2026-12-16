@@ -84,14 +84,14 @@ dump() {
 	echo "--- udc"; ls /sys/class/udc 2>&1
 	echo "--- phys"; ls /sys/class/phy 2>&1 | tr '\n' ' '; echo
 	echo "--- dummyphy"; for d in /sys/bus/platform/devices/*dummyphy*; do echo "$d -> $(readlink -f "$d/driver" 2>/dev/null)"; done 2>&1
-	echo "--- deferred"; cat /sys/kernel/debug/devices_deferred 2>&1
+	echo "--- deferred"; timeout 3 cat /sys/kernel/debug/devices_deferred 2>&1
 	echo "--- usb gadget"; cat $G/UDC 2>&1; ls $G 2>&1 | tr '\n' ' '; echo
 	echo "--- net"; ip -br addr 2>&1; ip route 2>&1
 	echo "--- wifi"; timeout 5 iw dev 2>&1 | head -30
 	echo "--- wireless status"; timeout 5 ubus call network.wireless status 2>&1 | head -60
 	echo "--- wifi iface"; timeout 5 ubus list 2>/dev/null | grep -i 'wifi\|hostapd\|wireless' | tr '\n' ' '; echo
 	echo "--- wan"; timeout 5 ubus call network.interface.wan status 2>&1 | head -40
-	echo "--- sipa"; cat /sys/kernel/debug/sipa/rm_res 2>&1 | head -20; cat /tmp/changxing60-wan-health 2>&1
+	echo "--- sipa"; timeout 3 cat /sys/kernel/debug/sipa/rm_res 2>&1 | head -20; cat /tmp/changxing60-wan-health 2>&1
 	# The one line that says *why* the previous boot ended, written by whoever called reboot (see the
 	# note() in mobile-data / hotspot-watch). It lives on the ext4, so it survives the reboot that the
 	# volatile logger ring does not.
@@ -125,6 +125,9 @@ u=$(up)
 # that is ~80 MB a day of a rootfs nobody is watching. Keep the newest MAXKEEP instead: a boot's
 # dumps then survive the next boot by ~20 minutes, which is what makes "what happened at the end of
 # the previous boot" answerable.
+# USB repair before evidence: run #89 hung mid-dump and never reached
+# the usb_recover that used to sit after it.
+[ "$u" -lt "$MAXUPTIME" ] && usb_recover
 n=$(cat /tmp/bootdiag.dumps 2>/dev/null || echo 0)
 case "$n" in ''|*[!0-9]*) n=0 ;; esac
 if [ "$u" -lt "$MAXUPTIME" ] && [ "$n" -lt "$MAXDUMPS" ]; then
@@ -139,9 +142,6 @@ fi
 # tmp files from killed runs go too.
 rm -f $D/.tmp.* 2>/dev/null
 ls -t $D/*.log 2>/dev/null | tail -n +$((MAXKEEP + 1)) | while read -r f; do rm -f "$f"; done
-
-# USB: worth retrying for a while after boot, then stop touching the hardware
-[ "$u" -lt "$MAXUPTIME" ] && usb_recover
 
 # Adaptation bisect: runs only while /etc/changxing60/vendor-bisect exists (a flag file dropped in by
 # hand for one run), once per boot, in the background against the ext4 so that a kernel that dies

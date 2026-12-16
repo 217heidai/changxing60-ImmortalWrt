@@ -203,31 +203,32 @@ for cand in ncm rndis ecm; do
     mkdir "$g/functions/$cand.usb0" 2>/dev/null && { netfn=$cand; break; }
 done
 echo 0x0525 > "$g/idVendor"
-# Identity byte-identical to e5-linux's proven NCM+ACM gadget (0525:a4a1,
-# serial E5LINUX): Windows caches the bound driver per VID/PID/serial, and
-# run #87's a4a3/CHANGXING60LINUX identity enumerated on the install host
-# as a driverless CDC device, so the installer never got a network
-# interface. Reusing e5's identity reuses the driver instance that host
-# already bound for e5. Do not "brand" these strings.
-echo 0xa4a1 > "$g/idProduct"
+# changxing60 identity (0525:a4a3, serial CHANGXING60LINUX). Runs
+# #88/#89 briefly borrowed e5-linux's identity while chasing the
+# Windows driverless-CDC failure; the actual fix was the MS OS
+# WINNCM descriptor below (#89 bound UsbNcm on the install host),
+# which matches by compatible_id, not VID/PID/serial -- so the
+# device carries its own name again.
+echo 0xa4a3 > "$g/idProduct"
 echo 0x0200 > "$g/bcdUSB"
-# bcdDevice bumped past e5's default 0x0100: Windows caches "no MS OS
-# descriptor" per VID/PID/revision (UsbFlags vvvvpppprrrr) and may never
-# re-query a revision it already saw without one (#88 enumerated as an
-# unknown CDC NCM device). A new revision forces a fresh OS-desc query.
-echo 0x0101 > "$g/bcdDevice"
+# bcdDevice bumped on every identity/descriptor change: Windows caches
+# "no MS OS descriptor" per VID/PID/revision (UsbFlags vvvvpppprrrr)
+# and may never re-query a revision it already saw without one. The
+# install host saw a4a3/0x0100 without WINNCM (#87) and a4a1/0x0101
+# with it (#89); 0x0102 forces a fresh OS-desc query for a4a3.
+echo 0x0102 > "$g/bcdDevice"
 # Misc/IAD device class so Windows' usbccgp splits the composite by IAD.
 echo 0xef > "$g/bDeviceClass"
 echo 0x02 > "$g/bDeviceSubClass"
 echo 0x01 > "$g/bDeviceProtocol"
-echo E5LINUX > "$g/strings/0x409/serialnumber"
-echo Unisoc > "$g/strings/0x409/manufacturer"
-echo "E5 Linux USB Ethernet" > "$g/strings/0x409/product"
+echo CHANGXING60LINUX > "$g/strings/0x409/serialnumber"
+echo ZTE > "$g/strings/0x409/manufacturer"
+echo "Changxing60 Linux USB Ethernet" > "$g/strings/0x409/product"
 echo "Linux NCM + ACM console" > "$g/configs/c.1/strings/0x409/configuration"
 echo 250 > "$g/configs/c.1/MaxPower"
 if [ -n "$netfn" ]; then
-    echo 02:50:00:00:e5:01 > "$g/functions/$netfn.usb0/dev_addr"
-    echo 02:50:00:00:e5:02 > "$g/functions/$netfn.usb0/host_addr"
+    echo 02:50:00:00:60:01 > "$g/functions/$netfn.usb0/dev_addr"
+    echo 02:50:00:00:60:02 > "$g/functions/$netfn.usb0/host_addr"
     ln -s "$g/functions/$netfn.usb0" "$g/configs/c.1/f1"
 fi
 # E21: Windows binds rndismp ONLY via the MS OS 1.0 extended compat ID "RNDIS" —
