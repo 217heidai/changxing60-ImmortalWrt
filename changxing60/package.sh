@@ -339,7 +339,8 @@ for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
     storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh \
     part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
-    device-flash-boot.sh e5-ufs-id sprd-bt-config.py vbc-profile.py; do
+    device-flash-boot.sh e5-ufs-id sprd-bt-config.py vbc-profile.py \
+    adb.exe AdbWinApi.dll AdbWinUsbApi.dll adb-macos adb-linux; do
     need_nonempty "$INSTALLER_BUNDLE/$f"
 done
 
@@ -997,6 +998,16 @@ for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh
     device-flash-boot.sh e5-ufs-id; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/files/$f"; chmod 755 "$STAGE/files/$f"
 done
+# Host adb for the GUI backend (transport.py looks in tools/, then PATH;
+# a package without it dies with 'ADB is missing from tools' on any host
+# with no adb installed). Pinned platform-tools, staged by CI.
+mkdir -p "$STAGE/tools/macos"
+cp "$INSTALLER_BUNDLE/adb.exe" "$STAGE/tools/adb.exe"
+cp "$INSTALLER_BUNDLE/AdbWinApi.dll" "$STAGE/tools/AdbWinApi.dll"
+cp "$INSTALLER_BUNDLE/AdbWinUsbApi.dll" "$STAGE/tools/AdbWinUsbApi.dll"
+cp "$INSTALLER_BUNDLE/adb-macos" "$STAGE/tools/macos/adb"
+cp "$INSTALLER_BUNDLE/adb-linux" "$STAGE/tools/adb"
+chmod 755 "$STAGE/tools/adb.exe" "$STAGE/tools/macos/adb" "$STAGE/tools/adb"
 cp "$INSTALLER_BUNDLE/sprd-bt-config.py" "$STAGE/scripts/tools/sprd-bt-config.py"
 chmod 755 "$STAGE/scripts/tools/sprd-bt-config.py"
 mkdir -p "$STAGE/scripts/tools/vbc-profile"
@@ -1095,7 +1106,8 @@ for f in "$STAGE/OpenWrt-Installer.py" "$STAGE/files/busybox" \
     "$STAGE/scripts/installer/gpt-api.py" \
     "$STAGE/scripts/tools/e5-update.py" \
     "$STAGE/scripts/tools/sprd-bt-config.py" \
-    "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"; do
+    "$STAGE/scripts/tools/vbc-profile/vbc-profile.py" \
+    "$STAGE/tools/adb.exe" "$STAGE/tools/macos/adb" "$STAGE/tools/adb"; do
     [ -f "$f" ] && [ -x "$f" ] || die "not an executable file in package staging: $f"
 done
 
@@ -1146,7 +1158,9 @@ with zipfile.ZipFile(archive) as z:
                 'files/boot.img', 'files/openwrt.ext4.gz',
                 'files/ext4-tools.tar', 'files/install-lock-tools.tar',
                 'files/e5-ufs-id', 'files/android-bootchain.sh',
-                'files/nv-persistence.py', 'OpenWrt-Installer.py'):
+                'files/nv-persistence.py', 'OpenWrt-Installer.py',
+                'tools/adb.exe', 'tools/AdbWinApi.dll', 'tools/AdbWinUsbApi.dll',
+                'tools/macos/adb', 'tools/adb'):
         assert req in names, 'missing in zip: ' + req
     sums = {}
     for line in z.read('files/SHA256SUMS').decode().splitlines():
@@ -1178,6 +1192,7 @@ with zipfile.ZipFile(archive) as z:
             continue
         assert infos[name].file_size > 0, 'empty file in zip: ' + name
         if (name == 'OpenWrt-Installer.py' or name.startswith('scripts/')
+                or name in ('tools/adb.exe', 'tools/macos/adb', 'tools/adb')
                 or name in ('files/busybox', 'files/e5-ufs-id')
                 or (name.startswith('files/') and name.endswith(('.sh', '.py')))):
             mode = infos[name].external_attr >> 16
