@@ -17,7 +17,7 @@
 START=25
 STOP=20
 
-start() {
+start_real() {
 	[ -x /opt/changxing60/bin/changxing60-audio-load ] || {
 		logger -t changxing60-audio "no loader at /opt/changxing60/bin/changxing60-audio-load"
 		return 0
@@ -52,4 +52,9 @@ stop() {
 	# without taking the whole ASoC core with it, and on this board a partially unloaded audio
 	# stack is worse than a loaded one. Nothing calls this.
 	return 0
+}
+
+# Backgrounded: 27-module load must not stall the init queue.
+start() {
+	( start_real ) &
 }
