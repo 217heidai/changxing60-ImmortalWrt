@@ -19,6 +19,11 @@
 START=00
 
 start() {
+	# Evidence + management self-heal from S00, before anything that can
+	# wedge the queue (runs #84-#87 wedged between S10 and S13; see
+	# bootdiag-loop). Backgrounded and flock-singleton; S13 procd is the
+	# backup spawn.
+	( /opt/changxing60/bin/bootdiag-loop >/dev/null 2>&1 ) &
 	# /run is a tmpfs the initramfs fills before switch_root, so rcS is the first chance to rename it.
 	if [ -d /run/mu300 ] && [ ! -e /run/changxing60 ]; then
 		mv /run/mu300 /run/changxing60

@@ -1172,7 +1172,7 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/power-policy opt/changxing60/bin/quiet-console \
          opt/changxing60/bin/regdb-load opt/changxing60/bin/wifi-mac \
          opt/changxing60/bin/wifi-start opt/changxing60/bin/zram-start \
-         opt/changxing60/bin/bootdiag \
+         opt/changxing60/bin/bootdiag opt/changxing60/bin/bootdiag-loop \
          opt/changxing60/bin/android-gpu-run opt/changxing60/bin/changxing60-cmt-spool \
          opt/changxing60/bin/changxing60-net-status opt/changxing60/bin/changxing60-os \
          opt/changxing60/bin/changxing60-sms opt/changxing60/bin/changxing60-sms-forward \

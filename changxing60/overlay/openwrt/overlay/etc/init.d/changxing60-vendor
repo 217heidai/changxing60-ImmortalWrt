@@ -15,7 +15,9 @@ start_service() {
 	# respawns and retries, which also covers the node arriving late.
 	local wait_modem='n=0; while [ ! -e /dev/modem ] && [ ! -e /dev/pmsys ]; do n=$((n+1)); [ "$n" -gt 240 ] && { echo "changxing60-vendor: no modem node appeared" >&2; exit 1; }; sleep 1; done'
 	procd_open_instance modem_control
-	procd_set_param command /bin/sh -c "$wait_modem; exec /opt/changxing60/bin/android-vendor-start"
+	# flock: bootdiag-loop (S00) may already have started modem_control
+	# because the queue wedged before S11; exactly one instance may run.
+	procd_set_param command /bin/sh -c "$wait_modem; exec flock -n /tmp/changxing60-vendor.lock /opt/changxing60/bin/android-vendor-start"
 	procd_set_param env PATH="$PATH"
 	procd_set_param respawn 3600 10 0
 	procd_set_param stdout 1

@@ -63,10 +63,9 @@ ssh_try() { # ssh_try HOST CMD -> stdout, rc
 # Is the gadget electrically present? This is the only signal that cannot be faked by a route.
 usb_present() {
 	[ -n "$(/mnt/c/platform-tools/adb.exe devices 2>/dev/null | sed -n '2,$p' | grep -v '^$')" ] && return 0
-	# The gadget is the Linux Foundation composite device, VID 0x1d6b / PID 0xa4a3 -- not a Unisoc
-	# VID. Matching the wrong vendor here would report "present" on any ordinary Android phone.
+	# The gadget carries e5-linux's identity, VID 0x0525 / PID 0xa4a1 (see boot/init).
 	/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command \
-		"(Get-PnpDevice -PresentOnly | Where-Object { \$_.InstanceId -like '*VID_1D6B*PID_A4A3*' -or \$_.FriendlyName -like '*changxing60*' }).Count" \
+		"(Get-PnpDevice -PresentOnly | Where-Object { \$_.InstanceId -like '*VID_0525*PID_A4A1*' -or \$_.FriendlyName -like '*E5 Linux*' }).Count" \
 		2>/dev/null | tr -d '\r' | grep -qv '^0$'
 }
 

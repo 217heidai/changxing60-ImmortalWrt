@@ -1,0 +1,63 @@
+#!/bin/sh
+# Early evidence + management self-heal loop, spawned from S00
+# (changxing60-bootpaths) so it does not depend on the rest of the init
+# queue. Runs #84-#87: switch_root succeeded and LAN config was
+# 192.168.9.1, but the queue wedged between S10 and S13 -- /root/diag
+# never appeared, netifd/dropbear/dnsmasq never started, modem_control
+# (S11) never disabled the PMIC watchdog, and the box cut power ~290 s
+# after boot and fell back to Android. S13 procd and cron both sit
+# behind the wedge, so this loop starts at S00 and does the minimum
+# directly, without ubus: bootdiag evidence, 192.168.9.1 on br-lan/usb0,
+# dropbear, a DHCP server for the USB host, and modem_control.
+# Single instance via flock (blocking: a second spawn from S13 procd
+# waits here instead of respawn-looping). Once netifd reports LAN up,
+# the direct dropbear/dnsmasq are retired so the procd ones own them.
+exec 9>/tmp/bootdiag-loop.lock
+flock 9 || exit 0
+
+while :; do
+	/opt/changxing60/bin/bootdiag >/dev/null 2>&1
+	if ! ip addr show 2>/dev/null | grep -q "192.168.9.1/"; then
+		if [ -e /sys/class/net/br-lan ]; then
+			ip link set br-lan up 2>/dev/null
+			[ -e /sys/class/net/usb0 ] && ip link set usb0 master br-lan 2>/dev/null
+			ip addr add 192.168.9.1/24 dev br-lan 2>/dev/null
+		elif [ -e /sys/class/net/usb0 ]; then
+			ip link set usb0 up 2>/dev/null
+			ip addr add 192.168.9.1/24 dev usb0 2>/dev/null
+		fi
+	fi
+	# modem_control disables the PMIC watchdog; flock-guarded against
+	# the S11 procd instance (same lock there), respawned here if it dies
+	# and the queue never reaches S11.
+	if [ -e /dev/modem ] || [ -e /dev/pmsys ]; then
+		( flock -n /tmp/changxing60-vendor.lock \
+			/opt/changxing60/bin/android-vendor-start \
+			>/tmp/changxing60-vendor-early.log 2>&1 ) &
+	fi
+	if [ ! -e /tmp/bootdiag-loop.retired ]; then
+		if timeout 5 ubus call network.interface.lan status 2>/dev/null \
+			| grep -q '"up": true'; then
+			# netifd owns LAN now; hand dropbear/DHCP back to procd.
+			[ -f /tmp/bootdiag-dnsmasq.pid ] && \
+				kill "$(cat /tmp/bootdiag-dnsmasq.pid)" 2>/dev/null
+			[ -f /tmp/bootdiag-dropbear.pid ] && \
+				kill "$(cat /tmp/bootdiag-dropbear.pid)" 2>/dev/null
+			touch /tmp/bootdiag-loop.retired
+		else
+			pgrep dropbear >/dev/null 2>&1 || \
+				dropbear -R -P /tmp/bootdiag-dropbear.pid -p 22 \
+					>/dev/null 2>&1
+			if ! pgrep dnsmasq >/dev/null 2>&1 && \
+			   ip addr show 2>/dev/null | grep -q "192.168.9.1/"; then
+				dev=br-lan
+				[ -e /sys/class/net/br-lan ] || dev=usb0
+				dnsmasq -i "$dev" --bind-interfaces -p 0 \
+					--dhcp-range=192.168.9.100,192.168.9.200,12h \
+					--dhcp-leasefile=/tmp/bootdiag.leases \
+					-x /tmp/bootdiag-dnsmasq.pid >/dev/null 2>&1
+			fi
+		fi
+	fi
+	sleep 20
+done

@@ -203,18 +203,22 @@ for cand in ncm rndis ecm; do
     mkdir "$g/functions/$cand.usb0" 2>/dev/null && { netfn=$cand; break; }
 done
 echo 0x0525 > "$g/idVendor"
-echo 0xa4a3 > "$g/idProduct"   # PID must change whenever the descriptor set changes:
-                                # Windows caches descriptors+OS-desc probe per VID/PID/serial
-                                # (a4a1=trials 4/5 ACM+empty, a4a2=trial-6 RNDIS, a4a3=NCM)
+# Identity byte-identical to e5-linux's proven NCM+ACM gadget (0525:a4a1,
+# serial E5LINUX): Windows caches the bound driver per VID/PID/serial, and
+# run #87's a4a3/CHANGXING60LINUX identity enumerated on the install host
+# as a driverless CDC device, so the installer never got a network
+# interface. Reusing e5's identity reuses the driver instance that host
+# already bound for e5. Do not "brand" these strings.
+echo 0xa4a1 > "$g/idProduct"
 echo 0x0200 > "$g/bcdUSB"
-echo CHANGXING60LINUX > "$g/strings/0x409/serialnumber"
-echo Linux > "$g/strings/0x409/manufacturer"
-echo "changxing60 Linux USB Ethernet" > "$g/strings/0x409/product"
-echo "Linux NET + ACM console" > "$g/configs/c.1/strings/0x409/configuration"
+echo E5LINUX > "$g/strings/0x409/serialnumber"
+echo Unisoc > "$g/strings/0x409/manufacturer"
+echo "E5 Linux USB Ethernet" > "$g/strings/0x409/product"
+echo "Linux NCM + ACM console" > "$g/configs/c.1/strings/0x409/configuration"
 echo 250 > "$g/configs/c.1/MaxPower"
 if [ -n "$netfn" ]; then
-    echo 02:50:00:00:77:01 > "$g/functions/$netfn.usb0/dev_addr"
-    echo 02:50:00:00:77:02 > "$g/functions/$netfn.usb0/host_addr"
+    echo 02:50:00:00:e5:01 > "$g/functions/$netfn.usb0/dev_addr"
+    echo 02:50:00:00:e5:02 > "$g/functions/$netfn.usb0/host_addr"
     ln -s "$g/functions/$netfn.usb0" "$g/configs/c.1/f1"
 fi
 # E21: Windows binds rndismp ONLY via the MS OS 1.0 extended compat ID "RNDIS" —
