@@ -157,11 +157,12 @@ done
 dup=$(find $A -name "*.ko" -exec basename {} \; | sort | uniq -d)
 [ -z "$dup" ] || { echo "build-audio: duplicate module basenames would overwrite each other: $dup" >&2; exit 1; }
 # No stale module from an earlier build may ride along: /work/out is
-# copied wholesale into the module set by the caller. Clear everything
-# except modules/ -- that is the caller's already-collected set (kernel,
-# wlan, display, dummy PHY), and rm -rf /work/out wiped it (run #78).
+# copied wholesale into the module set by the caller. Delete only the
+# top-level .ko files this script owns -- modules/ and modules.builtin*
+# are the caller's already-collected set, and clearing them broke
+# check-parity (runs #78/#79).
 mkdir -p /work/out
-find /work/out -mindepth 1 -maxdepth 1 ! -name modules -exec rm -rf {} +
+find /work/out -mindepth 1 -maxdepth 1 -name '*.ko' -delete
 find $A -name "*.ko" -exec cp {} /work/out/ \;
 ls /work/out/*.ko >/dev/null 2>&1 || { echo "build-audio: no audio modules produced" >&2; exit 1; }
 for ko in /work/out/*.ko; do
