@@ -649,6 +649,12 @@ zero = r'\s*device_addr\s*=\s*(0x0+|0)(\s*,\s*(0x0+|0)){5}\s*$'
 if len(addrs) != 1 or not re.fullmatch(zero, addrs[0]):
     sys.exit('rootfs bt_configure_pskey.ini device_addr is not exactly one all-zero line')
 no_link_components('etc/changxing60/overlay-marker')
+# e5 installer verify_preserved reads etc/e5/device-profile (run #83
+# install died on its absence); e5 rootfs carries the profile name there.
+no_link_components('etc/e5/device-profile')
+prof = root / 'etc/e5/device-profile'
+if prof.is_symlink() or not prof.is_file() or prof.read_text().strip() != 'changxing60':
+    sys.exit('rootfs etc/e5/device-profile missing or not changxing60')
 no_link_components('sbin/sysupgrade')
 no_link_components('sbin/sysupgrade.openwrt')
 wrap = root / 'sbin/sysupgrade'
