@@ -211,6 +211,15 @@ echo 0x0525 > "$g/idVendor"
 # already bound for e5. Do not "brand" these strings.
 echo 0xa4a1 > "$g/idProduct"
 echo 0x0200 > "$g/bcdUSB"
+# bcdDevice bumped past e5's default 0x0100: Windows caches "no MS OS
+# descriptor" per VID/PID/revision (UsbFlags vvvvpppprrrr) and may never
+# re-query a revision it already saw without one (#88 enumerated as an
+# unknown CDC NCM device). A new revision forces a fresh OS-desc query.
+echo 0x0101 > "$g/bcdDevice"
+# Misc/IAD device class so Windows' usbccgp splits the composite by IAD.
+echo 0xef > "$g/bDeviceClass"
+echo 0x02 > "$g/bDeviceSubClass"
+echo 0x01 > "$g/bDeviceProtocol"
 echo E5LINUX > "$g/strings/0x409/serialnumber"
 echo Unisoc > "$g/strings/0x409/manufacturer"
 echo "E5 Linux USB Ethernet" > "$g/strings/0x409/product"
@@ -225,16 +234,24 @@ fi
 # f_rndis' interfaces are comm/ACM/vendor-proto, class matching never fires, and
 # configfs leaves qw_sign empty (kzalloc). All os_desc attributes are copied into
 # cdev at UDC-store time, so this must precede the bind.
-# E22 correction: f_ncm ALSO registers os_desc/interface.ncm (f_ncm.c:1436,1653), so
-# gate on netfn=rndis, not on dir existence — an "RNDIS" compat-ID on the NCM function
-# could steer Windows away from usbncm's class match. NCM needs no OS-desc at all:
-# Windows (usbncm.inf), Linux (cdc_ncm) and macOS all match by interface class.
-if [ "$netfn" = rndis ] && [ -d "$g/functions/rndis.usb0/os_desc/interface.rndis" ]; then
-    echo RNDIS > "$g/functions/rndis.usb0/os_desc/interface.rndis/compatible_id"
+# E24 correction: NCM is the same — usbncm.inf lists Class_02&SubClass_0D&Prot_00
+# AND USB\MS_COMP_WINNCM, but Windows does not auto-load UsbNcm on the class
+# match alone; it needs the MS OS 1.0 descriptor with compatible_id WINNCM
+# (f_ncm os_desc support, upstream 79340929). e5's gadget lacks it too, which
+# is why #88 (identity already e5-identical) still enumerated on Windows as an
+# unknown CDC NCM device. Linux/macOS ignore os_desc and match by class.
+case "$netfn" in
+    ncm)   compat=WINNCM ;;
+    rndis) compat=RNDIS ;;
+    *)     compat= ;;
+esac
+if [ -n "$compat" ] && [ -d "$g/functions/$netfn.usb0/os_desc/interface.$netfn" ]; then
+    echo "$compat" > "$g/functions/$netfn.usb0/os_desc/interface.$netfn/compatible_id"
     echo MSFT100 > "$g/os_desc/qw_sign"
     echo 0x1 > "$g/os_desc/b_vendor_code"
     echo 1 > "$g/os_desc/use"
-    log "stage=usb-osdesc on"
+    [ -e "$g/os_desc/c.1" ] || ln -s "$g/configs/c.1" "$g/os_desc/c.1"
+    log "stage=usb-osdesc $compat"
 fi
 log "stage=usb-netfn ${netfn:-none}"
 # USB serial console alongside ECM: recovery/debug access that does not depend on networking
