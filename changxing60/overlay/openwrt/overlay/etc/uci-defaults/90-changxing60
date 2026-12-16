@@ -29,7 +29,14 @@ uci -q show network.lan >/dev/null 2>&1 || {
 uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/null || fail=1
 # Owner-visible values only when unset, so a retry after a partial first boot keeps theirs.
 [ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60' || fail=1
-[ -n "$(uci -q get network.lan.ipaddr)" ] || uci -q set network.lan.ipaddr='192.168.9.1' || fail=1
+# The generated default (192.168.1.1/24, seen on hardware 2026-12-16) is not an owner value:
+# config generation runs before uci-defaults, so the old only-when-unset guard kept 1.1 and the
+# installer waited on 192.168.9.1 forever. Replace empty/default, keep any other owner address.
+case "$(uci -q get network.lan.ipaddr)" in
+''|192.168.1.1|192.168.1.1/24)
+	uci -q delete network.lan.ipaddr 2>/dev/null || true
+	uci -q set network.lan.ipaddr='192.168.9.1' || fail=1 ;;
+esac
 [ -n "$(uci -q get network.lan.netmask)" ] || uci -q set network.lan.netmask='255.255.255.0' || fail=1
 # Seed-only, like hostname/APN above: an upgrade re-running uci-defaults
 # must not reset owner timezone/description or a changed WAN protocol.
