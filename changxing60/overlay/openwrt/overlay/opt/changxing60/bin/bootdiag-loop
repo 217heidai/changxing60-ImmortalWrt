@@ -36,10 +36,25 @@ while :; do
 			ip addr add 192.168.9.1/24 dev usb0 2>/dev/null
 		fi
 	fi
+	# Heartbeat on the ext4: run #90 rebooted fast (Windows NIC never
+	# appeared) with only a half dump at uptime 21 s, so nothing said
+	# how long it lived or what was running. One line per loop + the
+	# vendor log, synced, pins both next time.
+	mkdir -p /root/diag 2>/dev/null
+	{ echo "uptime=$(cut -d. -f1 /proc/uptime) $(date 2>/dev/null)"
+	  ps 2>/dev/null | grep -E 'modem_control|dropbear|dnsmasq|netifd|procd' | grep -v grep
+	} >> /root/diag/alive.log 2>/dev/null
+	[ -f /tmp/changxing60-vendor-early.log ] && \
+		cp /tmp/changxing60-vendor-early.log /root/diag/vendor-early.log 2>/dev/null
+	sync 2>/dev/null
 	# modem_control disables the PMIC watchdog; flock-guarded against
 	# the S11 procd instance (same lock there), respawned here if it dies
-	# and the queue never reaches S11.
-	if [ -e /dev/modem ] || [ -e /dev/pmsys ]; then
+	# and the queue never reaches S11. NOT at S00 though: run #89 never
+	# started it and lived the full ~290 s watchdog; run #90 (self-heal
+	# first) started it immediately and rebooted fast. Gate to 90 s --
+	# hw/vendor modules settled, still far ahead of the watchdog.
+	if [ "$(cut -d. -f1 /proc/uptime)" -ge 90 ] && \
+	   { [ -e /dev/modem ] || [ -e /dev/pmsys ]; }; then
 		( flock -n /tmp/changxing60-vendor.lock \
 			/opt/changxing60/bin/android-vendor-start \
 			>/tmp/changxing60-vendor-early.log 2>&1 ) &

@@ -97,9 +97,11 @@ dump() {
 	# volatile logger ring does not.
 	echo "--- selfheal"; tail -n 10 /root/selfheal.log 2>&1
 	echo "--- ip rules"; ip rule 2>&1; ip -6 route 2>&1 | head -10
-	echo "--- logread"; timeout 10 logread 2>&1 | tail -c 120000
+	# ps/dmesg before logread: run #90's only dump died at the logread
+	# header (fast reboot), leaving neither. logread last, short leash.
+	echo "--- ps"; ps 2>&1 | head -60
 	echo "--- dmesg"; timeout 10 dmesg 2>&1 | tail -c 200000
-	echo "--- ps"; ps 2>&1 | head -40
+	echo "--- logread"; timeout 3 logread 2>&1 | tail -c 120000
 	echo "=== bootdiag end"
 }
 
