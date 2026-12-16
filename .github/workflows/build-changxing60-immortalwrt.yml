@@ -945,6 +945,31 @@ jobs:
           # helpers are imported/called by the installer on the host, and
           # a syntax error in one would surface mid-flash.
           PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile installer-bundle/*.py
+          # Host adb, pinned platform-tools (win/mac pins are e5's own
+          # installer/platform-tools*.json; linux pinned here, same
+          # version). The GUI backend looks for tools/adb.exe,
+          # tools/macos/adb, tools/adb in the package before PATH.
+          python3 - <<'PYEOF'
+          import json, subprocess, urllib.request, zipfile, io, hashlib
+          jobs = []
+          for cfg, names in (('e5/installer/platform-tools.json',
+                              {'platform-tools/adb.exe': 'installer-bundle/adb.exe',
+                               'platform-tools/AdbWinApi.dll': 'installer-bundle/AdbWinApi.dll',
+                               'platform-tools/AdbWinUsbApi.dll': 'installer-bundle/AdbWinUsbApi.dll'}),
+                             ('e5/installer/platform-tools-macos.json',
+                              {'platform-tools/adb': 'installer-bundle/adb-macos'})):
+              meta = json.load(open(cfg)); jobs.append((meta['url'], meta['sha256'], names))
+          jobs.append(('https://dl.google.com/android/repository/platform-tools_r37.0.1-linux.zip',
+                       'd230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1',
+                       {'platform-tools/adb': 'installer-bundle/adb-linux'}))
+          for url, sha, names in jobs:
+              data = urllib.request.urlopen(url, timeout=300).read()
+              assert hashlib.sha256(data).hexdigest() == sha, 'platform-tools sha256 mismatch: ' + url
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  for src, dst in names.items():
+                      open(dst, 'wb').write(z.read(src))
+          PYEOF
+          chmod 755 installer-bundle/adb.exe installer-bundle/adb-macos installer-bundle/adb-linux
           ls installer-bundle/
 
       - name: Download the kernel
