@@ -1203,7 +1203,7 @@ with zipfile.ZipFile(archive) as z:
                 'overlay_sha256'):
         assert re.fullmatch(r'[0-9a-f]{64}', inputs.get(key, '')), \
             'RELEASE.json inputs.' + key + ' is not a sha256'
-    assert inputs['overlay_sha256'] == sys.argv[10], 'RELEASE.json overlay hash != overlay content'
+    assert inputs['overlay_sha256'] == sys.argv[9], 'RELEASE.json overlay hash != overlay content'
     assert z.read('files/VERSION').decode() == sys.argv[3] + '\n', 'VERSION != package name'
     build = json.loads(z.read('files/BUILD.json'))
     assert build['image_version'] == sys.argv[2], 'BUILD.json image_version != sidecar filename version'
