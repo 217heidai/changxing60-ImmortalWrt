@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# Late serial module load, after the AP is up.
+#
+# Hardware 2026-12-17 (ab18/ab20): extra-modules at S12 and the audio set at S25,
+# concurrent with wifi-start/netifd, broke WCN/AP bring-up (radio firmware never
+# downloaded, hotspot-watch rebooted the box) even after the two proven wedge
+# culprits were removed (mali_kbase loading, VBC profile write). Loading the same
+# sets serially once hostapd is up was stable past 684 s with AP+SSH+WAN.
+# vendor-modules joins the same queue: it was off in the verified device state,
+# and S12 concurrency is exactly what this script exists to avoid.
+# If the AP never comes up, skip loading rather than pile onto a broken WCN.
+START=99
+
+start() {
+	(
+		LOG=/root/late-load.log
+		echo "late-load start uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+		i=0
+		while [ $i -lt 36 ]; do
+			if pidof hostapd >/dev/null 2>&1 && [ -e /sys/class/net/wlan0 ]; then
+				break
+			fi
+			sleep 5
+			i=$((i + 1))
+		done
+		if ! pidof hostapd >/dev/null 2>&1; then
+			echo "late-load AP never came up in 180s, skipping extra+audio+vendor uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+			sync
+			exit 0
+		fi
+		echo "late-load AP up, loading extra uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+		sync
+		/opt/changxing60/bin/extra-modules >>"$LOG" 2>&1
+		echo "late-load extra done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+		sync
+		/opt/changxing60/bin/changxing60-audio-load >>"$LOG" 2>&1
+		echo "late-load audio done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+		[ -d /dev/snd ] || mkdir -p /dev/snd 2>/dev/null
+		sync
+		/opt/changxing60/bin/vendor-modules >>"$LOG" 2>&1
+		echo "late-load vendor done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+		sync
+	) &
+}

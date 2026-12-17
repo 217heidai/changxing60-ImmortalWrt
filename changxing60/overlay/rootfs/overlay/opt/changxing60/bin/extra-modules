@@ -16,9 +16,11 @@
 # if it is absent run the load directly -- a missing timeout must not skip the module.
 PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
+# mali_kbase removed 2026-12-17: loading it wedges the whole machine even on a live
+# system (uptime 1723s locate run); other 10 extra modules load clean. GPU stays off.
 case "$(uname -r)" in
-6.*) MODULES="mali_kbase mu300_thermal sprd_pmic_wdt" ;;
-*)   MODULES="sprd_soc_thm thermal-generic-adc sprd_cpu_cooling leds-sc27xx-bltc zte_sar zte_card_holder_det sc27xx-vibra sprd_cp_dvfs sprd_ddr_dvfs sprd_gpu_cooling mali_kbase" ;;
+6.*) MODULES="mu300_thermal sprd_pmic_wdt" ;;
+*)   MODULES="sprd_soc_thm thermal-generic-adc sprd_cpu_cooling leds-sc27xx-bltc zte_sar zte_card_holder_det sc27xx-vibra sprd_cp_dvfs sprd_ddr_dvfs sprd_gpu_cooling" ;;
 esac
 
 for m in $MODULES; do

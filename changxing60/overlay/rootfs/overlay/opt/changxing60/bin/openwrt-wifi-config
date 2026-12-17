@@ -2,6 +2,14 @@
 # OpenWrt only: create /etc/config/wireless once, from /etc/changxing60/hotspot.conf (imported from Android by the installer)
 # or with a random passphrase. Afterwards the Wi-Fi is managed normally with uci/LuCI.
 [ -f /etc/openwrt_release ] || exit 0
+# Guard (2026-12-17 ab18): /etc/config/wireless was found as a DIRECTORY, and the
+# wifi-configured marker then blocked regeneration for ever -- AP never came up.
+# A directory there is corruption, never a config: remove it and the marker so the
+# config regenerates from hotspot.conf below.
+if [ -d /etc/config/wireless ]; then
+	rm -rf /etc/config/wireless
+	rm -f /etc/changxing60/wifi-configured
+fi
 # wifi-scripts may already have generated an open "OpenWrt" network; replace it once with our settings
 [ -e /etc/changxing60/wifi-configured ] && exit 0
 for n in $(seq 1 30); do [ -e /sys/class/ieee80211/phy0 ] && break; sleep 1; done

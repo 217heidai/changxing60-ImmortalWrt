@@ -149,6 +149,12 @@ if [ -f /etc/e5/install.conf ]; then
     [ -n "$apn" ] && [ -z "$(uci -q get network.wan.apn)" ] &&
         { uci -q set network.wan.apn="$apn" && uci commit network || fail=1; }
 fi
+# APN default: install.conf repeatedly arrived with E5_APN='' and the WAN then had an
+# address but no data (2026-12-17). Default to China Unicom 3gnet when nothing set one;
+# an owner/installer APN above is never overwritten.
+if [ -z "$(uci -q get network.wan.apn)" ]; then
+    uci -q set network.wan.apn='3gnet' && uci commit network || fail=1
+fi
 if [ "$(cat /etc/e5linux/default-boot 2>/dev/null)" = linux ]; then
     mkdir -p /etc/changxing60 || fail=1
     echo linux > /etc/changxing60/default-boot || fail=1

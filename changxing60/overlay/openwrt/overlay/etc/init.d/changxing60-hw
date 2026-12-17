@@ -4,7 +4,8 @@ START=12
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 boot() {
-	( /opt/changxing60/bin/extra-modules >/tmp/changxing60-extra-modules.log 2>&1 ) &
+	# extra-modules deferred to changxing60-late (S99, after hostapd): loading it at S12
+	# concurrently with wifi-start broke WCN/AP bring-up on hardware 2026-12-17 (ab18/ab20).
 	# Vendor drivers Android loads that the boot set does not carry: CPU crypto offload, USB-Ethernet,
 	# sensor hub, ION/DMA/DVFS glue. Staged from the same 5.4 build as the boot set, so the vermagic
 	# matches; see docs/changxing60/drivers.md. vendor-modules also loads the touchscreen by
@@ -12,7 +13,7 @@ boot() {
 	# Backgrounded: load_good's 15 s settle + insmod timeouts at S12
 	# delayed netifd (S20) by that much on every boot; nothing netifd
 	# needs comes from here (touch/crypto/misc).
-	( /opt/changxing60/bin/vendor-modules >>/tmp/changxing60-vendor-modules.log 2>&1 ) &
+	# vendor-modules likewise deferred to changxing60-late, serially after extra/audio.
 	# charge-fix re-pins the bq2560x registers the vendor probe leaves at POR defaults (ITERM/VREG/
 	# ICHG/IINLIM -- see the charging doc; the chip sat at 960 mA input on USB detection otherwise).
 	# Like bootdiag below, this line used to live only in the hand-edited crontab of an already

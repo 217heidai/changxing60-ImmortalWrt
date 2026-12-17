@@ -35,7 +35,10 @@ start_real() {
 	# They go in through /dev/vbc_turningN, which the vbc module above creates -- hence after the
 	# module set, not before. Not fatal to the boot (the card exists either way), but it does mean
 	# no call audio, so it is logged loudly and left in /root/vbc-load.log.
-	if [ -x /opt/changxing60/bin/changxing60-vbc-load ]; then
+	# VBC profile load disabled 2026-12-17: writing /dev/vbc_turningN wedges the whole
+	# machine (27 audio modules themselves load clean). Call-audio params only; re-enable
+	# only after its preconditions (e.g. AGDSP state) are understood and hardware-tested.
+	if false; then # was: [ -x /opt/changxing60/bin/changxing60-vbc-load ]
 		if /opt/changxing60/bin/changxing60-vbc-load; then
 			logger -t changxing60-audio "VBC profiles loaded and verified"
 		else
@@ -54,7 +57,9 @@ stop() {
 	return 0
 }
 
-# Backgrounded: 27-module load must not stall the init queue.
+# Not started from rc.d: changxing60-late loads the set serially after hostapd is up
+# (S25 concurrent load broke WCN/AP bring-up, hardware 2026-12-17 ab18/ab20).
+# start_real stays for manual use via the late loader.
 start() {
-	( start_real ) &
+	logger -t changxing60-audio "deferred to changxing60-late"
 }
