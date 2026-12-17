@@ -1,39 +1,23 @@
-# changxing60: the ECM gadget was bound in the initramfs; macOS keeps the link inactive after netifd reconfigures usb0
-# (at boot and on every network restart). Re-enumerate the gadget whenever the LAN comes up, at most every 20 s,
-# so the host starts DHCP on a fresh link.
-[ "$ACTION" = ifup ] && [ "$INTERFACE" = lan ] || exit 0
-stamp=/tmp/changxing60-usb-rebound
-now=$(cut -d. -f1 /proc/uptime)
-# Serialize: two ifups raced the stamp check and double-rebound.
-exec 9>>/tmp/changxing60-usb-rebound.lock
-flock -n 9 || exit 0
-last=$(cat $stamp 2>/dev/null)
-case $last in ''|*[!0-9]*) last=0 ;; esac
-[ $((now - last)) -lt 20 ] && exit 0
-C=/sys/kernel/config
-grep -q " $C configfs" /proc/mounts || mount -t configfs configfs $C 2>/dev/null
-g=$C/usb_gadget/linux
-[ -e $g/UDC ] || exit 0
-udc=$(cat $g/UDC 2>/dev/null)
-[ -n "$udc" ] || udc=$(ls /sys/class/udc 2>/dev/null | head -1)
-# No UDC: do not stamp -- stamping a failed attempt suppressed the
-# retry for 20 s after the UDC actually appeared.
-[ -n "$udc" ] || exit 0
-echo "$now" > $stamp
-(
-	exec 9>&-   # the flock is the parent's; an orphan holding it blocked retries
-	sleep 2
-	# Retry: one failed bind used to wait for the next ifup, which may
-	# never come. Verify the bind took, not just that echo succeeded.
-	for _try in 1 2 3; do
-		echo "" > $g/UDC 2>/dev/null
-		sleep 1
-		if echo "$udc" > $g/UDC 2>/dev/null && [ "$(cat $g/UDC 2>/dev/null)" = "$udc" ]; then
-			logger -t changxing60 "usb gadget re-enumerated on $udc (try $_try)"
-			exit 0
-		fi
-		sleep 2
-	done
-	logger -t changxing60 "usb gadget re-enumerate FAILED on $udc after 3 tries"
-	rm -f $stamp
-) &
+# changxing60: usb0 (NCM gadget, bound in the initramfs) joins br-lan
+# here, not through netifd -- the e5 shape, adopted 2026-12-17 after
+# runs #84-#92. usb0 must never go down: netifd takes its bridge ports
+# down and up, NCM then loses framing with the host ("Wrong NTH SIGN",
+# host receives 0 frames -- #92), and e5 measured this vendor kernel's
+# NCM function overwriting kernel memory and panicking the scheduler
+# when fed unparseable frames (2026-09-27, usb0 as a netifd port).
+# So 90-changxing60 makes br-lan an empty bridge (bridge_empty) with
+# usb0 in no netifd configuration, and this only enslaves it: adding a
+# port to a bridge leaves the port's link alone. The old version of
+# this file re-enumerated the gadget (UDC unbind/bind) on every LAN
+# ifup, which is the same class of link disruption -- removed.
+[ "$INTERFACE" = lan ] || exit 0
+case "$ACTION" in ifup|ifupdate) ;; *) exit 0 ;; esac
+[ -e /sys/class/net/usb0 ] && [ -e /sys/class/net/br-lan ] || exit 0
+# Do not discard the early management address (bootdiag-loop puts
+# 192.168.9.1 on usb0 before netifd exists) before LAN has its own.
+[ -n "$(ip -4 -o addr show dev br-lan scope global)" ] || exit 0
+# The early address must not survive as a second management IP.
+ip -4 addr flush dev usb0
+echo 1 > /proc/sys/net/ipv6/conf/usb0/disable_ipv6 2>/dev/null
+[ -e /sys/class/net/br-lan/brif/usb0 ] || ip link set usb0 master br-lan
+logger -t changxing60 "usb0 in br-lan"

@@ -24,15 +24,17 @@ while :; do
 	# own flock keeps dumps single.
 	( timeout 30 /opt/changxing60/bin/bootdiag >/dev/null 2>&1 ) &
 	if ! ip addr show 2>/dev/null | grep -q "192.168.9.1/"; then
+		# e5 shape: never down/up usb0 and never re-enumerate it --
+		# that breaks NCM framing with the host (host received 0
+		# frames in #92; e5 measured a panic from the same action).
+		# Enslaving to br-lan leaves the link alone; usb0 is already
+		# UP from the initramfs. Address only, no link state changes.
 		if [ -e /sys/class/net/br-lan ]; then
 			ip link set br-lan up 2>/dev/null
-			if [ -e /sys/class/net/usb0 ]; then
+			[ -e /sys/class/net/usb0 ] && \
 				ip link set usb0 master br-lan 2>/dev/null
-				ip link set usb0 up 2>/dev/null
-			fi
 			ip addr add 192.168.9.1/24 dev br-lan 2>/dev/null
 		elif [ -e /sys/class/net/usb0 ]; then
-			ip link set usb0 up 2>/dev/null
 			ip addr add 192.168.9.1/24 dev usb0 2>/dev/null
 		fi
 	fi
@@ -78,6 +80,7 @@ while :; do
 				ip addr show dev br-lan 2>/dev/null | grep -q "192.168.9.1/" && dev=br-lan
 				dnsmasq -i "$dev" --bind-interfaces -p 0 \
 					--dhcp-range=192.168.9.100,192.168.9.200,12h \
+					--dhcp-host=02:50:00:00:60:02,192.168.9.2 \
 					--dhcp-leasefile=/tmp/bootdiag.leases \
 					-x /tmp/bootdiag-dnsmasq.pid >/dev/null 2>&1
 			fi

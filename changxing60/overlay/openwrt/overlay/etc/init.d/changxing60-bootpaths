@@ -23,7 +23,14 @@ start() {
 	# wedge the queue (runs #84-#87 wedged between S10 and S13; see
 	# bootdiag-loop). Backgrounded and flock-singleton; S13 procd is the
 	# backup spawn.
-	( /opt/changxing60/bin/bootdiag-loop >/dev/null 2>&1 ) &
+	# setsid: #92's alive.log held one heartbeat per boot, so the loop
+	# either died with its rcS parent or blocked in iteration one;
+	# detach it from the init queue's process group either way.
+	if command -v setsid >/dev/null 2>&1; then
+		setsid /opt/changxing60/bin/bootdiag-loop >/dev/null 2>&1 &
+	else
+		( /opt/changxing60/bin/bootdiag-loop >/dev/null 2>&1 ) &
+	fi
 	# /run is a tmpfs the initramfs fills before switch_root, so rcS is the first chance to rename it.
 	if [ -d /run/mu300 ] && [ ! -e /run/changxing60 ]; then
 		mv /run/mu300 /run/changxing60

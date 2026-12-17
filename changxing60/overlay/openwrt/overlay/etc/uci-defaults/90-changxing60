@@ -62,11 +62,19 @@ else
 	dev=$(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p" | head -1)
 fi
 if [ -n "$dev" ]; then
-	# Ensure usb0 is a port without dropping owner-added bridge ports.
-	case " $(uci -q get network.$dev.ports) " in
-	*' usb0 '*) ;;
-	*) uci add_list network.$dev.ports='usb0' || fail=1 ;;
-	esac
+	# e5 shape (2026-12-17, after #84-#92): br-lan is an EMPTY bridge and
+	# usb0 is in no netifd configuration. netifd takes its bridge ports
+	# down and up; on this vendor kernel that breaks NCM framing with the
+	# host ("Wrong NTH SIGN", host receives 0 frames -- #92) and e5
+	# measured a scheduler panic from the same down/up (2026-09-27).
+	# hotplug.d/iface/10-changxing60-usb joins usb0 to br-lan on LAN ifup
+	# without touching its link. bridge_empty keeps netifd from refusing
+	# a portless bridge; macaddr matches usb0 so the bridge keeps the
+	# gadget's identity once usb0 joins.
+	uci -q delete network.$dev.ports || true
+	uci -q set network.$dev.bridge_empty='1' || fail=1
+	[ -e /sys/class/net/usb0/address ] && \
+		uci -q set network.$dev.macaddr="$(cat /sys/class/net/usb0/address)" || true
 elif [ -n "$(uci -q get network.lan.device)" ] && [ "$(uci -q get network.lan.device)" != br-lan ]; then
 	: # owner-renamed bridge; leave it and let uci-defaults delete this script
 else

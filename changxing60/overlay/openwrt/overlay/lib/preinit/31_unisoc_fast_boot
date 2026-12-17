@@ -1,0 +1,13 @@
+#!/bin/sh
+# e5 shape: ordinary boots use the existing early USB/LAN handover, not
+# a temporary rescue address or a serial-key countdown. Without this,
+# preinit's failsafe wait and preinit_ip_deconfig flush the early USB
+# address and delay the queue (part of the #84 LAN-address failure).
+# An explicit failsafe= request keeps OpenWrt's original behaviour.
+if ! grep -q 'failsafe=' /proc/cmdline; then
+	pi_preinit_no_failsafe="y"
+	failsafe_wait() {
+		FAILSAFE=
+	}
+	preinit_ip_deconfig() { :; }
+fi
