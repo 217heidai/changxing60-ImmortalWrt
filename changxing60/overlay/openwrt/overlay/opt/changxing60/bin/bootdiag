@@ -100,7 +100,7 @@ dump() {
 	# ps/dmesg before logread: run #90's only dump died at the logread
 	# header (fast reboot), leaving neither. logread last, short leash.
 	echo "--- ps"; ps 2>&1 | head -60
-	echo "--- dmesg"; timeout 10 dmesg 2>&1 | tail -c 200000
+	echo "--- dmesg"; timeout 10 dmesg 2>&1 | tail -c 60000
 	echo "--- logread"; timeout 3 logread 2>&1 | tail -c 120000
 	echo "=== bootdiag end"
 }

@@ -23,6 +23,11 @@ while :; do
 	# to Android). Evidence is backgrounded and time-boxed; bootdiag's
 	# own flock keeps dumps single.
 	( timeout 30 /opt/changxing60/bin/bootdiag >/dev/null 2>&1 ) &
+	if [ -e /sys/class/net/br-lan ] && [ -e /sys/class/net/usb0 ] && \
+	   [ ! -e /sys/class/net/br-lan/brif/usb0 ]; then
+		ip link set br-lan up 2>/dev/null
+		ip link set usb0 master br-lan 2>/dev/null
+	fi
 	if ! ip addr show 2>/dev/null | grep -q "192.168.9.1/"; then
 		# e5 shape: never down/up usb0 and never re-enumerate it --
 		# that breaks NCM framing with the host (host received 0
@@ -48,7 +53,7 @@ while :; do
 	} >> /root/diag/alive.log 2>/dev/null
 	[ -f /tmp/changxing60-vendor-early.log ] && \
 		cp /tmp/changxing60-vendor-early.log /root/diag/vendor-early.log 2>/dev/null
-	sync 2>/dev/null
+	timeout 5 sync 2>/dev/null
 	# modem_control disables the PMIC watchdog; flock-guarded against
 	# the S11 procd instance (same lock there), respawned here if it dies
 	# and the queue never reaches S11. NOT at S00 though: run #89 never
@@ -72,13 +77,13 @@ while :; do
 			touch /tmp/bootdiag-loop.retired
 		else
 			pgrep dropbear >/dev/null 2>&1 || \
-				dropbear -R -P /tmp/bootdiag-dropbear.pid -p 22 \
+				timeout 5 dropbear -R -P /tmp/bootdiag-dropbear.pid -p 22 \
 					>/dev/null 2>&1
 			if ! pgrep dnsmasq >/dev/null 2>&1 && \
 			   ip addr show 2>/dev/null | grep -q "192.168.9.1/"; then
 				dev=usb0
 				ip addr show dev br-lan 2>/dev/null | grep -q "192.168.9.1/" && dev=br-lan
-				dnsmasq -i "$dev" --bind-interfaces -p 0 \
+				timeout 5 dnsmasq -i "$dev" --bind-interfaces -p 0 \
 					--dhcp-range=192.168.9.100,192.168.9.200,12h \
 					--dhcp-host=02:50:00:00:60:02,192.168.9.2 \
 					--dhcp-leasefile=/tmp/bootdiag.leases \
