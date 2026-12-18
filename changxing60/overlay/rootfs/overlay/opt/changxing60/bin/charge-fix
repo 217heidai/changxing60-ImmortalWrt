@@ -151,7 +151,9 @@ if reg_ok "$val"; then
 fi
 
 # Optional top-off cap. 0x9a = probe value with charging on; 0x8a = same with
-# CHG_CONFIG cleared. soc is the FGU's per-mille capacity.
+# CHG_CONFIG cleared. soc is battery/capacity percent x10 (per-mille):
+# sc27xx-fgu/capacity reads low (948 at 99%, 2026-12-18) and disagrees with
+# the panel, so a 96% cap never tripped while the panel showed 98%.
 cap=$(cat /opt/changxing60/charge-cap 2>/dev/null)
 case "$cap" in
 ""|*[!0-9]*) cap="" ;;
@@ -186,9 +188,10 @@ if [ -z "$cap" ]; then
 		write_reg 0x01 "$new"
 	fi
 else
-	soc=$(cat /sys/class/power_supply/sc27xx-fgu/capacity 2>/dev/null)
+	soc=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
 	case "$soc" in
 	""|*[!0-9]*) soc="" ;;
+	*) soc=$((soc * 10)) ;;
 	esac
 	[ -n "$soc" ] && [ "$soc" -gt 1000 ] && soc=""
 	if [ -n "$soc" ] && [ -n "$val" ]; then
