@@ -48,12 +48,23 @@ start_service() {
 	# 4368 mV (the vendor driver's own value for this pack; the live chip was once found
 	# at 4432 mV from a one-shot write of unknown origin) on the chip over i2c, and
 	# applies the optional /opt/changxing60/charge-cap top-off cap (charge off at the cap,
-	# back on 40 permille below; the board keeps running off VBUS either way). A
-	# crontab entry re-runs it every minute against USB replugs. Waiting for
+	# back on 40 permille below; the board keeps running off VBUS either way).
+	# The minuteloop instance below re-runs it every minute against USB replugs.
+	# Waiting for
 	# the i2c node is the script's job.
 	procd_open_instance chargefix
 	procd_set_param command /opt/changxing60/bin/charge-fix
 	procd_set_param env PATH="$PATH"
+	procd_close_instance
+	# Cron is dead on this rootfs (/etc/crontabs/root cannot be created, crond
+	# never runs; measured 2026-12-18), so the per-minute charge-fix re-pin and
+	# flowtable patrol cannot rely on it. This loop replaces both cron lines;
+	# charge-fix and flowtable-on.sh are flock-guarded and idempotent, so
+	# overlapping with the fw4 include / hotplug triggers is harmless.
+	procd_open_instance minuteloop
+	procd_set_param command /bin/sh -c "while :; do sleep 60; /opt/changxing60/bin/charge-fix >/dev/null 2>&1; /etc/flowtable-on.sh >/dev/null 2>&1; done"
+	procd_set_param env PATH="$PATH"
+	procd_set_param respawn 3600 5 0
 	procd_close_instance
 	# The SC2355 sometimes refuses the first IFF_UP (EIO), and an AP that came up while the world
 	# regulatory domain was still active stays AP-DISABLED: both need a real down/up. This has to run
