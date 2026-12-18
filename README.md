@@ -85,3 +85,10 @@ are full replacements (those need a manual diff against the new upstream).
 
 Same as the upstream projects: the kernel is GPL-2.0, the scripts are MIT.
 See the upstream repositories for their license files.
+
+## Screenshots
+
+![changxing60 screen](docs/screenshots/changxing60-screen.png)
+
+![LuCI status](docs/screenshots/luci-status.png)
+
