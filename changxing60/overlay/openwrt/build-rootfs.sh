@@ -791,8 +791,10 @@ grep -q "Math.max(5000, rate_num)" $R/usr/share/ufi-tools/www/script/utils.js ||
 # Preset charge-control panel (overlay script, defaults 80% stop / 70%
 # resume matching charge-cap/charge-floor): load it from index.html so
 # no plugin import is needed. Gate the injection and the defaults.
-sed -i "s|</body>|<script src=\"script/changxing60-charge.js\"></script></body>|" $R/usr/share/ufi-tools/www/index.html
+sed -i "s|</body>|<script src=\"script/changxing60-charge.js\"></script><script src=\"script/changxing60-reboot.js\"></script></body>|" $R/usr/share/ufi-tools/www/index.html
 grep -q "changxing60-charge.js" $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: charge panel injection did not apply" >&2; exit 1; }
+grep -q "changxing60-reboot.js" $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: reboot panel injection did not apply" >&2; exit 1; }
+grep -q "cx60reboot_btn" $R/usr/share/ufi-tools/www/script/changxing60-reboot.js || { echo "build-rootfs: reboot panel script missing" >&2; exit 1; }
 grep -q "cx60chg_floor.*value=.70" $R/usr/share/ufi-tools/www/script/changxing60-charge.js || { echo "build-rootfs: charge panel default floor missing" >&2; exit 1; }
 test "$(cat $R/opt/changxing60/charge-cap)" = 800 || { echo "build-rootfs: charge-cap default not 800" >&2; exit 1; }
 test "$(cat $R/opt/changxing60/charge-floor)" = 700 || { echo "build-rootfs: charge-floor default not 700" >&2; exit 1; }
