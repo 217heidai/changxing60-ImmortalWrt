@@ -28,11 +28,16 @@ done
 [ -e /sys/class/net/sipa_eth0/queues/rx-0/rps_cpus ] &&
     echo 80 > /sys/class/net/sipa_eth0/queues/rx-0/rps_cpus 2>/dev/null || true
 
-# Already correct? Real devices in the table and an offload rule present.
+# Already correct? Real devices in the table and exactly one offload rule.
+# nft prints the inserted `flow offload @ft` back as `flow add @ft`
+# (measured 2026-12-18), so match both spellings; matching only "offload"
+# counted 0 forever, every run rebuilt and rules piled up duplicates.
+# rules != 1 (none, or duplicates) falls through to the rebuild below,
+# which deletes every ft rule first, so it also dedups.
 cur=$(nft list flowtable inet fw4 ft 2>/dev/null)
-rules=$(nft list chain inet fw4 forward 2>/dev/null | grep -c 'flow offload @ft')
+rules=$(nft list chain inet fw4 forward 2>/dev/null | grep -cE 'flow (add|offload) @ft')
 case $cur in *'"sipa_eth0"'*'"wlan0"'*|*'"wlan0"'*'"sipa_eth0"'*)
-    [ "$rules" -gt 0 ] && { echo "flowtable-on: already offloading"; exit 0; } ;;
+    [ "$rules" -eq 1 ] && { echo "flowtable-on: already offloading"; exit 0; } ;;
 esac
 
 # Devices that exist now (usb0 comes and goes with the cable; the next
@@ -59,5 +64,5 @@ nft insert rule inet fw4 forward ct state established,related flow offload @ft |
     echo "flowtable-on: insert offload rule failed" >&2; exit 1; }
 
 touch /tmp/flowtable-on.done
-echo "flowtable-on: $(nft list ruleset 2>/dev/null | grep -c 'flow offload @ft') offload rules, devices:$devs"
+echo "flowtable-on: $(nft list ruleset 2>/dev/null | grep -cE 'flow (add|offload) @ft') offload rules, devices:$devs"
 nft list flowtable inet fw4 ft 2>/dev/null
