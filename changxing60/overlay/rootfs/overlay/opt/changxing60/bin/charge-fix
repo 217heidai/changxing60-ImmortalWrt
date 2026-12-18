@@ -71,8 +71,10 @@
 # mystery write, within one crontab minute.
 #
 # /opt/changxing60/charge-cap (optional, per-mille, e.g. 990 = 99%) caps the top of charge
-# for battery longevity: at/above it REG0x01 CHG_CONFIG is cleared (0x9a -> 0x8a),
-# at/below cap-40 permille it is set back. With VBUS present and CHG_CONFIG=0 the
+# for battery longevity: at/above it REG0x01 CHG_CONFIG is cleared (0x9a -> 0x8a).
+# /opt/changxing60/charge-floor (optional, per-mille) is the resume threshold:
+# at/below it CHG_CONFIG is set back. Without a valid floor (< cap) the resume
+# threshold defaults to cap-40 permille. With VBUS present and CHG_CONFIG=0 the
 # board still runs entirely off VBUS -- the bq2560x is a power-path charger, the
 # battery only floats (measured current_now ~= 0 while plugged) -- so the cap does
 # not unpower anything, it only stops the cell sitting/cycling at the very top.
@@ -160,6 +162,19 @@ if [ -n "$cap" ] && { [ "$cap" -lt 100 ] || [ "$cap" -gt 1000 ]; }; then
 	echo "charge-fix: charge-cap $cap out of range (100-1000 per-mille); ignoring"
 	cap=""
 fi
+# Resume threshold: charge-floor if valid and below cap, else cap-40.
+floor=""
+if [ -n "$cap" ]; then
+	floor=$(cat /opt/changxing60/charge-floor 2>/dev/null)
+	case "$floor" in
+	""|*[!0-9]*) floor="" ;;
+	esac
+	if [ -n "$floor" ] && { [ "$floor" -lt 100 ] || [ "$floor" -ge "$cap" ]; }; then
+		echo "charge-fix: charge-floor $floor invalid (100..cap-1 per-mille); using cap-40"
+		floor=""
+	fi
+	[ -z "$floor" ] && floor=$((cap - 40))
+fi
 val=$(reg 01)
 reg_ok "$val" || val=""
 if [ -z "$cap" ]; then
@@ -181,9 +196,9 @@ else
 			new=$(printf '0x%02x' $((val & ~0x10)))
 			echo "charge-fix: soc ${soc} >= cap $cap -> charge off (REG0x01 $val -> $new)"
 			write_reg 0x01 "$new"
-		elif [ "$soc" -le $((cap - 40)) ] && [ $((val & 0x10)) -eq 0 ]; then
+		elif [ "$soc" -le "$floor" ] && [ $((val & 0x10)) -eq 0 ]; then
 			new=$(printf '0x%02x' $((val | 0x10)))
-			echo "charge-fix: soc ${soc} <= $((cap - 40)) -> charge on (REG0x01 $val -> $new)"
+			echo "charge-fix: soc ${soc} <= floor $floor -> charge on (REG0x01 $val -> $new)"
 			write_reg 0x01 "$new"
 		fi
 	fi
