@@ -586,9 +586,14 @@ watch() {
             fi
             rx_last=$rx_now
             # Idle, so ask the far side. Every third tick (~90 s): often enough to catch a wedged
-            # call quickly, rare enough not to keep waking the radio for no reason.
+            # call quickly, rare enough not to keep waking the radio for no reason. But once a
+            # probe has failed, ask again next tick (~30 s) instead of waiting out the cadence:
+            # 2026-12-18 the PDP session wedged minutes after a cold boot (address present,
+            # rx_packets stuck at 55, sipa transfer errors, ping/DNS/HTTP all dead) and a plain
+            # ifdown/ifup restored it in 5 s -- the outage was mostly this loop's own delay
+            # (3 probes at 90 s cadence ~= 4.5 min before repairing).
             ticks=$((ticks + 1))
-            [ $((ticks % 3)) -eq 0 ] || continue
+            if [ "$unreach" -eq 0 ] && [ $((ticks % 3)) -ne 0 ]; then continue; fi
             if probe_ok; then
                 unreach=0; backoff=0; bad_since=0
                 set_health ok
@@ -597,8 +602,9 @@ watch() {
             set_health dead
             bad_since=$(bad_clock "$bad_since")
             unreach=$((unreach + 1))
-            # A probe can be lost on a healthy call; three in a row cannot.
-            if [ "$unreach" -lt 3 ]; then
+            # probe_ok already tries every ping target plus DNS and HTTP, so two consecutive
+            # failures 30 s apart cannot be one lost probe on a healthy call.
+            if [ "$unreach" -lt 2 ]; then
                 maybe_reboot "$bad_since" "$last_try"
                 continue
             fi
@@ -631,11 +637,14 @@ watch() {
             maybe_reboot "$bad_since" "$bad_since"
             continue
         fi
-        # At most one repair per 10 minutes. The outage this replaces was built from retrying an
+        # At most one repair per 3 minutes. The outage this replaces was built from retrying an
         # attach on a port that was already attached; a tight loop here would rebuild exactly that.
+        # 3 min still cannot storm (netifd pending + attach lock guard the overlap), and the old
+        # 10 min meant a wedged PDP session -- which one ifdown/ifup clears in seconds, measured
+        # 2026-12-18 -- could sit dead long after it was diagnosed.
         read -r now _ < /proc/uptime 2>/dev/null || now=0
         now=${now%.*}
-        if [ $((now - last_try)) -lt 600 ]; then
+        if [ "$last_try" -ne 0 ] && [ $((now - last_try)) -lt 180 ]; then
             # Rate-limited, so this tick is a chance to ask the last resort. $2 = bad_since when no
             # repair has run yet would read as "a repair began when the call went bad", which is not
             # true -- pass last_try, which is 0 until one really has.
