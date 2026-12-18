@@ -1,5 +1,5 @@
 /* changxing60-screen -- OpenWrt status page on the 7552N's internal 854x480 MIPI panel, plus the
- * power-key screen on/off, volume-key brightness (five steps, remembered across reboots).
+ * power-key screen on/off, volume-key brightness (four steps, remembered across reboots).
  *
  * Why it looks like this:
  *  - The kernel has no fbdev (/dev/fb0 does not exist: CONFIG_FB and DRM_FBDEV_EMULATION are both
@@ -9,7 +9,7 @@
  *  - The power key is on gpio-keys /dev/input/event0 (KEY_POWER=116). There is no acpid here, so
  *    without this program the key does nothing at all; we bind it to the backlight and nothing else.
  *    One short press toggles the panel on/off (keeping the brightness step); the volume keys walk
- *    the five brightness steps, kept in /etc/changxing60/backlight. A long press is still the
+ *    the four brightness steps, kept in /etc/changxing60/backlight. A long press is still the
  *    PMIC's power-off: no software handler here must shadow it.
  *
  * Data sources are read-only and never touch the modem's AT port -- an AT query on a live data call
@@ -532,15 +532,14 @@ static int backlight_find(void)
  * here claimed the tree described no volume keys; that was read off a bitmap with the two 64-bit
  * halves the wrong way round.) The volume branches below therefore run on real presses, and while
  * a call is up they are the call's own controls -- see handle_key(). */
-static int bl_levels[] = { 100, 75, 50, 25, 0 };   /* percent */
+static int bl_levels[] = { 100, 75, 50, 25 };   /* percent; volume-down stops at the darkest step, only the power key blanks */
 #define BL_N ((int)(sizeof bl_levels / sizeof bl_levels[0]))
 static int bl_index = 0;
 static int screen_on = 1;
 
 /* The step is remembered across reboots: asking for a dim page is asking for it to stay dim, and
  * this panel is the device's only display. /etc sits on the persistent ext4 rootfs, not a tmpfs.
- * Step 0 is "backlight off", not "screen off" -- the panel keeps scanning the last frame, and the
- * next press brings it back at 100%. */
+ * There is no "off" step: volume-down stops at the darkest step, and only the power key blanks. */
 static char bl_state[64] = "/etc/changxing60/backlight";
 
 static void backlight_save(void)
@@ -560,6 +559,7 @@ static void backlight_load(void)
 	if (fscanf(f, "%d", &v) != 1) v = -1;
 	fclose(f);
 	if (v < 0) return;
+	if (v == 0) { bl_index = BL_N - 1; return; }   /* saved "off" step from an older build: darkest, not blank */
 	for (int i = 0; i < BL_N; i++)
 		if (bl_levels[i] == v) { bl_index = i; return; }
 	/* a hand-edited file, or a step this build no longer offers: keep the default rather than

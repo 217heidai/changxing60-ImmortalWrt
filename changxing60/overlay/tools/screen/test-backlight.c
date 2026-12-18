@@ -112,9 +112,9 @@ int main(void)
 	handle_key(KEY_VOLUMEDOWN, 1);
 	expect(bl_levels[bl_index], 25, "volume down -> dimmer");
 	handle_key(KEY_VOLUMEDOWN, 1);
-	expect(bl_levels[bl_index], 0, "volume down again -> off");
+	expect(bl_levels[bl_index], 25, "volume down again -> darkest");
 	handle_key(KEY_VOLUMEDOWN, 1);
-	expect(bl_levels[bl_index], 0, "volume down stops at off");
+	expect(bl_levels[bl_index], 25, "volume down stops at darkest");
 	bl_index = 0;
 	handle_key(KEY_VOLUMEUP, 1);
 	expect(bl_levels[bl_index], 100, "volume up stops at full");

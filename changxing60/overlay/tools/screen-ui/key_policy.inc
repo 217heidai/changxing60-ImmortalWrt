@@ -49,8 +49,8 @@ static void handle_key(__u16 code, __s32 value)
 		backlight_apply();
 		backlight_save();
 	} else if (code == KEY_VOLUMEDOWN) {
-		/* Volume down = dimmer.  Stepping all the way down turns the backlight off; the next
-		 * short press of the power key wakes at full brightness. */
+		/* Volume down = dimmer, stopping at the darkest step; it never blanks the panel.
+		 * Only a short press of the power key turns the screen off. */
 		if (bl_index < BL_N - 1) bl_index++;
 		backlight_apply();
 		backlight_save();
