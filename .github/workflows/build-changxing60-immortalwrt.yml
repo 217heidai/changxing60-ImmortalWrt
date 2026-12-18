@@ -1130,8 +1130,8 @@ jobs:
 
       # Same final package as the artifact above, but on a GitHub
       # Release so it stays downloadable after the artifact expires.
-      # Tag/title are the zip stem (date-version-rev-runid), unique
-      # per run; a re-run of this job re-uploads with --clobber.
+      # Tag/title are the build date (YYYYMMDD, TZ=CST-8 above);
+      # a same-day re-run re-uploads to that release with --clobber.
       - name: Publish the finished package to a GitHub Release
         if: steps.dumps.outputs.present == 'true' && inputs.publish
         env:
@@ -1139,7 +1139,7 @@ jobs:
           ZIP: ${{ steps.package-check.outputs.zip_path }}
           SHA256: ${{ steps.package-check.outputs.sha256_path }}
         run: |
-          tag=$(basename "$ZIP" .zip)
+          tag=$(date +%Y%m%d)
           notes="changxing60 ImmortalWrt installer package (flash this zip).
 
           Commit: $GITHUB_SHA
