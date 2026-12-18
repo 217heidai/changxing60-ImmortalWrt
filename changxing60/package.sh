@@ -29,9 +29,9 @@
 #   flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
 #   storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh
 #   part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh
-# The CI workflow populates it from e5-linux (openwrt/bundle/, tools/,
-# boot/, and the installer/ submodule). The packager only copies these
-# files; it never modifies them.
+# The CI workflow stages it from the vendored changxing60/installer-bundle/
+# (see its README.md; the upstream e5-linux repo is gone). The packager
+# only copies these files; it never modifies them.
 #
 # The mu300 tree must contain (after fetch-mu300.sh + apply-overlay.sh):
 #   boot/build-boot-image.py boot/init boot/module-order.txt

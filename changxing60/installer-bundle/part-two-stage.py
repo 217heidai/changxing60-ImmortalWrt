@@ -1,0 +1,607 @@
+"""Destructive userdata preparation followed by installation from stock Android.
+
+Loaded by flash.py (also by its frozen exe); no device access on import.
+The PC transaction survives factory reset. No OpenWrt payload is stored in data
+until stock recovery has finished and the user grants adb/su again.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import struct
+import time
+import uuid
+
+
+def storage_api():
+    helper = Path(__file__).with_name('storage-api.py')
+    if not helper.is_file():
+        helper = Path(__file__).resolve().parents[2] / 'installer/backend/storage.py'
+    return runpy.run_path(str(helper))
+
+
+def recovery_message_kind(raw):
+    """Accept only an empty BCB or the exact bootloader-only command.
+
+    Status, recovery arguments, stage and vendor/reserved bytes must all be
+    empty. A bootloader request is not a recovery/OTA request, but must be
+    backed up and cleared before arming an explicitly confirmed installation.
+    """
+    if len(raw) != 2048:
+        raise ValueError('Incomplete misc recovery message / misc 恢复消息读取不完整')
+    if raw == bytes(2048):
+        return 'empty'
+    if raw == b'bootonce-bootloader'.ljust(2048, b'\0'):
+        return 'bootloader-only'
+    raise ValueError('An existing recovery/update request or unknown misc content is present; '
+                     'finish it before preparing data / misc 中存在恢复、升级请求或未知内容，请先处理后再安装')
+
+
+def clear_bootloader_command_script(raw, control):
+    if recovery_message_kind(raw) != 'bootloader-only' or len(control) != 32:
+        raise ValueError('Invalid bootloader-command clearance evidence')
+    before = hashlib.sha256(raw).hexdigest()
+    empty = hashlib.sha256(bytes(2048)).hexdigest()
+    bc = hashlib.sha256(control).hexdigest()
+    return (
+        'set -e; '
+        'bcb_hash() { dd if=/dev/block/by-name/misc bs=2048 count=1 2>/dev/null | sha256sum | cut -d " " -f1; }; '
+        'bc_hash() { dd if=/dev/block/by-name/misc bs=1 skip=2048 count=32 2>/dev/null | sha256sum | cut -d " " -f1; }; '
+        f'[ "$(bcb_hash)" = {before} ] && [ "$(bc_hash)" = {bc} ] || '
+        '{ echo "misc changed since backup; nothing cleared" >&2; exit 1; }; '
+        'dd if=/dev/zero of=/dev/block/by-name/misc bs=32 count=1 conv=notrunc,fsync; '
+        f'[ "$(bcb_hash)" = {empty} ] && [ "$(bc_hash)" = {bc} ] || '
+        '{ echo "misc command clearance readback failed; do not reboot" >&2; exit 1; }')
+
+
+def boot_command(image, option):
+    if not re.fullmatch(r'e5\.(?:root=part|part_prepare=[0-9a-f]{32}:[0-9a-f]{32}:(?:mmcblk[0-9]+p|sd[a-z]+)[1-9][0-9]*:(?:[0-9]+:){4}[0-9a-f]{64})', option):
+        raise ValueError('invalid partition boot request')
+    if len(image) < 1584 or image[:8] != b'ANDROID!' or struct.unpack_from('<I', image, 40)[0] != 4:
+        raise ValueError('expected Android boot header v4')
+    command = image[44:1580].split(b'\0', 1)[0].decode('ascii')
+    if 'e5.part_v=2' not in command.split():
+        raise ValueError('boot image lacks two-stage installer v2; rebuild the package first')
+    if any(x.startswith(('e5.part_prepare=', 'e5.root=')) for x in command.split()):
+        raise ValueError('boot already has a partition installation override')
+    updated = (command + ' ' + option).encode('ascii')
+    if len(updated) >= 1536:
+        raise ValueError('boot command line is full')
+    result = bytearray(image)
+    result[44:1580] = updated.ljust(1536, b'\0')
+    here = Path(__file__).resolve().parent
+    parser = here / 'boot-args.sh'
+    if not parser.is_file():
+        # Source checkout; packaged helpers live together in scripts/installer.
+        parser = here.parents[1] / 'boot/boot-args.sh'
+    if not parser.is_file():
+        raise ValueError('Package is missing the embedded boot request reader; nothing written')
+    append = runpy.run_path(str(here / 'boot-slots.py'))['append_ramdisk']
+    return append(bytes(result), {'etc/boot-args.sh': parser.read_bytes(),
+                                 'etc/e5/boot-request': (option + '\n').encode('ascii')})
+
+
+def save(path, state):
+    tmp = path.with_suffix('.tmp')
+    with tmp.open('w', encoding='utf-8') as stream:
+        json.dump(state, stream, indent=2, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def validate_state(state):
+    if state.get('version') != 2 or state.get('phase') not in ('prepared', 'rearming', 'awaiting-android', 'writing', 'installed', 'complete'):
+        raise ValueError('invalid transaction or unsupported state')
+    if not re.fullmatch('[0-9a-f]{32}', state.get('token', '')):
+        raise ValueError('invalid transaction token')
+    if 'prepared_token' in state and not re.fullmatch('[0-9a-f]{32}',state['prepared_token']):
+        raise ValueError('invalid original preparation token')
+    if 'android_slot' in state or 'linux_slot' in state:
+        if state.get('android_slot') not in ('a', 'b') or state.get('linux_slot') != ('b' if state['android_slot'] == 'a' else 'a'):
+            raise ValueError('invalid transaction slot roles')
+    for key in ('need', 'target', 'raw_size'):
+        value = state.get(key)
+        if type(value) is not int or not 0 < value < 1 << 40:
+            raise ValueError('invalid transaction size')
+    if state['need'] % 2048 or state['target'] % 2048 or state.get('grow') not in (0, 1):
+        raise ValueError('unaligned transaction size')
+    for key in ('apn', 'ssid', 'key'):
+        value = state.get(key)
+        if not isinstance(value, str) or any(c in value for c in "'\r\n\x00"):
+            raise ValueError('invalid saved settings')
+
+
+def probe(g):
+    script = g['storage_script']() + r"""
+set -e
+disk=$(e5_storage_disk)
+cid=$(e5_storage_identity "$disk")
+for name in userdata e5root; do
+    node=$(e5_storage_part "$name" "$disk") || continue
+    printf '%s %s %s %s PARTNAME=%s\n' "$node" "$cid" "$(cat /sys/class/block/$node/start)" "$(cat /sys/class/block/$node/size)" "$name"
+done
+"""
+    raw = g['su_checked']('读取设备及分区身份 / reading device geometry', script)
+    rows = {}
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) != 5:
+            continue
+        node, cid, start, size, name = fields
+        storage_api()['disk_node'](node)
+        if not re.fullmatch('[0-9a-f]{32}', cid):
+            raise ValueError('unsupported device identity')
+        name = name.removeprefix('PARTNAME=')
+        if name not in ('userdata', 'e5root') or name in rows:
+            raise ValueError('ambiguous partition name')
+        rows[name] = dict(node=node, cid=cid, start=int(start), size=int(size))
+    return rows
+
+
+def verify_geometry(state, rows):
+    data, root = rows.get('userdata', {}), rows.get('e5root', {})
+    expected = state['data']
+    if (data.get('cid') != expected['cid'] or data.get('node') != expected['node'] or
+        data.get('start') != expected['start'] or data.get('size') != state['target'] or
+        root.get('cid') != expected['cid'] or root.get('start') != state.get('root_start', expected['start'] + state['target']) or
+        root.get('size') != state['need'] or
+        re.sub(r'(?:p)?[0-9]+$', '', root.get('node', '')) != re.sub(r'(?:p)?[0-9]+$', '', expected['node'])):
+        raise ValueError('device/partition geometry differs from the saved transaction; nothing written')
+    return '/dev/block/' + root['node']
+
+
+def backup(g, remote, local):
+    temp = g['TMP'] + '/e5-prepare-backup'
+    g['su_checked']('备份 / backup', f'dd if={remote} of={temp} bs=1048576; chmod 644 {temp}')
+    g['adb']('pull', temp, str(local), check=True)
+    if g['sha256'](str(local)) != g['su'](f'sha256sum {remote}').split()[0]:
+        raise ValueError('device backup checksum mismatch')
+    g['su_checked']('清理临时备份 / cleanup', f'rm -f {temp}')
+
+
+def gpt_ranges(g, data):
+    disk = storage_api()['disk_node'](data['node'])
+    info = g['su_checked']('读取 GPT 几何 / reading GPT geometry',
+        f'cat /sys/class/block/{disk}/size /sys/class/block/{disk}/queue/logical_block_size').split()
+    sectors, block = map(int, info)
+    commands = storage_api()['gpt_header_commands']({'NODE':data['node'], 'SECTOR_SIZE':block, 'DISK_SIZE':sectors})
+    headers = [bytes.fromhex(g['su_checked']('校验 GPT 头 / checking GPT headers', command+' | od -An -tx1 -v')) for command in commands]
+    helper = Path(__file__).with_name('gpt-api.py')
+    if not helper.is_file(): helper = Path(__file__).resolve().parents[2] / 'installer/backend/gpt.py'
+    front, tail = runpy.run_path(str(helper))['gpt_backup_layout'](*headers, sectors)
+    return disk, sectors, [('gpt-primary.bin',0,front),('gpt-backup.bin',tail,sectors-tail)]
+
+
+def backup_gpt(g, data, directory):
+    disk, sectors, ranges = gpt_ranges(g, data)
+    for name, start, count in ranges:
+        remote = '/data/local/tmp/e5-gpt-backup'
+        g['su_checked']('备份 GPT / backing up GPT',
+            f'dd if=/dev/block/{disk} of={remote} bs=512 skip={start} count={count}; chmod 644 {remote}')
+        local = directory/name
+        g['adb']('pull', remote, str(local), check=True)
+        if local.stat().st_size != count*512 or g['sha256'](str(local)) != g['su'](f'sha256sum {remote}').split()[0]:
+            raise ValueError('GPT backup failed')
+        g['su_checked']('清理临时 GPT / cleanup', f'rm -f {remote}')
+
+
+def flash_boot(g, path):
+    _, linux = g['current_slots']()
+    payload = g['bind_boot_image'](path.read_bytes())
+    bound = path.with_name(path.stem + '-device.img')
+    bound.write_bytes(payload)
+    remote = g['TMP'] + '/e5-two-stage-boot.img'
+    g['push'](str(bound), remote, 'boot.img')
+    g['su_checked'](f'写入并校验 {linux.upper()} 槽 / writing slot {linux.upper()}',
+        f'dd if={remote} of=/dev/block/by-name/boot_{linux} bs=1048576 conv=fsync; '
+        f'[ "$(sha256sum /dev/block/by-name/boot_{linux} | cut -d " " -f1)" = {g["sha256"](str(bound))} ]; '
+        f'rm -f {remote}', **({'effect': 'boot-image-' + path.name} if g.get('GUI') else {}))
+
+
+def start(g, a, node, part_mib, data_mib, grow, raw_size, apn, ssid, key):
+    files = Path(g['F'])
+    normal = (files / 'boot.img').read_bytes()
+    # Refuse stale packages BEFORE modifying boot chain or partitions.
+    boot_command(normal, 'e5.root=part')
+    for name in ('ext4-tools.tar', 'install-lock-tools.tar', 'part-write.sh', 'nv-persistence.py'):
+        if not (files / name).is_file():
+            raise ValueError('new package required: missing ' + name)
+    rows = probe(g)
+    if 'e5root' in rows or rows.get('userdata', {}).get('node') != node:
+        raise ValueError('unexpected existing root or userdata')
+    data = rows['userdata']
+    if data['start'] % 2048 or data_mib * 2048 + part_mib * 2048 > data['size']:
+        raise ValueError('unaligned or oversized partition plan')
+    # Stock recovery, not a mainline mkfs on encrypted raw sectors, performs
+    # Android's wipe including device-specific hooks and metadata setup.
+    # Zero BCB only (0..2047, AOSP bootloader_message); the vendor flashing
+    # tool's erase-userdata writes the same 0x800 block with the same strings.
+    bcb_hex = g['su_checked']('检查 recovery 请求 / checking recovery request',
+        'dd if=/dev/block/by-name/misc bs=1 count=2048 2>/dev/null | od -An -tx1 -v')
+    bcb = bytes.fromhex(bcb_hex)
+    bcb_kind = recovery_message_kind(bcb)
+    if bcb_kind == 'bootloader-only' and g['sh']('getprop sys.boot_completed').strip() != '1':
+        raise ValueError('Wait for Android to finish booting before replacing the bootloader request / 请等待 Android 完成启动')
+    directory = Path(g['GUI'].backup_base() if g.get('GUI') else g['B']) / 'backups' / ('part-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+    directory.mkdir(parents=True)
+    path = directory / 'transaction.json'
+    bc = g['read_boot_control']()
+    android, linux = g['current_slots']()
+    backup(g, '/dev/block/by-name/boot_' + linux, directory / ('boot-' + linux + '-before.img'))
+    backup_gpt(g, data, directory)
+    (directory / 'boot-control-before.bin').write_bytes(bc)
+    (directory / 'bcb-before.bin').write_bytes(bcb)
+    token = uuid.uuid4().hex
+    state = dict(version=2, phase='prepared', token=token, serial=g['adb']('get-serialno').strip(),
+        model=g['sh']('getprop ro.product.model').strip(), data=data,
+        android_slot=android, linux_slot=linux,
+        target=data_mib * 2048, need=part_mib * 2048, grow=grow,
+        boot_sha=g['sha256'](str(files/'boot.img')), image_sha=g['sha256'](str(files/'openwrt.ext4.gz')),
+        raw_size=raw_size, apn=apn, ssid=ssid, key=key, request_handoff=1)
+    # State lives on the PC, including credentials; do not publish backups.
+    save(path, state)
+    if g.get('GUI'): g['GUI'].saved(path, state)
+    request = ':'.join(map(str, (token, data['cid'], node, data['start'], data['size'],
+                                state['target'], state['need'], bc.hex())))
+    temporary = directory / 'boot-prepare.img'
+    temporary.write_bytes(boot_command(normal, 'e5.part_prepare=' + request))
+    g['bootchain']('sync')
+    g['su_checked']('保存启动链备份 / retaining boot-chain backups',
+        'mkdir -p /data/adb/e5-bootchain; tar -cf /data/local/tmp/e5-chain-backup.tar -C /data/adb e5-bootchain; '
+        'chmod 644 /data/local/tmp/e5-chain-backup.tar')
+    g['adb']('pull', '/data/local/tmp/e5-chain-backup.tar', str(directory/'bootchain.tar'), check=True)
+    if g['sha256'](str(directory/'bootchain.tar')) != g['su']('sha256sum /data/local/tmp/e5-chain-backup.tar').split()[0]:
+        raise ValueError('boot chain PC backup checksum mismatch')
+    flash_boot(g, temporary)
+    if bcb_kind == 'bootloader-only':
+        g['su_checked']('清除已备份的 bootloader 单次请求并回读 / clearing backed-up one-time bootloader request',
+            clear_bootloader_command_script(bcb, bc),
+            **({'effect': 'two-stage-clear-bootloader-command'} if g.get('GUI') else {}))
+    g['arm_slot_b']()
+    print('\n第一阶段已就绪：重启后重建分区，进入原厂 recovery 清空数据，再回 Android。')
+    print('首次开机的离线缩容通常需要数分钟，数据较多或闪存较慢时更久；请保持供电，不要中断。')
+    print('缩容完成后会自动重启；原厂 recovery 清空数据还可能再次重启，然后回到 Android。')
+    print('The first offline resize can take several minutes; keep power connected. It reboots after resizing.')
+    print('请重新完成首次设置、开启 USB 调试，并恢复 Magisk/Shell root 授权。')
+    print('续装记录（请保留）：' + str(path))
+    print('如 recovery 要求确认清空数据，请在设备上确认；不要重复运行第一阶段。')
+    state['phase'] = 'awaiting-android'
+    save(path, state)
+    if g.get('GUI'): g['GUI'].saved(path, state)
+    # The erase was confirmed in install_part. Reboot is part of this two-stage
+    # operation, unlike the legacy path which remains manually rebooted.
+    g['adb']('reboot', check=True)
+    wait_android(g, a, path, state)
+
+
+def wait_android(g, a, path, state):
+    if g.get('GUI'): return g['GUI'].wait_android(g, a, path, state)
+    print('等待新的 Android 和 USB/Shell 授权；可 Ctrl+C，之后用 --resume-part transaction.json 续装。', flush=True)
+    time.sleep(8)
+    since = time.monotonic()
+    last_notice = 0
+    while True:
+        ready = False
+        try:
+            devices = [x.split()[0] for x in g['adb']('devices', timeout=10).splitlines()[1:]
+                       if x.strip().endswith('\tdevice')]
+            if devices == [state['serial']] and g['sh']('getprop sys.boot_completed', timeout=10).strip() == '1':
+                g['android_checks']()
+                ready = True
+        except (SystemExit, OSError, __import__('subprocess').TimeoutExpired):
+            pass
+        if ready:
+            verify_geometry(state, probe(g))
+            break
+        if time.monotonic() - last_notice >= 30:
+            print('等待 Android 完成设置及 ADB/root 授权，已等待 %d 秒。' % (time.monotonic()-since), flush=True)
+            last_notice = time.monotonic()
+        time.sleep(5)
+    finish(g, a, path, state)
+
+
+def resume(g, a):
+    path = Path(a.resume_part).resolve()
+    state = json.loads(path.read_text(encoding='utf-8'))
+    validate_state(state)
+    g['find_adb']()
+    g['android_checks']()
+    finish(g, a, path, state)
+
+
+def retry_missing_request(g, a, path, state, rows):
+    """Repair an old header-only handoff only when BOTH GPT copies are original.
+
+    This is not a geometry override: a partial carve, a missing backup, or a
+    second unsuccessful boot with the embedded request must stop for inspection.
+    """
+    if (state['phase'] not in ('awaiting-android', 'rearming') or
+            state.get('request_handoff') and state['phase'] != 'rearming' or
+            set(rows) != {'userdata'} or rows['userdata'] != state['data']):
+        raise ValueError('Partition preparation did not complete; keep backups and inspect the device / '
+                         '分区准备未完成，请保留备份并检查设备，不会重复缩容或格式化')
+    directory = path.parent
+    normal = (Path(g['F'])/'boot.img').read_bytes()
+    for name, size in [('boot-'+state['linux_slot']+'-before.img', len(normal)), ('bootchain.tar', None)]:
+        backup_file = directory/name
+        if not backup_file.is_file() or (backup_file.stat().st_size != size if size is not None else not backup_file.stat().st_size):
+            raise ValueError('Original boot backups missing or truncated; preparation not retried')
+    disk, sectors, ranges = gpt_ranges(g, state['data'])
+    # No new backup replaces the originals. adb pull uses a separate temporary
+    # host directory; full byte equality includes every unrelated GPT entry.
+    with __import__('tempfile').TemporaryDirectory() as work:
+        for name, start, count in ranges:
+            before = directory/name
+            if not before.is_file() or before.stat().st_size != count*512:
+                raise ValueError('Original GPT backup missing or truncated; preparation not retried')
+            remote = g['TMP'] + '/e5-gpt-recheck'
+            g['su_checked']('复核原始 GPT / verifying original GPT',
+                f'dd if=/dev/block/{disk} of={remote} bs=512 skip={start} count={count}; chmod 644 {remote}')
+            local = Path(work)/name
+            g['adb']('pull', remote, str(local), check=True)
+            digest = g['su'](f'sha256sum {remote}').split()[0]
+            g['su_checked']('清理 GPT 复核文件 / cleanup', f'rm -f {remote}')
+            if (local.stat().st_size != count*512 or g['sha256'](str(local)) != digest or
+                    local.read_bytes() != before.read_bytes()):
+                raise ValueError('GPT differs from original backup; preparation not retried / GPT 与原始备份不符，禁止重新准备')
+    bcb = bytes.fromhex(g['su_checked']('复核 recovery 请求 / checking recovery request',
+        'dd if=/dev/block/by-name/misc bs=1 count=2048 2>/dev/null | od -An -tx1 -v'))
+    if recovery_message_kind(bcb) != 'empty':
+        raise ValueError('Pending bootloader/recovery request; preparation not retried')
+    control = g['read_boot_control']()
+    runpy.run_path(str(Path(__file__).with_name('boot-slots.py')))['validate_control'](control, state['android_slot'])
+    # Backup evidence also has to contain a valid original Android fallback.
+    before_control = (directory/'boot-control-before.bin').read_bytes()
+    runpy.run_path(str(Path(__file__).with_name('boot-slots.py')))['validate_control'](before_control, state['android_slot'])
+    g['install_preflight']()
+    request = ':'.join(map(str, (state['token'], state['data']['cid'], state['data']['node'],
+        state['data']['start'], state['data']['size'], state['target'], state['need'], before_control.hex())))
+    temporary = directory/'boot-prepare-embedded.img'
+    temporary.write_bytes(boot_command(normal, 'e5.part_prepare='+request))
+    state.update(phase='rearming', request_handoff=1)
+    save(path, state)
+    if g.get('GUI'): g['GUI'].saved(path, state)
+    print('原始 GPT 与两份备份一致：修复第一阶段启动请求后重新准备；保留原备份与事务。', flush=True)
+    flash_boot(g, temporary)
+    g['arm_slot_b']()
+    state['phase'] = 'awaiting-android'
+    save(path, state)
+    if g.get('GUI'): g['GUI'].saved(path, state)
+    g['adb']('reboot', check=True)
+    wait_android(g, a, path, state)
+
+
+def installed_settings(g):
+    """The settings of the system already on e5root, when it can still be read.
+
+    Best effort on purpose: a rewrite is about to replace that filesystem, so an
+    unreadable one must not stop it.  (The M8's e5root was found with a damaged
+    journal -- ext4_get_journal_inode: checksum invalid -- which made the mount
+    fail; there is nothing to preserve in that case.)  su_checked is wrong here:
+    it wraps the command in `set -e`, so a failing mount aborts before any
+    fallback.  The values that cannot be read come from the command line and the
+    defaults instead.
+    """
+    mount = '/data/local/tmp/e5-reinstall-mnt'
+    text = g['su'](
+        f'rm -rf {mount}; mkdir -p {mount}; '
+        f'if mount -t ext4 -o ro,noload /dev/block/by-name/e5root {mount} 2>/dev/null; then '
+        f'cat {mount}/etc/e5/install.conf 2>/dev/null; umount {mount} 2>/dev/null; '
+        f'else echo __E5_NO_OLD_SYSTEM__; fi; true')
+    if '__E5_NO_OLD_SYSTEM__' in text:
+        print('   现有系统的设置读不出来（e5root 挂载失败，多半文件系统已损坏）；'
+              '沿用命令行与默认值 / could not read the installed settings; using the command line and defaults')
+    out = {}
+    for name, key in (('apn', 'E5_APN'), ('ssid', 'E5_WIFI_SSID'), ('key', 'E5_WIFI_KEY')):
+        found = re.search(rf"^{key}='([^'\n]*)'", text, re.M)
+        if found:
+            out[name] = found.group(1)
+    return out
+
+
+def reinstall(g, a):
+    """Overwrite an existing internal-partition installation.
+
+    What a re-install needs, and all it does: userdata, its filesystem and the
+    partition table stay untouched, the e5root filesystem is written again from
+    this package (with the settings the installed system already has), and
+    boot_b is replaced and slot b armed.  No preparation stage, no wipe.
+    """
+    files = Path(g['F'])
+    for name in ('ext4-tools.tar', 'install-lock-tools.tar', 'part-write.sh', 'nv-persistence.py'):
+        if not (files / name).is_file():
+            raise ValueError('new package required: missing ' + name)
+    # Refuse a stale package before touching boot_b or the partition.
+    boot_command((files / 'boot.img').read_bytes(), 'e5.root=part')
+    g['find_adb']()
+    g['android_checks']()
+    rows = probe(g)
+    if 'e5root' not in rows or 'userdata' not in rows:
+        raise ValueError('this device has no internal partition installation to rewrite')
+    data, root = rows['userdata'], rows['e5root']
+    if storage_api()['disk_node'](data['node']) != storage_api()['disk_node'](root['node']):
+        raise ValueError('userdata and e5root are not on the same disk')
+    old = installed_settings(g)
+    apn = a.apn or old.get('apn', '')
+    ssid = a.ssid or old.get('ssid', '') or g['default_hotspot_name']()
+    key = a.wifi_key or old.get('key', '') or uuid.uuid4().hex[:12]
+    if not 8 <= len(key) <= 63:
+        raise ValueError('the hotspot key must have 8-63 characters')
+    for value in (apn, ssid, key):
+        if any(c in value for c in "'\r\n\x00"):
+            raise ValueError('invalid saved settings')
+    if not a.y and not g['confirm'](
+            f'   覆盖重装 {root["node"]}（{root["size"] * 512 // (1 << 20)} MiB）：'
+            'e5root 里现有系统及其配置会被替换，Android 数据与分区表不动。'
+            '输入 yes 继续 / type yes to continue: ', word='yes'):
+        raise ValueError('aborted: nothing was written')
+    state = dict(version=2, phase='writing', token=uuid.uuid4().hex,
+                 serial=g['adb']('get-serialno').strip(),
+                 model=g['sh']('getprop ro.product.model').strip(),
+                 android_slot=g['current_slots']()[0], linux_slot=g['current_slots']()[1],
+                 data=data, target=data['size'], need=root['size'], grow=int(getattr(a, 'grow_fs', True) is not False),
+                 boot_sha=g['sha256'](str(files/'boot.img')),
+                 image_sha=g['sha256'](str(files/'openwrt.ext4.gz')),
+                 raw_size=g['gz_usize'](str(files/'openwrt.ext4.gz')),
+                 apn=apn, ssid=ssid, key=key)
+    validate_state(state)
+    directory = Path(g['GUI'].backup_base() if g.get('GUI') else g['B']) / 'reinstalls' / (time.strftime('%Y%m%d-%H%M%S') + '-' + state['token'][:8])
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / 'transaction.json'
+    save(path, state)
+    if g.get('GUI'): g['GUI'].saved(path, state)
+    print(f'''
+   覆盖重装 / rewriting the existing installation
+   e5root: {root["node"]} ({root["size"] * 512 // (1 << 20)} MiB), userdata 不动
+   Android 用户数据、分区表、userdata 文件系统都保留；会重写 e5root 并刷新 boot_b。
+   hotspot: {ssid}   密码 / key: {key}
+   事务记录 / transaction: {path}''')
+    finish(g, a, path, state)
+
+
+def recover_free_slots(g, path, state):
+    """Repair the omitted roles of old GUI free-space records from PC evidence.
+
+    Never infer the original role from the currently booted slot. The host
+    transaction already persisted that role before committing the root GPT.
+    """
+    if 'android_slot' in state or 'linux_slot' in state or 'root_start' not in state:
+        return
+    context = getattr(g.get('GUI'), 'ctx', None)
+    record = getattr(context, 'record', {})
+    device = record.get('device', {})
+    storage = device.get('storage', {})
+    if (record.get('package', {}).get('adapter') != 'e5' or
+        record.get('choices', {}).get('method') != 'part' or
+        record.get('plan', {}).get('gap_start') != state['root_start'] or
+        record.get('effects', {}).get('gpt-free-space', {}).get('state') != 'done' or
+        not record.get('legacy') or Path(record['legacy']).resolve() != Path(path).resolve() or
+        device.get('slot') not in ('_a', '_b') or device.get('serial') != state.get('serial') or
+        device.get('cid') != state.get('data', {}).get('cid') or
+        any(storage.get(k) != state.get('data', {}).get(v) for k,v in
+            (('NODE','node'),('CID','cid'),('START','start'),('SIZE','size')))):
+        raise ValueError('Missing original slot evidence for free-space resume / 空闲区续装记录缺少原始槽位证据，不能猜测槽位')
+    android = device['slot'][1:]
+    state.update(android_slot=android, linux_slot='b' if android == 'a' else 'a')
+    save(Path(path), state)
+    g['GUI'].saved(path, state)
+
+
+def prepared_root_token(g, root, data):
+    """Recognize a never-written free-space root from its original PC proof.
+
+    A new reinstall transaction has a different token. Do not treat arbitrary
+    unreadable roots as empty, or accept an unbound marker alone as evidence.
+    """
+    gui = g.get('GUI')
+    context = getattr(gui,'ctx',None)
+    if not context or not getattr(context,'store',None): return None
+    raw = gui.read_legacy(__import__('types').SimpleNamespace(serial=g['SERIAL']),
+                          'dd if=/dev/block/'+root['node']+' bs=4096 count=2 2>/dev/null')
+    if len(raw) != 8192: raise ValueError('Incomplete prepared-root read')
+    marker = re.fullmatch(rb'E5-PART-PREPARED-V2 ([0-9a-f]{32})\n\x00*',raw[:512])
+    if not marker or raw[1080:1082] == b'\x53\xef' or raw[1024:1028] == bytes.fromhex('1020f5f2'):
+        return None
+    token = marker[1].decode('ascii')
+    for original in context.store.list():
+        device = original.get('device',{})
+        if (original.get('choices',{}).get('method') != 'part' or
+                original.get('package',{}).get('adapter') != 'e5' or
+                original.get('package',{}).get('profile') != g['package_profile']()['profile'] or
+                device.get('serial') != g['SERIAL'] or device.get('cid') != data['cid'] or
+                device.get('slot') != '_'+g['current_slots']()[0] or
+                original.get('effects',{}).get('gpt-free-space',{}).get('state') != 'done' or
+                original.get('plan',{}).get('gap_start') != root['start'] or
+                original.get('plan',{}).get('openwrt_bytes') != root['size']*512 or
+                not original.get('legacy')):
+            continue
+        try:
+            prior_path = Path(original['legacy']).resolve()
+            if not prior_path.is_relative_to(context.store.directory(original['id']).resolve()): continue
+            prior = json.loads(prior_path.read_text(encoding='utf-8'))
+        except (OSError,ValueError):
+            continue
+        if (prior.get('token') == token and prior.get('data') == data and
+                prior.get('root_start') == root['start'] and prior.get('need') == root['size'] and
+                prior.get('phase') in ('awaiting-android','writing')):
+            return token
+    return None
+
+
+def finish(g, a, path, state):
+    if state.get('phase') == 'complete':
+        # Resuming a finished transaction is a no-op, not a rewrite of the
+        # partition: say so instead of failing validation on the terminal state.
+        print(f'这个事务已经完成，不需要重跑：{path}')
+        return
+    recover_free_slots(g, path, state)
+    validate_state(state)
+    files = Path(g['F'])
+    android, linux = g['current_slots']()
+    # Old v2 records came from an explicitly A-only installer. They cannot
+    # silently authorize continuing after Android moves to the opposite slot.
+    recorded = state.get('android_slot', 'a')
+    if recorded != android or state.get('linux_slot', 'b') != linux:
+        raise ValueError('Android/Linux slots changed since preparation; installation not resumed')
+    if (g['adb']('get-serialno').strip() != state['serial'] or
+        g['sh']('getprop ro.product.model').strip() != state['model'] or
+        g['sha256'](str(files/'boot.img')) != state['boot_sha'] or
+        g['sha256'](str(files/'openwrt.ext4.gz')) != state['image_sha']):
+        raise ValueError('wrong device or different installation package')
+    rows = probe(g)
+    if 'e5root' not in rows and rows.get('userdata') == state['data']:
+        return retry_missing_request(g, a, path, state, rows)
+    target = verify_geometry(state, rows)
+    if state['phase'] != 'installed' and 'prepared_token' not in state:
+        original_token = prepared_root_token(g,rows['e5root'],rows['userdata'])
+        if original_token:
+            state['prepared_token'] = original_token; save(path,state)
+    # Android may have updated its boot chain since preparation or the first
+    # install. Reinstall/resume needs the same size/BCAB/chain checks as TF.
+    g['install_preflight']()
+    if state['phase'] != 'installed':
+        if state['phase'] != 'writing':
+            marker = g['su_checked']('检查分区准备标记 / checking preparation marker', f'head -c 128 {target}')
+            if not marker.startswith('E5-PART-PREPARED-V2 ' + state['token'] + '\n'):
+                raise ValueError('missing preparation marker; do not overwrite this partition')
+        with __import__('tempfile').TemporaryDirectory() as work:
+            g['pull_device_files'](work, g['TMP'] + '/e5-device-files.tar')
+            g['push'](str(files/'openwrt.ext4.gz'), g['TMP']+'/openwrt.ext4.gz', 'OpenWrt')
+            g['push'](str(files/'ext4-tools.tar'), g['TMP']+'/e5-ext4-tools.tar', 'ext4 tools')
+            g['push'](str(files/'install-lock-tools.tar'), g['TMP']+'/e5-install-lock-tools.tar', 'installation lock tools')
+            settings = Path(work)/'install.conf'
+            settings.write_bytes(("E5_APN='%s'\nE5_WIFI_SSID='%s'\nE5_WIFI_KEY='%s'\nE5_DEFAULT_BOOT='linux'\n" %
+                                (state['apn'], state['ssid'], state['key'])).encode('utf-8'))
+            g['push'](str(settings), g['TMP']+'/e5-install.conf', 'settings')
+            library = Path(work)/'e5-storage.sh'
+            library.write_text(storage_api()['library'](),encoding='utf-8',newline='\n')
+            g['push'](str(library), g['TMP']+'/e5-storage.sh', 'storage topology')
+            g['push'](str(files/'part-write.sh'), g['TMP']+'/e5-part-write.sh', 'partition installer')
+            g['push'](str(files/'nv-persistence.py'), g['TMP']+'/e5-nv-persistence.py', 'NV preservation')
+            state['phase'] = 'writing'; save(path, state)
+            command = g['android_shell']('/data/local/tmp/e5-part-write.sh',
+                       f'{target} {state["need"]} {state["raw_size"]} {int(state["grow"])} {state["token"]}')
+            if state.get('prepared_token'):
+                command = 'E5_PREPARED_TOKEN='+state['prepared_token']+' '+command
+            try:
+                g['su_checked']('检查工作 NV / checking working NV', command+' --nv-check', timeout=600)
+            except (ValueError, SystemExit) as error:
+                if 'E5_NV_PRESERVE_FAILED' not in str(error): raise
+                g['original_nv_recovery'](str(error))
+                command = 'E5_NV_POLICY=original '+command
+                g['su_checked']('准备原机 NV / preparing original NV',command+' --nv-check',timeout=600)
+            with g['busy']('写入、扩容并校验独立分区 / installing and verifying root partition'):
+                g['su_checked']('安装独立分区 / install independent root', command+' --nv-ready', timeout=1800,
+                                **({'effect': 'root-part-write'} if g.get('GUI') else {}))
+        state['phase'] = 'installed'; save(path, state)
+    # No dependency on decrypting /data during OpenWrt boot.
+    final_boot = path.parent/'boot-part.img'
+    final_boot.write_bytes(boot_command((files/'boot.img').read_bytes(), 'e5.root=part'))
+    g['bootchain']('sync')
+    flash_boot(g, final_boot)
+    g['arm_slot_b']()
+    state['phase'] = 'complete'; save(path, state)
+    print('安装及容量校验完成。请手动重启进入 OpenWrt；Android userdata 不再修改。')
