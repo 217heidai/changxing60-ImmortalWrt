@@ -10,9 +10,6 @@
 # DISTRIB_DESCRIPTION is rewritten from the file's own fields, so the version and revision stay
 # accurate whatever rootfs tarball this overlay is applied to.
 . /etc/openwrt_release
-case "$DISTRIB_DESCRIPTION" in
-*Changxing*) grep -q 'localhost changxing60' /etc/hosts && exit 0 ;;
-esac
 new="$DISTRIB_ID $DISTRIB_RELEASE $DISTRIB_REVISION (Changxing 60 / ZTE 7552N)"
 # Non-zero on failure keeps the script for the next boot; exit 0 would delete
 # it with the branding half-applied and nothing retrying.
@@ -24,4 +21,19 @@ sed -i 's|^127\.0\.0\.1[[:space:]]*localhost$|127.0.0.1 localhost changxing60|' 
 # script deleted. Verify, so a mismatch retries next boot.
 grep -q 'Changxing 60' /etc/openwrt_release || fail=1
 grep -q 'localhost changxing60' /etc/hosts || fail=1
+# LuCI model comes from board.json model.name (board_detect seeds it from the DT
+# model, "Spreadtrum UMS9620 SoC" -- the SoC, not the device). Rename to the
+# device, like other routers show their board name; keep model.id untouched
+# (sysupgrade compat). awk scopes the replace to the first name inside the
+# model block -- board.json carries other name fields further down.
+if [ -f /etc/board.json ]; then
+	awk '/"model"[[:space:]]*:/ { m=1 }
+	     m && !done && /"name"[[:space:]]*:/ {
+		sub(/"name"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"name\": \"ZTE Changxing 60 (7552N)\""); done=1 }
+	     { print }' /etc/board.json > /tmp/board.json.cx60 && \
+		mv /tmp/board.json.cx60 /etc/board.json || fail=1
+	grep -q 'ZTE Changxing 60 (7552N)' /etc/board.json || fail=1
+fi
+# rpcd falls back to sysinfo model when board.json has none; align this boot too.
+[ -d /tmp/sysinfo ] && echo 'ZTE Changxing 60 (7552N)' > /tmp/sysinfo/model
 exit $fail

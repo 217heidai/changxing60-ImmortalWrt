@@ -28,7 +28,13 @@ uci -q show network.lan >/dev/null 2>&1 || {
 }
 uci -q show system.@system[0] >/dev/null 2>&1 || uci -q add system system >/dev/null || fail=1
 # Owner-visible values only when unset, so a retry after a partial first boot keeps theirs.
-[ -n "$(uci -q get system.@system[0].hostname)" ] || uci -q set system.@system[0].hostname='changxing60' || fail=1
+# Generated default hostname (ImmortalWrt, seen on hardware 2026-12-18) is not an
+# owner value either -- same trap as the LAN address below: config generation runs
+# before uci-defaults, so only-when-unset kept ImmortalWrt in LuCI. Replace
+# empty/default, keep any other owner hostname.
+case "$(uci -q get system.@system[0].hostname)" in
+''|ImmortalWrt|OpenWrt) uci -q set system.@system[0].hostname='changxing60' || fail=1 ;;
+esac
 # The generated default (192.168.1.1/24, seen on hardware 2026-12-16) is not an owner value:
 # config generation runs before uci-defaults, so the old only-when-unset guard kept 1.1 and the
 # installer waited on 192.168.9.1 forever. Replace empty/default, keep any other owner address.
