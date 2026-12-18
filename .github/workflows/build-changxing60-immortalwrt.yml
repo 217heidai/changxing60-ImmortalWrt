@@ -875,94 +875,62 @@ jobs:
           sudo apt-get install -y python3 gzip tar xz-utils e2fsprogs \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils zip unzip file lz4
 
-      # The installer bundle files are e5's flash.py and its runtime
+      # The installer bundle files are flash.py and its runtime
       # helpers; openwrt-tools loads OpenWrt-Installer.py (flash.py) and
       # calls its functions, so the packager copies them verbatim.
-      # Fetch e5-linux at the pinned revision (changxing60/e5-rev.txt,
-      # shallow, with its installer submodule) and stage the bundle files
-      # flat; package.sh validates the full list and records e5_rev in
-      # BUILD.json. A floating HEAD would silently change the installer,
-      # so e5-rev.txt must be a full 40-hex commit and the checkout --
-      # superproject and every submodule gitlink -- must be clean at it.
-      - name: Fetch the e5 installer bundle
+      # They are vendored in changxing60/installer-bundle/ (recovered
+      # byte-identical from the hardware-verified #95 package; the
+      # upstream e5-linux repo is gone, e5-rev.txt records the source
+      # revision for provenance only). Stage them flat; package.sh
+      # validates the full list and records e5_rev in BUILD.json.
+      - name: Stage the vendored installer bundle
         run: |
-          E5_REV=$(cat changxing60/e5-rev.txt)
-          case "$E5_REV" in *[!0-9a-f]*|'')
-            echo "::error::bad changxing60/e5-rev.txt (want 40 lowercase hex): $E5_REV"; exit 1 ;;
-          esac
-          [ "${#E5_REV}" -eq 40 ] || {
-            echo "::error::bad changxing60/e5-rev.txt (want 40 lowercase hex): $E5_REV"; exit 1; }
-          git init -q e5
-          git -C e5 remote add origin https://github.com/217heidai/e5-linux.git
-          git -C e5 fetch -q --depth 1 origin "$E5_REV"
-          git -C e5 checkout -q FETCH_HEAD
-          [ "$(git -C e5 rev-parse HEAD)" = "$E5_REV" ] || {
-            echo "::error::e5-linux HEAD is not the pinned $E5_REV"; exit 1; }
-          git -C e5 submodule update --init --depth 1
-          # The bundle is copied verbatim, so the checkout must be exactly
-          # the pinned tree: clean superproject, and every submodule at
-          # (and clean at) the gitlink the pinned commit records -- a
-          # dirty or drifted submodule would stage unpinned installer code.
-          [ -z "$(git -C e5 status --porcelain --recurse-submodules)" ] || {
-            echo "::error::e5-linux checkout is not clean:"
-            git -C e5 status --porcelain --recurse-submodules; exit 1; }
-          gitlinks=$(git -C e5 ls-files --stage | awk '$1 == "160000" {print $2, $4}')
-          [ -n "$gitlinks" ] || {
-            echo "::error::e5-linux has no submodule gitlinks; expected its installer submodule"; exit 1; }
-          while read -r want sub; do
-            got=$(git -C "e5/$sub" rev-parse HEAD 2>/dev/null || true)
-            [ "$got" = "$want" ] || {
-              echo "::error::e5 submodule $sub is at ${got:-<unreadable>}, gitlink pins $want"; exit 1; }
-            [ -z "$(git -C "e5/$sub" status --porcelain --recurse-submodules)" ] || {
-              echo "::error::e5 submodule $sub is not clean:"
-              git -C "e5/$sub" status --porcelain --recurse-submodules; exit 1; }
-          done <<EOF
-          $gitlinks
-          EOF
           mkdir -p installer-bundle
-          cp e5/openwrt/bundle/flash.py e5/openwrt/bundle/boot-slots.py \
-            e5/openwrt/bundle/part-two-stage.py \
-            e5/openwrt/bundle/collect-device-files.sh \
-            e5/openwrt/bundle/part-write.sh \
-            e5/openwrt/bundle/userdata-image.sh \
-            e5/openwrt/bundle/android-loop.sh \
-            e5/openwrt/bundle/ext4-geometry.sh installer-bundle/
-          cp e5/tools/e5-update.py installer-bundle/
-          cp e5/boot/storage.sh installer-bundle/storage-lib.sh
-          cp e5/boot/boot-args.sh installer-bundle/boot-args.sh
-          cp e5/installer/backend/storage.py installer-bundle/storage-api.py
-          cp e5/installer/backend/gpt.py installer-bundle/gpt-api.py
-          cp e5/installer/backend/boot_image.py installer-bundle/boot-control.py
-          cp e5/tools/android-bootchain.sh installer-bundle/
-          cp e5/tools/sprd-bt-config.py installer-bundle/
-          cp e5/tools/vbc-profile/vbc-profile.py installer-bundle/
-          cp e5/openwrt/bundle/android-tf.sh installer-bundle/
-          cp e5/openwrt/device-flash-boot.sh installer-bundle/
-          cp e5/openwrt/luci-app-t551m/root/usr/lib/e5/nv_persistence.py installer-bundle/nv-persistence.py
-          cp e5/boot/storage.sh installer-bundle/storage.sh
-          # changxing60 is UFS: flash.py requires the static identity helper.
-          python3 e5/tools/build-ufs-id.py --out installer-bundle/e5-ufs-id
+          cp changxing60/installer-bundle/flash.py \
+            changxing60/installer-bundle/boot-slots.py \
+            changxing60/installer-bundle/part-two-stage.py \
+            changxing60/installer-bundle/collect-device-files.sh \
+            changxing60/installer-bundle/part-write.sh \
+            changxing60/installer-bundle/userdata-image.sh \
+            changxing60/installer-bundle/android-loop.sh \
+            changxing60/installer-bundle/ext4-geometry.sh \
+            changxing60/installer-bundle/e5-update.py \
+            changxing60/installer-bundle/storage-lib.sh \
+            changxing60/installer-bundle/boot-args.sh \
+            changxing60/installer-bundle/storage-api.py \
+            changxing60/installer-bundle/gpt-api.py \
+            changxing60/installer-bundle/boot-control.py \
+            changxing60/installer-bundle/android-bootchain.sh \
+            changxing60/installer-bundle/sprd-bt-config.py \
+            changxing60/installer-bundle/vbc-profile.py \
+            changxing60/installer-bundle/android-tf.sh \
+            changxing60/installer-bundle/device-flash-boot.sh \
+            changxing60/installer-bundle/nv-persistence.py \
+            changxing60/installer-bundle/storage.sh \
+            changxing60/installer-bundle/e5-ufs-id installer-bundle/
+          chmod 755 installer-bundle/e5-ufs-id
           # Compile-check every staged bundle .py, not just flash.py: the
           # helpers are imported/called by the installer on the host, and
           # a syntax error in one would surface mid-flash.
           PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile installer-bundle/*.py
-          # Host adb, pinned platform-tools (win/mac pins are e5's own
-          # installer/platform-tools*.json; linux pinned here, same
-          # version). The GUI backend looks for tools/adb.exe,
-          # tools/macos/adb, tools/adb in the package before PATH.
+          # Host adb, pinned platform-tools 37.0.1 for all three hosts.
+          # The GUI backend looks for tools/adb.exe, tools/macos/adb,
+          # tools/adb in the package before PATH.
           python3 - <<'PYEOF'
-          import json, subprocess, urllib.request, zipfile, io, hashlib
-          jobs = []
-          for cfg, names in (('e5/installer/platform-tools.json',
-                              {'platform-tools/adb.exe': 'installer-bundle/adb.exe',
-                               'platform-tools/AdbWinApi.dll': 'installer-bundle/AdbWinApi.dll',
-                               'platform-tools/AdbWinUsbApi.dll': 'installer-bundle/AdbWinUsbApi.dll'}),
-                             ('e5/installer/platform-tools-macos.json',
-                              {'platform-tools/adb': 'installer-bundle/adb-macos'})):
-              meta = json.load(open(cfg)); jobs.append((meta['url'], meta['sha256'], names))
-          jobs.append(('https://dl.google.com/android/repository/platform-tools_r37.0.1-linux.zip',
-                       'd230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1',
-                       {'platform-tools/adb': 'installer-bundle/adb-linux'}))
+          import urllib.request, zipfile, io, hashlib
+          jobs = [
+              ('https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip',
+               '45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99',
+               {'platform-tools/adb.exe': 'installer-bundle/adb.exe',
+                'platform-tools/AdbWinApi.dll': 'installer-bundle/AdbWinApi.dll',
+                'platform-tools/AdbWinUsbApi.dll': 'installer-bundle/AdbWinUsbApi.dll'}),
+              ('https://dl.google.com/android/repository/platform-tools_r37.0.1-darwin.zip',
+               'ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d',
+               {'platform-tools/adb': 'installer-bundle/adb-macos'}),
+              ('https://dl.google.com/android/repository/platform-tools_r37.0.1-linux.zip',
+               'd230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1',
+               {'platform-tools/adb': 'installer-bundle/adb-linux'}),
+          ]
           for url, sha, names in jobs:
               data = urllib.request.urlopen(url, timeout=300).read()
               assert hashlib.sha256(data).hexdigest() == sha, 'platform-tools sha256 mismatch: ' + url
