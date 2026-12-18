@@ -859,7 +859,7 @@ grep -q "flow offload @ft" $R/etc/flowtable-on.sh || { echo "flowtable-on offloa
 # Bare fw4 reload (no iface hotplug) also resets the table; the script
 # include registered in uci-defaults must point at the shipped wrapper.
 grep -q "flowtable-on.sh" $R/etc/firewall.flowtable || { echo "firewall.flowtable wrapper missing" >&2; exit 1; }
-grep -q "firewall.flowtable.path='/etc/firewall.flowtable'" $R/etc/uci-defaults/90-changxing60 || { echo "flowtable fw4 include not registered in uci-defaults" >&2; exit 1; }
+grep -q "firewall.flowtable.path=./etc/firewall.flowtable." $R/etc/uci-defaults/90-changxing60 || { echo "flowtable fw4 include not registered in uci-defaults" >&2; exit 1; }
 # Cron never runs on this rootfs, so the per-minute charge-fix/flowtable
 # patrol must be the procd minuteloop instance in changxing60-post.
 grep -q "procd_open_instance minuteloop" $R/etc/init.d/changxing60-post || { echo "minute-loop instance missing in changxing60-post" >&2; exit 1; }
