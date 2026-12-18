@@ -127,8 +127,11 @@
                 if (isNaN(floor) || floor >= cap) floor = isNaN(cap) ? NaN : cap - 40;
                 const soc = Math.min(100, Math.max(0, parseInt(kv.soc, 10) || 0));
                 const volt = kv.volt / 1000000, curr = kv.curr / 1000;
-                const st = { Charging: "充电中", Full: "已充满", Discharging: "放电中", "Not charging": "未充电" }[kv.status] ||
-                    (soc >= 100 ? "已充满" : kv.chg === "Not charging" ? "未充电" : "未知");
+                // 电池 status 常为 Unknown(驱动怪癖), 以电流符号为准: 正=充电, 负=放电, 近零=未充电
+                const st = curr > 20 ? "充电中"
+                    : soc >= 100 && curr >= -20 ? "已充满"
+                    : curr < -20 ? "放电中"
+                    : { Charging: "充电中", Full: "已充满", Discharging: "放电中", "Not charging": "未充电" }[kv.status] || "未充电";
                 set("cx60chg_percent", soc + "%");
                 set("cx60chg_status", st);
                 getElement("cx60chg_ring").style.strokeDashoffset = 439.6 * (1 - soc / 100);
