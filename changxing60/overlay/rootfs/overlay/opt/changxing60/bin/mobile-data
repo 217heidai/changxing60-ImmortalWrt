@@ -253,9 +253,13 @@ link_up() {
 # showed sipa_eth0 up in green for the whole 4.7 h boot while the interface moved zero packets in
 # either direction and every downstream client sat at "connected, no internet". Nothing reconnected
 # it, because the only thing being tested was the address -- which was never wrong.
-# Hence a probe of the far side. ICMP because this carrier answers it and because it does not touch
-# the AT port, which is the rule that matters here (see the note above link_up). Several targets,
-# so one unreachable address cannot be mistaken for a dead call.
+# Hence a probe of the far side. ICMP first because it does not touch the AT port, which is
+# the rule that matters here (see the note above link_up). Several targets, so one unreachable
+# address cannot be mistaken for a dead call. But ICMP alone lies the other way too: on
+# 2026-12-18 this carrier dropped device-originated ICMP/DNS while hotspot clients were online
+# and a 20 MB download ran at ~7 Mbps, yet the panel showed red "no net" (and the watch kept
+# treating a working call as dead). So when every ping fails, fall back to a real DNS query
+# and an HTTP fetch before calling the call dead; either answering proves the data path.
 wan_probes() {
     # refreshed per probe round (carrier DNS changes on re-attach); IPv4 only,
     # deduped, so a stale/v6/garbage nameserver cannot wedge the verdict
@@ -270,6 +274,8 @@ probe_ok() {
     for t in ${WAN_PROBES:-223.5.5.5}; do
         ping -c 1 -W 3 -I "$IFACE" "$t" >/dev/null 2>&1 && return 0
     done
+    timeout 5 nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1 && return 0
+    timeout 8 wget -q -O /dev/null http://www.baidu.com/ 2>/dev/null && return 0
     return 1
 }
 
