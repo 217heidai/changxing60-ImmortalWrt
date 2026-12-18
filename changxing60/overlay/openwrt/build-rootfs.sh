@@ -780,6 +780,14 @@ mkdir -p $R/proc $R/sys $R/dev $R/tmp $R/run $R/opt
 cp -a /in/ufi-tools/plugin/files/. $R/
 cp -a /in/opt-changxing60 $R/opt/changxing60
 cp -a /in/overlay/. $R/
+# ufi console polls baseDeviceInfo every REFRESH_TIME (default 1 s): each
+# poll spawns ufi-api and hits rpcd, measured 2026-12-18 at ~50% of one
+# core (cpu7) with the page open, 0% with ufi stopped. Floor the poll
+# interval at 5 s (stored 1 s settings included); gate both seds.
+sed -i "s/rate_num = 1000/rate_num = 5000/" $R/usr/share/ufi-tools/www/script/utils.js
+sed -i "s/return rate_num/return Math.max(5000, rate_num)/" $R/usr/share/ufi-tools/www/script/utils.js
+grep -q "rate_num = 5000" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh floor patch did not apply" >&2; exit 1; }
+grep -q "Math.max(5000, rate_num)" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh clamp patch did not apply" >&2; exit 1; }
 cp /in/ufi-tools/ufi-vroot $R/usr/bin/ufi-vroot; chmod 755 $R/usr/bin/ufi-vroot
 mkdir -p $R/usr/libexec/unisoc-modem $R/usr/share/unisoc-modem $R/etc/ufi-tools/uploads
 cp /in/ufi-tools/lock.real $R/usr/libexec/unisoc-modem/lock.real

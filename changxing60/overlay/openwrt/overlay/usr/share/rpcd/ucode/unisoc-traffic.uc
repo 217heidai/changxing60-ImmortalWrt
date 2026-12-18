@@ -284,7 +284,13 @@ function lock_release() {
 	fs.rmdir(trash);
 }
 
+let cache_reply = null, cache_at = 0;
 function sample() {
+	// Console polls can arrive every second; each round rewrites and
+	// fsyncs the ledger in rpcd. Answer from cache for 4 s: deltas are
+	// not lost, st.last only advances on a real round.
+	if (cache_reply && time() - cache_at < 4)
+		return cache_reply;
 	// If the lock cannot be had the round still answers, but it must not
 	// save: an unlocked load->sample->save racing the holder's round
 	// overwrites the holder's newer ledger with a stale one (the atomic
@@ -295,6 +301,8 @@ function sample() {
 	let reply = sample_locked(locked);
 	if (locked)
 		lock_release();
+	cache_reply = reply;
+	cache_at = time();
 	return reply;
 }
 
