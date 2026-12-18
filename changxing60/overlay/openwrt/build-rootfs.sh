@@ -849,7 +849,7 @@ patch --batch --fuzz=0 -d $R -p1 -i /in/wifi-scripts-wpa2-only.patch
 grep -q "mu300_sae_refused(k, interface.config)" $R/usr/share/ucode/wifi/hostapd.uc || { echo "wifi-scripts WPA2-only patch not applied" >&2; exit 1; }
 # LuCI architecture comes from /sbin/cpuinfo, which only reads the model name
 # line of /proc/cpuinfo; the vendor 5.4 kernel has none, so it showed "?".
-sed -i "s/cpu_arch=\"?\"/cpu_arch=\"Unisoc UMS9620 Cortex-A76\/A55\"/" $R/sbin/cpuinfo
+sed -i "s/cpu_arch=\"?\"/cpu_arch=\"Unisoc Tanggula T760 (UMS9620) Cortex-A76\/A55\"/" $R/sbin/cpuinfo
 grep -q "UMS9620" $R/sbin/cpuinfo || { echo "cpuinfo arch patch not applied" >&2; exit 1; }
 # Flow offload rebuild: fw4 reload makes a br-only flowtable with no offload
 # rule on this build (measured 2026-12-18), so flowtable-on.sh builds the
