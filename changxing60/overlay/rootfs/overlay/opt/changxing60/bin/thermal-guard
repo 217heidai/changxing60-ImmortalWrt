@@ -1,12 +1,13 @@
 #!/bin/sh
-# Thermal safety for kernels without SoC trip points (mainline: the stock DT only has trips on the vendor virtual
-# zone). Reads the hottest CPU sensor every 5 s: above HOT caps every cpufreq policy one step lower, below COOL
-# lifts the cap one step, above CRIT powers off. The 5.4 vendor kernel throttles itself, so this exits there --
-# but only a CPU zone's trip proves that: the vendor virtual zone carries trips of its own while the CPU zones
-# have none, and exiting on those left the CPU unguarded. The virtual zone's temperature is likewise not a
-# CPU temperature, so it never feeds the hottest reading either.
-HOT=${CHANGXING60_THERMAL_HOT:-85000}
-COOL=${CHANGXING60_THERMAL_COOL:-75000}
+# Thermal safety for kernels without working SoC trip points. Reads the hottest CPU sensor every 5 s: above HOT
+# caps every cpufreq policy one step lower, below COOL lifts the cap one step, above CRIT powers off.
+# Measured 2026-12-18 on the vendor 5.4 kernel: soc-thmzone has passive trips (70/85 C) but no cooling device
+# ever engages (all cur_state stayed 0 at soc=74.6 C, policies stayed at max), and the apcpu zones this guard
+# used to read alone ran ~3 C below soc -- so the kernel does not throttle and the guard must, reading the
+# cluster zones (lit/mid/big/soc) too, not just apcpu. HOT/COOL 80/70: 2-core+download load plateaued at
+# 76-77 C unthrottled; cap before that becomes the summer/charging norm, restore once clearly cool.
+HOT=${CHANGXING60_THERMAL_HOT:-80000}
+COOL=${CHANGXING60_THERMAL_COOL:-70000}
 CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
 # Cap state survives a guard restart (not a reboot: cpufreq resets
 # there anyway), or a restarted guard never raises a cap it set
@@ -15,10 +16,10 @@ STATE_DIR=${CHANGXING60_THERMAL_STATE:-/run/changxing60-thermal-guard}
 # Thresholds must be plain integers in order, else every comparison
 # errors and the guard silently never acts.
 for _v in "$HOT" "$COOL" "$CRIT"; do
-    case $_v in ''|*[!0-9]*) HOT=85000; COOL=75000; CRIT=105000; break ;; esac
+    case $_v in ''|*[!0-9]*) HOT=80000; COOL=70000; CRIT=105000; break ;; esac
 done
 if ! [ "$COOL" -lt "$HOT" ] || ! [ "$HOT" -lt "$CRIT" ]; then
-    HOT=85000; COOL=75000; CRIT=105000
+    HOT=80000; COOL=70000; CRIT=105000
 fi
 # Singleton: a manual run beside the procd one double-caps. A missing
 # flock applet must not silently disable the guard (flock -n failed and
@@ -36,9 +37,11 @@ is_cpu_zone() {
     # its temperature fed the CPU reading and its trip points could make
     # this guard exit believing the kernel throttles the CPU. A zone
     # named only for a core still counts in hottest()'s fallback pass.
+    # lit/mid/big/soc are the UMS9620 cluster zones: apcpu alone read
+    # ~3 C low and soc is the hottest (2026-12-18).
     case $(zone_type "$1") in
         *[Gg][Pp][Uu]*|*[Mm]ali*) return 1 ;;
-        *[Cc][Pp][Uu]*|*cluster*) return 0 ;;
+        *[Cc][Pp][Uu]*|*cluster*|*soc*|*lit*|*mid*|*big*) return 0 ;;
         *) return 1 ;;
     esac
 }
