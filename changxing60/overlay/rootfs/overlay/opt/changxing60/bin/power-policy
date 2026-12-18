@@ -20,6 +20,13 @@
 #
 # Config: /etc/changxing60/power.conf, `governor=NAME`. Default schedutil: it scales with load instead of
 # pinning the top frequency, and unlike the old ondemand it has no sampling timer of its own.
+# `idle_cluster_pd=enable` re-enables the deepest cpuidle state (see below); default is disabled.
+#
+# Deepest cpuidle (cluster-pd) is disabled at boot: measured 2026-12-18 on #95, USB ping at 1s
+# intervals spiked to 27-97ms (avg 5.9-12.2ms) with it on, and was flat 1.65ms avg / 2.3ms max
+# with only cluster-pd disabled (state1 core-sleep-lit left on). Wake latency, not frequency:
+# performance governor masked it, schedutil + no cluster-pd does not need pinning. Power cost
+# is the cluster rail staying up in idle; 4h unplugged drain check still owed.
 
 set -u
 CONF=${CHANGXING60_POWER_CONF:-/etc/changxing60/power.conf}
@@ -31,9 +38,11 @@ THERMAL=${CHANGXING60_POWER_THERMAL:-/sys/class/thermal}
 BATT=${CHANGXING60_POWER_BATT:-/sys/class/power_supply/battery/capacity}
 IDLE_FILE=${CHANGXING60_PANEL_IDLE_FILE:-/etc/changxing60/panel-idle}
 NETDEV=${CHANGXING60_POWER_NETDEV:-/sys/class/net}
+CPU=${CHANGXING60_POWER_CPU:-/sys/devices/system/cpu}
 
 read_config() {
 	GOV=$DEFAULT_GOV
+	CLUSTER_PD=disable
 	[ -r "$CONF" ] || return 0
 	# Tolerate spaces around '=', CRLF, and a last line with no
 	# newline: "governor = schedutil\r" used to set GOV to a value
@@ -48,6 +57,10 @@ read_config() {
 			v=${v%%[[:space:]#]*}
 			case $v in ''|*[!A-Za-z0-9_-]*) echo "power-policy: ignoring bad governor '$v' in $CONF" >&2 ;;
 			*) GOV=$v ;; esac ;;
+		idle_cluster_pd)
+			v=${v%%[[:space:]#]*}
+			case $v in enable|disable) CLUSTER_PD=$v ;;
+			*) echo "power-policy: ignoring bad idle_cluster_pd '$v' in $CONF" >&2 ;; esac ;;
 		esac
 	done < "$CONF"
 }
@@ -59,8 +72,23 @@ governors_available() {
 	cat "$p/scaling_available_governors" 2>/dev/null
 }
 
+# Disable (or re-enable) only the cpuidle state named cluster-pd, on every CPU. Matched by
+# name, not index: state numbering is kernel/DT dependent. Missing state = nothing to do.
+apply_idle() {
+	local d n=0 val=1
+	[ "$CLUSTER_PD" = enable ] && val=0
+	for d in "$CPU"/cpu[0-9]*/cpuidle/state*; do
+		[ -r "$d/name" ] && [ -w "$d/disable" ] || continue
+		[ "$(cat "$d/name" 2>/dev/null)" = cluster-pd ] || continue
+		echo "$val" > "$d/disable" 2>/dev/null && n=$((n + 1))
+	done
+	logger -t changxing60-power "cluster-pd $CLUSTER_PD on $n cpu(s)"
+	echo "power-policy: cluster-pd $CLUSTER_PD on $n cpu(s)"
+}
+
 apply() {
 	read_config
+	apply_idle
 	local p n=0 skipped=0 failed=0
 	for p in $(policies); do
 		# -F: GOV is a name, not a regex ("governor=.*" matched any)
@@ -95,7 +123,7 @@ apply() {
 status() {
 	read_config
 	local p
-	echo "config      $CONF (governor=$GOV, default=$DEFAULT_GOV)"
+	echo "config      $CONF (governor=$GOV, default=$DEFAULT_GOV, idle_cluster_pd=$CLUSTER_PD)"
 	for p in $(policies); do
 		printf 'policy %-28s gov=%-12s min=%-9s max=%-9s cpuinfo_max=%-9s avail_gov=%s\n' "$(basename "$p")" \
 			"$(cat "$p/scaling_governor" 2>/dev/null)" \

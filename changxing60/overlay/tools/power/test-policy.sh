@@ -38,11 +38,16 @@ gov() { cat "$tmp/cpufreq/$1/scaling_governor"; }
 run() { # run [args...]  -- with the fake tree in place
 	env CHANGXING60_POWER_CPUFREQ="$tmp/cpufreq" CHANGXING60_POWER_THERMAL="$tmp/thermal" \
 		CHANGXING60_POWER_NETDEV="$tmp/net" CHANGXING60_PANEL_IDLE_FILE="$tmp/panel-idle" \
-		CHANGXING60_POWER_CONF="$tmp/power.conf" \
+		CHANGXING60_POWER_CONF="$tmp/power.conf" CHANGXING60_POWER_CPU="$tmp/cpu" \
 		sh "$policy" "$@" 2>&1
 }
 
 mkdir -p "$tmp/thermal" "$tmp/net"
+# fake cpuidle: cpu0/cpu1 x WFI/core-sleep-lit/cluster-pd
+for c in cpu0 cpu1; do for st in "state0 WFI" "state1 core-sleep-lit" "state2 cluster-pd"; do
+	set -- $st; mkdir -p "$tmp/cpu/$c/cpuidle/$1"
+	printf '%s\n' "$2" > "$tmp/cpu/$c/cpuidle/$1/name"; printf '0\n' > "$tmp/cpu/$c/cpuidle/$1/disable"
+done; done
 printf '43000\n' > "$tmp/thermal/thermal_zone0.temp" 2>/dev/null || {
 	mkdir -p "$tmp/thermal/thermal_zone0"; printf '43000\n' > "$tmp/thermal/thermal_zone0/temp"; }
 
@@ -55,6 +60,18 @@ check "$(gov policy0)" "schedutil" "policy0 switched"
 check "$(gov policy4)" "performance" "policy4 left alone (does not offer it)"
 case "$out" in *"on 1 policy"*) echo "ok   apply counted only the policies it changed";;
 *) echo "FAIL apply count: $out"; fails=$((fails + 1));; esac
+
+check "$(cat "$tmp/cpu/cpu0/cpuidle/state2/disable")" 1 "cluster-pd disabled cpu0"
+check "$(cat "$tmp/cpu/cpu1/cpuidle/state2/disable")" 1 "cluster-pd disabled cpu1"
+check "$(cat "$tmp/cpu/cpu0/cpuidle/state1/disable")" 0 "core-sleep-lit left on"
+check "$(cat "$tmp/cpu/cpu0/cpuidle/state0/disable")" 0 "WFI left on"
+
+echo
+echo "== idle_cluster_pd=enable re-enables it =="
+printf 'idle_cluster_pd=enable\n' > "$tmp/power.conf"
+run apply >/dev/null
+check "$(cat "$tmp/cpu/cpu0/cpuidle/state2/disable")" 0 "cluster-pd re-enabled"
+rm -f "$tmp/power.conf"
 
 echo
 echo "== the configured governor is the one applied =="
