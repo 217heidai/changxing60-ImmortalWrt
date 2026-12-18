@@ -29,7 +29,7 @@ aarch64 二进制，无 libdrm、无浏览器、无字体引擎。参考了荣�
 |---|---|
 | `base/changxing60-screen.c` | 原始 DRM 绘制程序（`patch.py` 的输入） |
 | `ui_portrait.inc` | 新界面主体：卡片、页面、触摸按钮、按压态 |
-| `key_policy.inc` | 电源/音量键策略（电源短按亮度、双击点亮，音量翻页） |
+| `key_policy.inc` | 电源/音量键策略（电源短按亮/灭屏、长按 PMIC 关机，音量调亮度） |
 | `patch.py` | base + overlay → `build/changxing60-screen.c` |
 | `build.sh` | 跑 `patch.py` 并用 zig 交叉编译 |
 | `cn_labels.h` | 界面固定中文标签的 16×16 1bpp 点阵（生成物） |

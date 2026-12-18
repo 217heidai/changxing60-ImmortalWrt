@@ -1,5 +1,5 @@
 /* changxing60-screen -- OpenWrt status page on the 7552N's internal 854x480 MIPI panel, plus the
- * power-key brightness control (five steps, remembered across reboots).
+ * power-key screen on/off, volume-key brightness (five steps, remembered across reboots).
  *
  * Why it looks like this:
  *  - The kernel has no fbdev (/dev/fb0 does not exist: CONFIG_FB and DRM_FBDEV_EMULATION are both
@@ -8,9 +8,9 @@
  *    (drm_min.h), the kernel's own 8x16 console font (font8x16.h), and plain text output.
  *  - The power key is on gpio-keys /dev/input/event0 (KEY_POWER=116). There is no acpid here, so
  *    without this program the key does nothing at all; we bind it to the backlight and nothing else.
- *    It is the only key the board has, so one short press walks the five brightness steps and wraps
- *    past "off" back to full, and the chosen step is kept in /etc/changxing60/backlight. A long press is
- *    still the PMIC's power-off: no software handler here must shadow it.
+ *    One short press toggles the panel on/off (keeping the brightness step); the volume keys walk
+ *    the five brightness steps, kept in /etc/changxing60/backlight. A long press is still the
+ *    PMIC's power-off: no software handler here must shadow it.
  *
  * Data sources are read-only and never touch the modem's AT port -- an AT query on a live data call
  * is exactly the failure mode fixed on 2026-10-13 (see rootfs/overlay/opt/changxing60/bin/mobile-data).
@@ -523,9 +523,8 @@ static int backlight_find(void)
 	return -1;
 }
 
-/* Five steps, brightest first, cycled by the power key. The order is the point: stepping down and
- * wrapping past "off" lands back on full, so a single key both dims the page and turns it off, and
- * there is always a way back without a second button.
+/* Five steps, brightest first, walked by the volume keys. The power key only toggles the panel
+ * on/off at the kept step, so dimming and blanking are separate gestures.
  *
  * The board does have all three keys. /proc/device-tree/gpio-keys carries key-power, key-volumeup
  * and key-volumedown, and gpio-keys reports KEY=1c000000000000 0 -- the high word, i.e. key codes
@@ -1588,7 +1587,7 @@ static void render(void)
 	fill_rect(0, fb_h - 20 * sc, fb_w, 20 * sc, FB_PANEL);
 	snprintf(line, sizeof line, "LuCI %s", url);
 	draw_text(8, fb_h - 16 * sc, sc, FB_TEXT, line);
-	snprintf(line, sizeof line, "power=brightness (kept)");
+	snprintf(line, sizeof line, "power=screen on/off vol=brightness");
 	draw_text(fb_w - 8 - text_w(sc, line), hint_y, sc, FB_DIM, line);
 
 	/* The frame is complete in the off-screen buffer; hand it to the panel in one step. No-op
@@ -1696,22 +1695,26 @@ static void handle_key(__u16 code, __s32 value)
 		}
 	}
 
-	if (bl_idle_dark) {
-		/* The press that wakes the page is the wake-up, not a brightness change: coming back
-		 * one step dimmer than you left it is exactly the surprise this avoids. */
+	if (bl_idle_dark || !screen_on) {
+		/* Dark (power-key blank, idle blank, or volume stepped to off): only a short power
+		 * press wakes, at the kept step. Volume keys are ignored while dark so a pocket
+		 * press cannot light the panel. */
+		if (code != KEY_POWER) return;
 		bl_idle_dark = 0;
+		if (bl_levels[bl_index] == 0) { bl_index = 0; backlight_save(); }
 		backlight_apply();
 		return;
 	}
 	if (code == KEY_POWER) {
-		/* Each press steps the brightness one level down and wraps from off back to full, and the
-		 * new step is saved, so short presses both dim the page over five levels and switch it off.
+		/* Short press while lit: blank now, keep the brightness step for the next wake.
 		 * A long press is deliberately left to the hardware: the PMIC turns it into a power-off, and
 		 * shadowing that with a software handler would be the one way to lose the ability to turn the
-		 * device off from the panel at all. */
-		bl_index = (bl_index + 1) % BL_N;
-		backlight_apply();
-		backlight_save();
+		 * device off from the panel at all. Only value==1 (press) is handled above, so holding
+		 * the key adds no software action on top of the PMIC path. */
+		bl_idle_dark = 1;
+		backlight_write_pct(0);
+		fprintf(stderr, "changxing60-screen: power key, backlight off (step %d%% kept)\n",
+			bl_levels[bl_index]);
 	} else if (code == KEY_VOLUMEUP) {
 		if (bl_index > 0) bl_index--;
 		backlight_apply();

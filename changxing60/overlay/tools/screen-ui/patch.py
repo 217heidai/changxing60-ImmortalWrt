@@ -70,7 +70,7 @@ old = "\t\ttz++;\n\t\tread_system();"
 if old in src:
     src = src.replace(old, "\t\ttz++;\n\t\tif (tz % 5 == 1)\n\t\t\tread_system();", 1)
 
-# 5c. power/volume policy: touch never wakes, double power press wakes, volume steps brightness
+# 5c. power/volume policy: touch never wakes, short power press toggles panel, volume steps brightness
 a = src.index("static void handle_key(__u16 code, __s32 value)")
 b = src.index("/* ---------- offline frame dump", a)
 src = src[:a] + open(os.path.join(HERE, "key_policy.inc"), encoding="utf-8").read() + "\n" + src[b:]
