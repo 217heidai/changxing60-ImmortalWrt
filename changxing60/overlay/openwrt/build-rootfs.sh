@@ -851,6 +851,11 @@ grep -q "mu300_sae_refused(k, interface.config)" $R/usr/share/ucode/wifi/hostapd
 # line of /proc/cpuinfo; the vendor 5.4 kernel has none, so it showed "?".
 sed -i "s/cpu_arch=\"?\"/cpu_arch=\"ARMv8 Processor (UMS9620)\"/" $R/sbin/cpuinfo
 grep -q "UMS9620" $R/sbin/cpuinfo || { echo "cpuinfo arch patch not applied" >&2; exit 1; }
+# Flow offload rebuild: fw4 reload makes a br-only flowtable with no offload
+# rule on this build (measured 2026-12-18), so flowtable-on.sh builds the
+# table and rule itself. Connector pushes can drop the exec bit; restore it.
+chmod 755 $R/etc/flowtable-on.sh $R/etc/hotplug.d/iface/99-flowtable
+grep -q "flow offload @ft" $R/etc/flowtable-on.sh || { echo "flowtable-on offload rule missing" >&2; exit 1; }
 # On-device debugging tools. The canonical copies live in the repo tools/ directory; these are the
 # ones that run ON the box (busybox ash), as opposed to the host-side helpers that drive it over
 # ssh/adb. /opt/changxing60/bin is already on PATH via /etc/profile.d/changxing60.sh, so they are reachable by
