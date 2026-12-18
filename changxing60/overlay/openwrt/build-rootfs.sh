@@ -831,6 +831,10 @@ patch --batch --fuzz=0 -d $R -p1 -i /in/wifi-scripts-no-dfs.patch
 grep -q "device_no_dfs(config);" $R/usr/share/ucode/wifi/hostapd.uc || { echo "wifi-scripts DFS patch not applied" >&2; exit 1; }
 patch --batch --fuzz=0 -d $R -p1 -i /in/wifi-scripts-wpa2-only.patch
 grep -q "mu300_sae_refused(k, interface.config)" $R/usr/share/ucode/wifi/hostapd.uc || { echo "wifi-scripts WPA2-only patch not applied" >&2; exit 1; }
+# LuCI architecture comes from /sbin/cpuinfo, which only reads the model name
+# line of /proc/cpuinfo; the vendor 5.4 kernel has none, so it showed "?".
+sed -i "s/cpu_arch=\"?\"/cpu_arch=\"ARMv8 Processor (UMS9620)\"/" $R/sbin/cpuinfo
+grep -q "UMS9620" $R/sbin/cpuinfo || { echo "cpuinfo arch patch not applied" >&2; exit 1; }
 # On-device debugging tools. The canonical copies live in the repo tools/ directory; these are the
 # ones that run ON the box (busybox ash), as opposed to the host-side helpers that drive it over
 # ssh/adb. /opt/changxing60/bin is already on PATH via /etc/profile.d/changxing60.sh, so they are reachable by
