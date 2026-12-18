@@ -1,0 +1,13 @@
+#!/bin/sh
+# fw4 script include (firewall.flowtable, set by uci-defaults): fw4 sources
+# this file after every reload/restart, including a bare `fw4 reload` from
+# LuCI that fires no iface hotplug -- measured 2026-12-18, such a reload
+# resets flowtable ft to br-lan/br-wifi only and the offload stops until the
+# next ifup. Background the rebuild: fw4 runs includes synchronously with a
+# 30 s timeout under its lock, and flowtable-on.sh may wait up to 60 s for
+# wlan0/sipa_eth0 at boot. It is idempotent and flock-serialised against the
+# 99-flowtable hotplug copy, so firing both is harmless.
+# No exit/return: fw4 sources this file, it does not execute it.
+if [ -x /etc/flowtable-on.sh ]; then
+    ( /etc/flowtable-on.sh >>/tmp/flowtable-on.log 2>&1 ) </dev/null >/dev/null 2>&1 &
+fi

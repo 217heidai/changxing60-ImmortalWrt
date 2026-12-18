@@ -1,0 +1,10 @@
+#!/bin/sh
+# INTERFACE is the logical name (wan/lan), NOT the device (sipa_eth0/wlan0):
+# the old case wlan0|sipa_eth0 never matched, so the rebuild never ran.
+# No done-marker gate: every wan/lan ifup can follow a fw4 reload by
+# 20-firewall that resets the flowtable to br-only with no offload rule;
+# flowtable-on.sh is idempotent and exits at once when already correct.
+[ "$ACTION" = ifup ] || exit 0
+case ${INTERFACE:-} in wan|lan) ;; *) exit 0 ;; esac
+[ -x /etc/flowtable-on.sh ] || exit 0
+( /etc/flowtable-on.sh >>/tmp/flowtable-on.log 2>&1 ) </dev/null >/dev/null 2>&1 &
