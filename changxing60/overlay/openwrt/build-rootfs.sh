@@ -788,6 +788,14 @@ sed -i "s/rate_num = 1000/rate_num = 5000/" $R/usr/share/ufi-tools/www/script/ut
 sed -i "s/return rate_num/return Math.max(5000, rate_num)/" $R/usr/share/ufi-tools/www/script/utils.js
 grep -q "rate_num = 5000" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh floor patch did not apply" >&2; exit 1; }
 grep -q "Math.max(5000, rate_num)" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh clamp patch did not apply" >&2; exit 1; }
+# Preset charge-control panel (overlay script, defaults 80% stop / 70%
+# resume matching charge-cap/charge-floor): load it from index.html so
+# no plugin import is needed. Gate the injection and the defaults.
+sed -i "s|</body>|<script src=\"script/changxing60-charge.js\"></script></body>|" $R/usr/share/ufi-tools/www/index.html
+grep -q "changxing60-charge.js" $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: charge panel injection did not apply" >&2; exit 1; }
+grep -q "cx60chg_floor.*value=.70" $R/usr/share/ufi-tools/www/script/changxing60-charge.js || { echo "build-rootfs: charge panel default floor missing" >&2; exit 1; }
+test "$(cat $R/opt/changxing60/charge-cap)" = 800 || { echo "build-rootfs: charge-cap default not 800" >&2; exit 1; }
+test "$(cat $R/opt/changxing60/charge-floor)" = 700 || { echo "build-rootfs: charge-floor default not 700" >&2; exit 1; }
 cp /in/ufi-tools/ufi-vroot $R/usr/bin/ufi-vroot; chmod 755 $R/usr/bin/ufi-vroot
 mkdir -p $R/usr/libexec/unisoc-modem $R/usr/share/unisoc-modem $R/etc/ufi-tools/uploads
 cp /in/ufi-tools/lock.real $R/usr/libexec/unisoc-modem/lock.real
