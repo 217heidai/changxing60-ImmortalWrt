@@ -10,10 +10,19 @@
 # It is idempotent and cheap when already correct, so the iface hotplug
 # (99-flowtable) runs it on every wan/lan ifup: a WAN redial makes
 # 20-firewall reload fw4 (back to br-only, no rule), then this repairs it.
+# A bare `fw4 reload` (LuCI apply, manual) fires no hotplug, so the fw4
+# script include /etc/firewall.flowtable runs it after every reload too.
 #
 # Governor stays schedutil on purpose (8-core load hit 90.8C and the kernel
 # thermal trips are not bound to cpufreq); RPS steers sipa receive to CPU7.
 set -u
+
+# Serialise the hotplug and include copies: both fire on a wan ifup, and two
+# concurrent rebuilds can pile up duplicate offload rules. Blocking flock;
+# the loser then sees "already offloading" and exits. No flock applet, no
+# lock -- the rebuild is still correct, just racy as before.
+exec 9>/tmp/flowtable-on.lock
+flock 9 2>/dev/null || true
 
 # Wait for the interfaces (up to 60 s): fw4 first runs before wlan0 exists.
 i=0

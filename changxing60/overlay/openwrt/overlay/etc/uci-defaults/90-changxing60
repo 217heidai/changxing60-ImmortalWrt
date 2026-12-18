@@ -187,5 +187,17 @@ grep -q '^ttyGS0:' /etc/inittab || echo 'ttyGS0::askfirst:/usr/libexec/login.sh'
 uci -q show dropbear.@dropbear[0] >/dev/null 2>&1 || uci -q add dropbear dropbear >/dev/null || fail=1
 uci -q set dropbear.@dropbear[0].Interface='lan' || fail=1
 uci commit dropbear || fail=1
+# Flow offload repair after every fw4 reload: a bare `fw4 reload` (LuCI
+# apply, manual) resets flowtable ft to br-lan/br-wifi only and fires no
+# iface hotplug (measured 2026-12-18), so register /etc/firewall.flowtable
+# as a fw4 script include; it backgrounds flowtable-on.sh, which rebuilds
+# the table with the real devices. Named section, so a re-run overwrites
+# the same include instead of stacking duplicates.
+uci -q set firewall.flowtable=include || fail=1
+uci -q set firewall.flowtable.type='script' || fail=1
+uci -q set firewall.flowtable.path='/etc/firewall.flowtable' || fail=1
+uci -q set firewall.flowtable.fw4_compatible='1' || fail=1
+uci -q set firewall.flowtable.enabled='1' || fail=1
+uci commit firewall || fail=1
 # Non-zero keeps this script in uci-defaults for the next boot (see fail= at the top).
 exit $fail

@@ -854,8 +854,12 @@ grep -q "UMS9620" $R/sbin/cpuinfo || { echo "cpuinfo arch patch not applied" >&2
 # Flow offload rebuild: fw4 reload makes a br-only flowtable with no offload
 # rule on this build (measured 2026-12-18), so flowtable-on.sh builds the
 # table and rule itself. Connector pushes can drop the exec bit; restore it.
-chmod 755 $R/etc/flowtable-on.sh $R/etc/hotplug.d/iface/99-flowtable
+chmod 755 $R/etc/flowtable-on.sh $R/etc/hotplug.d/iface/99-flowtable $R/etc/firewall.flowtable
 grep -q "flow offload @ft" $R/etc/flowtable-on.sh || { echo "flowtable-on offload rule missing" >&2; exit 1; }
+# Bare fw4 reload (no iface hotplug) also resets the table; the script
+# include registered in uci-defaults must point at the shipped wrapper.
+grep -q "flowtable-on.sh" $R/etc/firewall.flowtable || { echo "firewall.flowtable wrapper missing" >&2; exit 1; }
+grep -q "firewall.flowtable.path='/etc/firewall.flowtable'" $R/etc/uci-defaults/90-changxing60 || { echo "flowtable fw4 include not registered in uci-defaults" >&2; exit 1; }
 # On-device debugging tools. The canonical copies live in the repo tools/ directory; these are the
 # ones that run ON the box (busybox ash), as opposed to the host-side helpers that drive it over
 # ssh/adb. /opt/changxing60/bin is already on PATH via /etc/profile.d/changxing60.sh, so they are reachable by
