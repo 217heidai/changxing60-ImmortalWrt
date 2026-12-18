@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the finished package as a workflow artifact
+        description: Publish the finished package as a workflow artifact and a GitHub Release
         type: boolean
         default: true
 
@@ -857,7 +857,8 @@ jobs:
     needs: [kernel, rootfs]
     timeout-minutes: 60
     permissions:
-      contents: read
+      # write only here, for the GitHub Release upload at the end.
+      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1126,6 +1127,31 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 30
+
+      # Same final package as the artifact above, but on a GitHub
+      # Release so it stays downloadable after the artifact expires.
+      # Tag/title are the zip stem (date-version-rev-runid), unique
+      # per run; a re-run of this job re-uploads with --clobber.
+      - name: Publish the finished package to a GitHub Release
+        if: steps.dumps.outputs.present == 'true' && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.package-check.outputs.zip_path }}
+          SHA256: ${{ steps.package-check.outputs.sha256_path }}
+        run: |
+          tag=$(basename "$ZIP" .zip)
+          notes="changxing60 ImmortalWrt installer package (flash this zip).
+
+          Commit: $GITHUB_SHA
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          SHA256: $(cat "$SHA256")"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ZIP" "$SHA256" --clobber
+          else
+            gh release create "$tag" "$ZIP" "$SHA256" \
+              --target "$GITHUB_SHA" --title "$tag" --notes "$notes"
+          fi
+          echo "release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag"
 
       - name: Upload intermediate build outputs
         if: ${{ always() && job.status != 'success' && inputs.publish }}
