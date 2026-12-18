@@ -599,15 +599,18 @@ watch() {
                 set_health ok
                 continue
             fi
-            set_health dead
             bad_since=$(bad_clock "$bad_since")
             unreach=$((unreach + 1))
             # probe_ok already tries every ping target plus DNS and HTTP, so two consecutive
-            # failures 30 s apart cannot be one lost probe on a healthy call.
+            # failures 30 s apart cannot be one lost probe on a healthy call. Publish "dead"
+            # only on that second failure: a single failed probe (early boot, PDP still
+            # settling, one dropped round) used to paint the panel red "no net" while the
+            # call was carrying traffic (2026-12-18, health ok + probes passing on recheck).
             if [ "$unreach" -lt 2 ]; then
                 maybe_reboot "$bad_since" "$last_try"
                 continue
             fi
+            set_health dead
             unreach=0
             echo "mobile data wedged (address present but ${WAN_PROBES%% *} unreachable)" >&2
         else
