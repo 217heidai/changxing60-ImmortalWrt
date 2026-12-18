@@ -1581,14 +1581,10 @@ static void render(void)
 		draw_batt_bar(y, sc, limit, batt_cap, line);
 	}
 
-	/* --- footer: URL left, key hints right ---
-	 * On the portrait panel they cannot share one 30-column line (25 + 21 characters), so the
-	 * hints sit on their own dim row above the bar; in landscape they fit on the bar itself. */
+	/* --- footer: LuCI URL --- */
 	fill_rect(0, fb_h - 20 * sc, fb_w, 20 * sc, FB_PANEL);
 	snprintf(line, sizeof line, "LuCI %s", url);
 	draw_text(8, fb_h - 16 * sc, sc, FB_TEXT, line);
-	snprintf(line, sizeof line, "power=screen on/off vol=brightness");
-	draw_text(fb_w - 8 - text_w(sc, line), hint_y, sc, FB_DIM, line);
 
 	/* The frame is complete in the off-screen buffer; hand it to the panel in one step. No-op
 	 * for --dump (no DRM) and for --shot (the caller reads the buffer back right after). */
