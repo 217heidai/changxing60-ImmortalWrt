@@ -103,35 +103,47 @@ function write_atomic(path, data) {
 	// mkdtemp is the only creator of the name, so two writers in the same
 	// second (the lock holder and a round that stole its stale lock) can
 	// never share a tmp file -- time+sequence collided across processes.
-	let dir = fs.mkdtemp(fs.dirname(path) + '/.unisoc-traffic-XXXXXX');
-	if (dir == null)
-		return false;
-	let tmp = dir + '/state';
-	let f = fs.open(tmp, 'w');
+	// Plain writefile+rename, no fsync: /run is tmpfs and the /etc copy
+	// is re-synced from it, so a power cut loses at most one round.
+	let dir = fs.mkdtemp ? fs.mkdtemp(fs.dirname(path) + '/.unisoc-traffic-XXXXXX') : null;
+	let tmp = dir ? dir + '/state' : path + '.tmp';
 	// a short write (full flash) is a torn ledger, not a save
-	if (f == null || f.write(data) != length(data)) {
-		if (f) f.close();
+	if (fs.writefile(tmp, data) != length(data)) {
 		fs.unlink(tmp);
-		fs.rmdir(dir);
+		if (dir) fs.rmdir(dir);
 		return false;
 	}
-	// Flush to flash before the rename, or a power cut can rename a name
-	// whose contents never landed (torn/empty ledger after reboot).
-	if (f.sync) f.sync(); else if (f.flush) f.flush();
-	f.close();
 	if (!fs.rename(tmp, path)) {
 		fs.unlink(tmp);
-		fs.rmdir(dir);
+		if (dir) fs.rmdir(dir);
 		return false;
 	}
-	fs.rmdir(dir);
-	// fsync the containing directory too, or a power cut can lose the
-	// rename itself even though the file contents landed.
-	try {
-		let df = fs.open(fs.dirname(path), 'r');
-		if (df) { if (df.sync) df.sync(); df.close(); }
-	} catch (e) {}
+	if (dir) fs.rmdir(dir);
 	return true;
+}
+
+// One sampler at a time: the console daemon polls every minute and a user
+// opening the console polls too; two concurrent load->sample->save rounds
+// would drop the loser's delta. mkdir is the atomic test-and-set; a lock
+// older than 10 s is a crashed holder and is stolen.
+const LOCKDIR = '/run/unisoc-traffic.lockdir';
+let lock_token = null;
+function unique_token() {
+	let d = fs.mkdtemp ? fs.mkdtemp('/run/.unisoc-traffic-tok-XXXXXX') : null;
+	if (d == null) {
+		// pid+time, not time alone: two rounds in the same second
+		// (the holder and the round that stole its stale lock) got
+		// the same token, and the old holder then still read the
+		// lock as its own -- saving over, and releasing, the thief's.
+		let stat = fs.readfile('/proc/self/stat');
+		let pid = stat ? split(trim(stat), ' ')[0] : '0';
+		return sprintf('%s-%d', pid, time());
+	}
+	fs.rmdir(d);
+	return d;
+}
+function lock_mine() {
+	return lock_token != null && fs.readfile(LOCKDIR + '/token') == lock_token;
 }
 
 function save_state(st, force) {
@@ -161,29 +173,6 @@ function save_state(st, force) {
 	}
 }
 
-// One sampler at a time: the console daemon polls every minute and a user
-// opening the console polls too; two concurrent load->sample->save rounds
-// would drop the loser's delta. mkdir is the atomic test-and-set; a lock
-// older than 10 s is a crashed holder and is stolen.
-const LOCKDIR = '/run/unisoc-traffic.lockdir';
-let lock_token = null;
-function unique_token() {
-	let d = fs.mkdtemp('/run/.unisoc-traffic-tok-XXXXXX');
-	if (d == null) {
-		// pid+time, not time alone: two rounds in the same second
-		// (the holder and the round that stole its stale lock) got
-		// the same token, and the old holder then still read the
-		// lock as its own -- saving over, and releasing, the thief's.
-		let stat = fs.readfile('/proc/self/stat');
-		let pid = stat ? split(trim(stat), ' ')[0] : '0';
-		return sprintf('%s-%d', pid, time());
-	}
-	fs.rmdir(d);
-	return d;
-}
-function lock_mine() {
-	return lock_token != null && fs.readfile(LOCKDIR + '/token') == lock_token;
-}
 function lock_acquire() {
 	for (let i = 0; i < 50; i++) {
 		if (fs.mkdir(LOCKDIR, 0o755)) {
@@ -285,27 +274,6 @@ function lock_release() {
 }
 
 let cache_reply = null, cache_at = 0;
-function sample() {
-	// Console polls can arrive every second; each round rewrites and
-	// fsyncs the ledger in rpcd. Answer from cache for 4 s: deltas are
-	// not lost, st.last only advances on a real round.
-	if (cache_reply && time() - cache_at < 4)
-		return cache_reply;
-	// If the lock cannot be had the round still answers, but it must not
-	// save: an unlocked load->sample->save racing the holder's round
-	// overwrites the holder's newer ledger with a stale one (the atomic
-	// write keeps the file whole, it does not keep it current). The
-	// delta is not lost -- st.last stays where the holder left it, so
-	// the next locked round counts these bytes.
-	let locked = lock_acquire();
-	let reply = sample_locked(locked);
-	if (locked)
-		lock_release();
-	cache_reply = reply;
-	cache_at = time();
-	return reply;
-}
-
 function sample_locked(may_save) {
 	let st = load_state();
 	let dev = wan_device();
@@ -363,16 +331,54 @@ function sample_locked(may_save) {
 		if (may_save)
 			save_state(st, false);
 	}
+	// Newest first.
 	let days = [], months = [];
-	for (let k in reverse(sort(keys(st.days))))
+	let day_keys = reverse(sort(keys(st.days)));
+	for (let i = 0; i < length(day_keys); i++) {
+		let k = day_keys[i];
 		push(days, { date: k, rx: st.days[k].rx || 0, tx: st.days[k].tx || 0 });
-	for (let k in reverse(sort(keys(st.months))))
+	}
+	let mon_keys = reverse(sort(keys(st.months)));
+	for (let i = 0; i < length(mon_keys); i++) {
+		let k = mon_keys[i];
 		push(months, { date: k, rx: st.months[k].rx || 0, tx: st.months[k].tx || 0 });
+	}
 	return {
 		config: st.config,
 		status: { device: dev, rx: cur ? cur.rx : null, tx: cur ? cur.tx : null },
 		days, months
 	};
+}
+
+function sample() {
+	// Console polls can arrive every second; each round rewrites and
+	// fsyncs the ledger in rpcd. Answer from cache for 4 s: deltas are
+	// not lost, st.last only advances on a real round.
+	if (cache_reply && time() - cache_at < 4)
+		return cache_reply;
+	// If the lock cannot be had the round still answers, but it must not
+	// save: an unlocked load->sample->save racing the holder's round
+	// overwrites the holder's newer ledger with a stale one (the atomic
+	// write keeps the file whole, it does not keep it current). The
+	// delta is not lost -- st.last stays where the holder left it, so
+	// the next locked round counts these bytes.
+	let locked = lock_acquire();
+	let reply;
+	try {
+		reply = sample_locked(locked);
+	} catch (e) {
+		// Never leave the lock behind on a throw: the stale lock then
+		// blocks every later round for 10 s and hides the real error.
+		if (locked)
+			lock_release();
+		warn('unisoc.traffic sample failed: ' + e + '\n');
+		die(e);
+	}
+	if (locked)
+		lock_release();
+	cache_reply = reply;
+	cache_at = time();
+	return reply;
 }
 
 const methods = {
