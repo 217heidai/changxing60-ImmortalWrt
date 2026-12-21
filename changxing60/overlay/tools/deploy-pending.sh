@@ -13,7 +13,7 @@
 # 192.168.77.1 does not prove the device is absent -- the host's own OpenClash TUN hijacks that route
 # and answers with "Connection closed by 192.168.77.1 port 22". See docs/changxing60/access.md §5.1.
 #
-# Nothing here writes a boot image, and nothing reboots. The modules go into the running rootfs, so a
+# Nothing here writes a boot image, and nothing reboots. The files go into the running rootfs, so a
 # bad push costs a file copy back, not a reflash. boot_a is never touched.
 set -uo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -216,8 +216,6 @@ done
 # @modemd socket only at its own startup.
 push "$top/tools/modem/changxing60-modemd"                  /tmp/changxing60-modemd
 
-MODS=
-
 if [ "$APPLY" != 1 ]; then
 	echo
 	echo "dry run: nothing was written. Re-run with --apply."
@@ -276,7 +274,6 @@ echo
 echo "== verification (this is the part that decides whether it worked) =="
 echo "--- services enabled ---"
 ssh_try "$HOST" 'ls -l /etc/rc.d/S*changxing60-*'
-echo "--- module present + loads ---"
 echo "--- power policy ---"
 ssh_try "$HOST" '/opt/changxing60/bin/power-policy status; /opt/changxing60/bin/power-policy apply'
 echo "--- USB link mode switch (goal W1) ---"

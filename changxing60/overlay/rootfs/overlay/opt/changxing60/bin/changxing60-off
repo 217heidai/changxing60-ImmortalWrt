@@ -58,7 +58,7 @@ if [ "$1" != hook ]; then
 fi
 
 # Watch first: it would redial / re-enable the radio behind our back.
-for s in changxing60-watch mobile-data changxing60-voiced changxing60-smsd; do
+for s in changxing60-watch mobile-data changxing60-smsd; do
   [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" stop >/dev/null 2>&1
 done
 killall mobile-data 2>/dev/null

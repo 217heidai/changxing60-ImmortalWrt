@@ -6,8 +6,8 @@
 #   tools/stage-adapt.sh --manifest   print just the generated manifest
 #   tools/stage-adapt.sh --stage      build, push, install, then prove the device runs these bytes
 #
-# The payload is *derived*, never remembered.  The 24 modules come from out-linux/ (the build whose
-# vermagic matches the kernel on the board, checked per module below) and the four scripts come from
+# The payload is *derived*, never remembered.  The 18 modules come from out-linux/ (the build whose
+# vermagic matches the kernel on the board, checked per module below) and the three scripts come from
 # openwrt/overlay/, which is where they are edited.  The manifest is written during the same run, from
 # the very bytes that go into the tarball.
 #
@@ -18,11 +18,11 @@
 # bytes, because every check compared the snapshot against itself.  A hash proves the file arrived; it
 # cannot prove the file is the one the repo intends.  So the checks below read the loaders the way the
 # kernel will (by content) and refuse to build a payload whose pieces disagree with each other:
-#   * the manifest's three load groups must equal vendor-modules' group_* lists, and its touch group
-#     must equal touch-ctl's LOAD -- otherwise the loader and the payload are talking past each other;
+#   * the manifest's two load groups must equal vendor-modules' group_* lists -- otherwise the
+#     loader and the payload are talking past each other;
 #   * vendor-modules must default to `crypto` (misc panics the kernel: CFI failure, NULL timer
 #     callback, ~3 s after load);
-#   * no init script or cron-run script other than touch-ctl may name a touch module.
+#   * no init script or cron-run script may name a touch module (touch removed 2026-12-21).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -30,7 +30,6 @@ ADB=${ADB:-/mnt/c/platform-tools/adb.exe}
 KREL=${KREL:-5.4.254-gb50db5b6224c}
 OV=$ROOT/openwrt/overlay
 VMS_SRC=$OV/opt/changxing60/bin/vendor-modules
-TCTL_SRC=$OV/opt/changxing60/bin/touch-ctl
 TARBALL=$ROOT/work/adapt-modules.tar
 MANIFEST_TXT=$ROOT/work/adapt-modules.manifest
 BUILD=$ROOT/work/adapt-build
@@ -91,23 +90,20 @@ build() {
 	for g in crypto misc; do
 		while read -r m; do [ -n "$m" ] || continue; stage_module "$g" "$m.ko"; done < <(group_members "$VMS_SRC" "$g")
 	done
-	while read -r m; do
-		[ -n "$m" ] || continue; stage_module touch "$m.ko"
-	done < <(sed -n 's/^LOAD="\(.*\)"/\1/p' "$TCTL_SRC" | tr ' ' '\n')
 	say "modules: $(wc -l < "$BUILD/opt/manifest.tsv"), all vermagic $KREL"
 
 	local f
-	for f in vendor-modules touch-ctl bootdiag; do
+	for f in vendor-modules bootdiag; do
 		[ -f "$OV/opt/changxing60/bin/$f" ] || die "missing $OV/opt/changxing60/bin/$f"
 		install -m 755 "$OV/opt/changxing60/bin/$f" "$BUILD/opt/$f"
 	done
 	install -m 755 "$OV/etc/init.d/changxing60-hw" "$BUILD/etc/changxing60-hw"
 	# parse with the host's /bin/sh (dash) -- stricter than the box's busybox ash, so a pass here is
 	# not proof, but a failure here is proof the device would have choked
-	for f in "$BUILD/opt/vendor-modules" "$BUILD/opt/touch-ctl" "$BUILD/opt/bootdiag" "$BUILD/etc/changxing60-hw"; do
+	for f in "$BUILD/opt/vendor-modules" "$BUILD/opt/bootdiag" "$BUILD/etc/changxing60-hw"; do
 		sh -n "$f" || die "$(basename "$f") does not parse"
 	done
-	say "scripts: 3 into /opt/changxing60/bin + etc/init.d/changxing60-hw, all parse"
+	say "scripts: 2 into /opt/changxing60/bin + etc/init.d/changxing60-hw, all parse"
 
 	# --sort/--mtime: same inputs, same tarball, so a device-side hash mismatch can only mean transit
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$TARBALL" -C "$BUILD" modules opt etc
@@ -133,7 +129,7 @@ overlay_file() { # overlay_file RELPATH
 
 
 cross_check() {
-	local vms=$BUILD/opt/vendor-modules tctl=$BUILD/opt/touch-ctl bdiag=$BUILD/opt/bootdiag
+	local vms=$BUILD/opt/vendor-modules bdiag=$BUILD/opt/bootdiag
 	local want got
 
 	# 1. the staged set and the loaders' lists must be the same set (the order is the loaders' by
@@ -156,19 +152,19 @@ cross_check() {
 	grep -q 'vendor-modules bisect' "$bdiag" || die "bootdiag lost the bisect hook"
 	say "cross-checks: default groups safe, usb_recover + bisect hooks present"
 
-	# 3. no init script or cron-run script may reach a touch module -- only touch-ctl may
+	# 3. no init script or cron-run script may reach a touch module -- touch is removed
 	local f p bad
 	for f in vendor-modules bootdiag extra-modules display-modules; do
 		p=$(overlay_file "opt/changxing60/bin/$f")
 		[ -n "$p" ] || continue
 		bad=$(sed 's/#.*//' "$p" | grep -nE 'zte[-_]tpd|spi[-_]sprd|lcd[-_]state[-_]notify' || true)
-		[ -z "$bad" ] || die "$p loads a touch module ($bad); touch is off by default"
+		[ -z "$bad" ] || die "$p loads a touch module ($bad); touch was removed 2026-12-21"
 	done
-	grep -q 'zte_tpd' "$tctl" || die "touch-ctl no longer knows the touch modules"
 	local eh=$OV/etc/init.d/changxing60-hw
-	grep -q '/opt/changxing60/bin/vendor-modules' "$eh" || die "changxing60-hw lost the vendor-modules hook"
+	# vendor-modules runs from changxing60-late now (deferred out of changxing60-hw)
+	grep -q '/opt/changxing60/bin/vendor-modules' "$OV/etc/init.d/changxing60-late" || die "changxing60-late lost the vendor-modules hook"
 	grep -q 'changxing60/bin/bootdiag' "$eh" || die "changxing60-hw lost the bootdiag hook"
-	say "cross-checks: touch reachable only through touch-ctl, changxing60-hw hooks in place"
+	say "cross-checks: no touch module reachable, vendor-modules/bootdiag hooks in place"
 }
 
 print_manifest() {
@@ -183,7 +179,7 @@ verify_report() { # verify_report FILE
 	local out f want got n=0
 	out=$(cat "$1")
 	local grp m h
-	for f in vendor-modules touch-ctl bootdiag; do
+	for f in vendor-modules bootdiag; do
 		want=$(sha16 "$OV/opt/changxing60/bin/$f")
 		got=$(echo "$out" | awk -v p="/opt/changxing60/bin/$f" '$1=="INSTALLED" && $3==p {print $2}')
 		[ "$got" = "$want" ] || die "device /opt/changxing60/bin/$f is ${got:-absent}, repo says $want -- the device is not running the repo's bytes"

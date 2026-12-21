@@ -7,8 +7,7 @@
 # alongside the boot set. Loading them here rather than in the initramfs keeps a failure from
 # blocking boot: worst case there is no picture, and the network stays up.
 #
-# Touch is deliberately NOT here. spi-sprd and zte_tpd stay unloaded so the touchscreen cannot
-# interfere with the panel bring-up; enabling it is a separate, explicitly confirmed change.
+# Touch was removed 2026-12-21 (spi-sprd/zte_tpd no longer ship); nothing here loads it.
 KREL=$(uname -r)
 MODDIR=/lib/modules/$KREL
 # timeout(1) lives in the static busybox (see vendor-modules); carry our own PATH, and

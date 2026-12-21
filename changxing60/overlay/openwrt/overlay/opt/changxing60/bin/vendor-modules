@@ -29,8 +29,7 @@
 #
 # Deliberately NOT here at all:
 #   touch (spi-sprd / lcd-state-notify / zte-tpd)
-#                    staged, but loading it is opt-in only -- see touch-ctl and the note at the end
-#                    of this script.
+#                    removed 2026-12-21 with the touchscreen; not staged, not loaded.
 #   sprdbt_tty       the vendor Bluetooth tty driver is not in this source tree. Only the mainline
 #                    6.18 build has it (vermagic 6.18.56), which this kernel cannot load.
 #   sprd_u_ether, sprd_usb_f_rndis
@@ -128,9 +127,14 @@ load_good() {
 	echo "TRYING good-set : $(wc -l < $GOOD) modules" >> "$BISECT_LOG"
 	sync
 	echo "== vendor-good ($(wc -l < $GOOD) modules)"
-	rc=0; _seen=
+	rc=0; _seen=; _missing=
 	while read -r m || [ -n "$m" ]; do
 		case "$m" in ''|\#*) continue ;; esac
+		# A module the image no longer ships (slimmed/killed) would
+		# MISSING-error every boot forever: report it once here and
+		# prune it from the persistent list below.
+		[ -f "$MODDIR/$m" ] || { echo "MISSING $m in $MODDIR (pruning from vendor-good)"; _missing="$_missing$m
+"; rc=1; continue; }
 		# A module on the bad list must not come back via a stale or
 		# poisoned good list; duplicates load once.
 		grep -qx "$m" "$BISECT_BAD" 2>/dev/null && { echo "SKIP $m (known bad, in vendor-good)"; continue; }
@@ -138,6 +142,11 @@ load_good() {
 		_seen="$_seen $m"
 		load "$m" || rc=1
 	done < "$GOOD"
+	if [ -n "$_missing" ]; then
+		_good_new=$(mktemp /tmp/.good.XXXXXX) && MISSING="$_missing" awk \
+			'BEGIN { n = split(ENVIRON["MISSING"], a, "\n"); for (i = 1; i <= n; i++) drop[a[i]] = 1 } !($0 in drop)' \
+			"$GOOD" > "$_good_new" && mv "$_good_new" "$GOOD" || rm -f "$_good_new"
+	fi
 	sleep 15
 	echo "OK good-set" >> "$BISECT_LOG"
 	sync
@@ -269,12 +278,6 @@ status)
 	# run in the same boot cannot judge (or drop) anything twice.
 	bisect_verdict
 	load_good || rc=1
-	# The touchscreen is OFF by default (owner decision 2026-12-21, reversing
-	# 2026-12-13). `touch-ctl on` writes on to the flag and loads it at boot;
-	# anything else leaves it unloaded. Default branch only: status/probe/
-	# bisect are read-only or diagnostic and must not load touch as a
-	# side effect.
-	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = on ] && { /opt/changxing60/bin/touch-ctl on 9>&- || rc=1; }
 	exit $rc
 	;;
 *)

@@ -1,10 +1,10 @@
 #!/system/bin/sh
 # Install the driver-adaptation pass into the flashed OpenWrt rootfs, from Android:
-#   1. stage the 25 vendor modules our own 5.4 build carries but never shipped (touch among them);
-#   2. install the three /opt/changxing60/bin scripts and the updated changxing60-hw init script;
+#   1. stage the 25 vendor modules our own 5.4 build carries but never shipped;
+#   2. install the two /opt/changxing60/bin scripts and the updated changxing60-hw init script;
 #   3. add the bootdiag cron line;
 #   4. verify every file landed with the right hash *and* that the loaders still say what they must.
-# Nothing here touches the boot image or misc; the touchscreen stays off (no loader references it).
+# Nothing here touches the boot image or misc; touch is removed (no loader references it).
 #
 # Run it through tools/stage-adapt.sh --stage, which builds adapt-modules.tar from the repo on the spot
 # and pushes this file next to it.  The tarball carries opt/manifest.tsv, generated in that same run
@@ -128,7 +128,7 @@ say "  modules now: $after (was $before)"
 [ "$after" -ge "$before" ] || die "module count went backwards"
 
 say "== 3. scripts"
-for f in vendor-modules touch-ctl bootdiag; do
+for f in vendor-modules bootdiag; do
     cp -f $D/tmp/adapt-stage/opt/$f $D$BINDIR/$f || die "copy $f failed"
     chmod 755 $D$BINDIR/$f
     cmp -s $D/tmp/adapt-stage/opt/$f $D$BINDIR/$f || die "$f differs after copy"
@@ -156,7 +156,7 @@ grep -q "$BINDIR/bootdiag" $D/etc/init.d/changxing60-hw || die "changxing60-hw d
 # A second copy of one of these scripts elsewhere on the rootfs is how the box keeps running old bytes
 # while every check in this file passes (docs/changxing60/debug-toolbox.md: the tools live in two places).
 # It only matters if something calls it by that path, so look for callers rather than for copies.
-for f in vendor-modules touch-ctl bootdiag; do
+for f in vendor-modules bootdiag; do
     extra=$(find $D -xdev -path "$D/tmp" -prune -o -name $f -print 2>/dev/null | grep -v "^$D$BINDIR/$f$" || true)
     for e in $extra; do
         rel=${e#$D}   # how a caller inside the box spells it: /bin/vendor-modules, not the mount path
@@ -179,20 +179,19 @@ fi
 chmod 600 $D/etc/crontabs/root 2>/dev/null || say "  WARNING: crontab mode not set"
 grep -n 'bootdiag\|charge-fix\|openclash' $D/etc/crontabs/root | sed 's/^/    /'
 
-say "== 6. touch stays off"
+say "== 6. touch is removed"
 if [ -e $D/etc/changxing60/touch ]; then
-    say "  WARNING: /etc/changxing60/touch says '$(cat $D/etc/changxing60/touch)' -- touch WILL load at boot"
+    say "  WARNING: stale /etc/changxing60/touch flag ('$(cat $D/etc/changxing60/touch)') -- touch is removed, the flag loads nothing"
 else
-    say "  no /etc/changxing60/touch flag: touch will not load at boot"
+    say "  no /etc/changxing60/touch flag"
 fi
-# Nothing that the init scripts or cron run may name a touch module; only touch-ctl may.
+# Nothing that the init scripts or cron run may name a touch module.
 for f in $D$BINDIR/vendor-modules $D$BINDIR/bootdiag $D$BINDIR/extra-modules $D$BINDIR/display-modules; do
     [ -f "$f" ] || continue
     bad=$(sed 's/#.*//' "$f" | grep -nE 'zte[-_]tpd|spi[-_]sprd|lcd[-_]state[-_]notify' || true)
     [ -z "$bad" ] || die "$f loads a touch module ($bad) -- touch is off by default"
 done
-grep -q 'zte_tpd' $D$BINDIR/touch-ctl || die "touch-ctl no longer knows the touch modules"
-say "  touch reachable only through touch-ctl"
+say "  no loader names a touch module"
 
 rm -rf $D/tmp/adapt-stage
 sync

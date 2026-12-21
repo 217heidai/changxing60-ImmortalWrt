@@ -56,7 +56,6 @@ static u32 crtc_saved = 0;
 static u32 con_saved = 0;
 static struct drm_mode_modeinfo mode_saved;
 static int panel_dpms_off = 0;     /* CRTC disabled: DPU/DSI runtime-suspended, not just backlight 0 */
-static int panel_dpms_enabled = 1; /* off for --once/--shot, which must leave a frame up */
 static int scan_buf = 0;           /* which fb_buf[] the CRTC is scanning out */
 static int flip_mode = 1;          /* page flip; cleared for good if the driver refuses one */
 static int present_enabled = 1;    /* off for --once/--shot: they read the buffer back, not the panel */
@@ -529,7 +528,7 @@ static int backlight_find(void)
 	return -1;
 }
 
-/* Five steps, brightest first, cycled by the power key. The order is the point: stepping down and
+/* Four steps, brightest first, cycled by the power key. The order is the point: stepping down and
  * wrapping past "off" lands back on full, so a single key both dims the page and turns it off, and
  * there is always a way back without a second button.
  *
@@ -537,8 +536,7 @@ static int backlight_find(void)
  * and key-volumedown, and gpio-keys reports KEY=1c000000000000 0 -- the high word, i.e. key codes
  * 114/115/116, which are exactly KEY_VOLUMEDOWN / KEY_VOLUMEUP / KEY_POWER. (An earlier comment
  * here claimed the tree described no volume keys; that was read off a bitmap with the two 64-bit
- * halves the wrong way round.) The volume branches below therefore run on real presses, and while
- * a call is up they are the call's own controls -- see handle_key(). */
+ * halves the wrong way round.) The volume branches below therefore run on real presses. */
 static int bl_levels[] = { 100, 75, 50, 25 };   /* percent; volume-down stops at the darkest step, only the power key blanks */
 #define BL_N ((int)(sizeof bl_levels / sizeof bl_levels[0]))
 static int bl_index = 0;
@@ -591,10 +589,11 @@ static void backlight_write_pct(int pct)
  * DPMS-off, and it is what lets the sprd DPU/DSI runtime-suspend. Backlight 0 alone left
  * dpms=On with both genpd devices active (measured 2026-12-18), scanning a frame nobody
  * can see. Wake is the same SETCRTC that drm_init did. Any failure falls back to the old
- * backlight-only blank and is logged, never retried in a loop. */
+ * backlight-only blank and is logged, never retried in a loop; a failed wake keeps
+ * panel_dpms_off set so the next key press retries the modeset. */
 static void panel_dpms(int on)
 {
-	if (!panel_dpms_enabled || drm_fd < 0 || !crtc_saved) return;
+	if (drm_fd < 0 || !crtc_saved) return;
 	if (on == !panel_dpms_off) return;
 	if (!on) flip_drain(500);        /* no flip may land on a disabled CRTC */
 	struct drm_mode_crtc cr;
@@ -608,9 +607,13 @@ static void panel_dpms(int on)
 		cr.mode_valid = 1;
 	}
 	if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
-		fprintf(stderr, "changxing60-screen: DPMS %s failed: %s (backlight-only blank)\n",
-			on ? "on" : "off", strerror(errno));
-		if (on) panel_dpms_off = 0;  /* do not wedge dark: next present/key retries the modeset */
+		fprintf(stderr, "changxing60-screen: DPMS %s failed: %s (%s)\n",
+			on ? "on" : "off", strerror(errno),
+			on ? "still off, next key retries" : "backlight-only blank");
+		/* Keep panel_dpms_off as it is: on a failed wake the CRTC is still off, so
+		 * the flag must stay 1 or present() would flip into a disabled CRTC and no
+		 * later key would ever retry the modeset -- dark until the process restarts.
+		 * With it kept, the next key press (panel_wake -> backlight_apply) retries. */
 		return;
 	}
 	panel_dpms_off = !on;
@@ -1558,7 +1561,7 @@ int main(int argc, char **argv)
 			}
 		}
 		/* A finger on the panel wakes this loop for every event batch (up to ~120/s).  The
-		 * periodic work below -- voice file, /proc reads, input scan, repaint -- does not need to
+		 * periodic work below -- /proc reads, input scan, repaint -- does not need to
 		 * run for each of those batches; do it twice a second and keep the input path short. */
 		{
 			long mnow = mono_ms();

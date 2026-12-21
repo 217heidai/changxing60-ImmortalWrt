@@ -603,18 +603,18 @@ def pull_device_files(work, out=None):
     amplifier = 'aw883xx_acf.bin' if board else 'aw87xxx_acf.bin'
     wanted = ['/odm/firmware/wcnmodem.bin', '/odm/firmware/gnssmodem.bin',
               '/odm/firmware/'+pskey, '/odm/firmware/'+rf,
-              '/mnt/vendor/btmac.txt', '/vendor/firmware/'+amplifier,
-              '/odm/etc/audio_params/sprd/audio_structure.xml',
-              '/odm/etc/audio_params/sprd/codec.xml',
-              '/odm/etc/audio_params/sprd/dsp_vbc.xml', '/odm/etc/audio_params/sprd/cvs.xml']
+              '/mnt/vendor/btmac.txt']
+    if not changxing:  # changxing60 ships no audio/axs/amplifier firmware
+        wanted += ['/vendor/firmware/'+amplifier,
+                   '/odm/etc/audio_params/sprd/audio_structure.xml',
+                   '/odm/etc/audio_params/sprd/codec.xml',
+                   '/odm/etc/audio_params/sprd/dsp_vbc.xml', '/odm/etc/audio_params/sprd/cvs.xml']
     if board:
         wanted += ['/vendor/firmware/sitronix_firmware_huaying.dump',
                    '/vendor/firmware/chipone_firmware_tongxingda.bin',
                    '/vendor/firmware/chipone_firmware_easyquick.bin',
                    '/vendor/firmware/awinic_params.bin', '/odm/etc/audio_route.xml',
                    '/odm/etc/audio_params/sprd/audio_pga.xml']
-    if changxing:
-        wanted += ['/odm/etc/audio_config.xml', '/odm/etc/audio_route.xml', '/odm/etc/audio_params/sprd/audio_pga.xml', '/vendor/firmware/axs_firmware_easyquick.bin']
     if y60:
         wanted += ['/odm/etc/audio_route.xml', '/odm/etc/audio_params/sprd/audio_pga.xml']
     wanted += ['/odm/firmware/' + n for n in su('ls /odm/firmware/').split()
@@ -631,14 +631,13 @@ def pull_device_files(work, out=None):
         adb('pull', f'{st}/{n}', os.path.join(raw, n), check=True)
         bar((i + 1) / len(names), '固件 / firmware', n)
     su(f'rm -rf {st}')
-    need = ['wcnmodem.bin', pskey, rf, 'btmac.txt',
-            'l_agdsp_a.img', 'audio_structure.xml', 'dsp_vbc.xml', 'cvs.xml']
+    need = ['wcnmodem.bin', pskey, rf, 'btmac.txt', 'l_agdsp_a.img']
+    if not changxing:
+        need += ['audio_structure.xml', 'dsp_vbc.xml', 'cvs.xml']
     if board:
         need += [amplifier,'audio_route.xml','audio_pga.xml']
         if not chipone:
             need.append('sitronix_firmware_huaying.dump')
-    if changxing:
-        need += ['audio_config.xml','audio_route.xml','audio_pga.xml','axs_firmware_easyquick.bin',amplifier,'codec.xml']
     if y60:
         need += ['audio_route.xml', 'audio_pga.xml', amplifier, 'codec.xml']
     for n in need:
@@ -653,31 +652,33 @@ def pull_device_files(work, out=None):
     fw = os.path.join(work, 'lib', 'firmware')
     os.makedirs(os.path.join(fw, 'sprd'))
     for n in os.listdir(raw):
-        if n in ('wcnmodem.bin', 'gnssmodem.bin', amplifier, 'tsx_data', 'l_agdsp_a.img', 'codec.xml') or \
+        if n in ('wcnmodem.bin', 'gnssmodem.bin', 'tsx_data', 'l_agdsp_a.img') or \
+                (not changxing and n in (amplifier, 'codec.xml')) or \
                 (board and n in ('sitronix_firmware_huaying.dump','chipone_firmware_tongxingda.bin',
                                 'chipone_firmware_easyquick.bin','awinic_params.bin','audio_route.xml','audio_pga.xml')) or \
                 (n.startswith('wifi_board_config') and n.endswith('.ini')):
             shutil.copy(os.path.join(raw, n), fw)
-    if changxing:
-        for name in ('audio_config.xml','audio_route.xml','audio_pga.xml'):
-            shutil.copyfile(Path(raw)/name, Path(fw)/('changxing60-'+name))
-        target = Path(fw)/'axs15205'; target.mkdir()
-        shutil.copyfile(Path(raw)/'axs_firmware_easyquick.bin', target/'easyquick.bin')
     if y60:
         for name in ('audio_route.xml', 'audio_pga.xml'):
             shutil.copyfile(Path(raw)/name, Path(fw)/('y60-'+name))
     tools = os.path.join(SCRIPTS, 'tools')
     bt = (os.path.join(tools, 'sprd-bt-config.py'), os.path.join(raw, pskey),
           os.path.join(raw, rf), os.path.join(raw, 'btmac.txt'), os.path.join(fw, 'sprd'))
-    vbc = (os.path.join(tools, 'vbc-profile', 'vbc-profile.py'), os.path.join(raw, 'dsp_vbc.xml'),
-           os.path.join(raw, 'audio_structure.xml'), os.path.join(raw, 'cvs.xml'), '-o', fw)
     if GUI:
         GUI.run_tool(*bt)
-        GUI.run_tool(*vbc)
     else:
         subprocess.run(python_tool(*bt), check=True)
-        subprocess.run(python_tool(*vbc), check=True, stdout=subprocess.DEVNULL)
-    for n in ('sprd/marlin3lite_pskey.bin', 'sprd/marlin3lite_rf.bin', 'audio_structure', 'dsp_vbc', 'cvs'):
+    if not changxing:
+        vbc = (os.path.join(tools, 'vbc-profile', 'vbc-profile.py'), os.path.join(raw, 'dsp_vbc.xml'),
+               os.path.join(raw, 'audio_structure.xml'), os.path.join(raw, 'cvs.xml'), '-o', fw)
+        if GUI:
+            GUI.run_tool(*vbc)
+        else:
+            subprocess.run(python_tool(*vbc), check=True, stdout=subprocess.DEVNULL)
+    made = ['sprd/marlin3lite_pskey.bin', 'sprd/marlin3lite_rf.bin']
+    if not changxing:
+        made += ['audio_structure', 'dsp_vbc', 'cvs']
+    for n in made:
         if not os.path.isfile(os.path.join(fw, *n.split('/'))):
             die(f'converting the firmware made no {n}')
     if board:

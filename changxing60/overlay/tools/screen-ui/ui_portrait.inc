@@ -1779,7 +1779,7 @@ static void touch_press(void)
 		return;
 	press_action = action;
 	if (action != A_NONE)
-		bl_idle_seen = time(NULL);
+		bl_idle_seen = mono_ms() / 1000;
 	render();
 }
 
@@ -1807,7 +1807,7 @@ static void touch_tap(void)
 		int p = x / (fb_w / 5);
 		if (p >= 0 && p < 5 && p == armed_page) {
 			cur_page = p;
-			bl_idle_seen = time(NULL);
+			bl_idle_seen = mono_ms() / 1000;
 			render_skip_refresh = 1;   /* instant page switch; probes run on the next 2 s tick */
 			render();
 		}
@@ -1818,7 +1818,7 @@ static void touch_tap(void)
 	 * under the lift point. */
 	int i = hit_btn(x, y);
 	if (armed != A_NONE && i >= 0 && btns[i].action == armed) {
-		bl_idle_seen = time(NULL);
+		bl_idle_seen = mono_ms() / 1000;
 		do_action(armed);
 	} else if (armed) {
 		render();   /* finger slid off the button: drop the highlight */

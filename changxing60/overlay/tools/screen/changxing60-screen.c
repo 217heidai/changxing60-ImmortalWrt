@@ -525,15 +525,14 @@ static int backlight_find(void)
 	return -1;
 }
 
-/* Five steps, brightest first, walked by the volume keys. The power key only toggles the panel
+/* Four steps, brightest first, walked by the volume keys. The power key only toggles the panel
  * on/off at the kept step, so dimming and blanking are separate gestures.
  *
  * The board does have all three keys. /proc/device-tree/gpio-keys carries key-power, key-volumeup
  * and key-volumedown, and gpio-keys reports KEY=1c000000000000 0 -- the high word, i.e. key codes
  * 114/115/116, which are exactly KEY_VOLUMEDOWN / KEY_VOLUMEUP / KEY_POWER. (An earlier comment
  * here claimed the tree described no volume keys; that was read off a bitmap with the two 64-bit
- * halves the wrong way round.) The volume branches below therefore run on real presses, and while
- * a call is up they are the call's own controls -- see handle_key(). */
+ * halves the wrong way round.) The volume branches below therefore run on real presses. */
 static int bl_levels[] = { 100, 75, 50, 25 };   /* percent; volume-down stops at the darkest step, only the power key blanks */
 #define BL_N ((int)(sizeof bl_levels / sizeof bl_levels[0]))
 static int bl_index = 0;
@@ -1634,8 +1633,6 @@ static void mock_data(void)
 	sta[1].signal = -68;
 }
 
-/* The call page's own preview data. A real number is used because the layout question it answers is
- * "does a 14-character international number still fit", and a short fake would not answer it. */
 static int dump_ppm(const char *path)
 {
 	FILE *f = fopen(path, "wb");
@@ -1657,12 +1654,12 @@ int main(int argc, char **argv)
 	int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
 	if (argc > 1 && !once && strcmp(argv[1], "--shot") != 0 &&
 	    strcmp(argv[1], "--dump") != 0) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
 		return 2;
 	}
 	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3) ||
 	    (argc > 1 && strcmp(argv[1], "--dump") == 0 && argc < 3)) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
 		return 2;
 	}
 	/* --shot FILE: one modeset + one render, then write the scanout buffer out as a PPM. Same
@@ -1680,14 +1677,13 @@ int main(int argc, char **argv)
 		 * `--dump FILE portrait` selects the panel's own orientation: the two branches below lay
 		 * out differently, and the wrong one is otherwise only ever seen on the real device. */
 		/* Flags after the file name, in any order: `portrait` selects the panel's own
-		 * orientation, and `call` / `talk` preview the call page (the one screen whose layout
-		 * can otherwise only be seen by ringing the device, and the one that matters most). */
+		 * orientation, and `menu` previews the power menu. */
 		int want_portrait = 0, want_menu = 0;
 		for (int i = 3; i < argc; i++) {
 			if (!strcmp(argv[i], "portrait")) want_portrait = 1;
 			else if (!strcmp(argv[i], "menu")) want_menu = 1;
 			else {
-				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
 				return 2;
 			}
 		}

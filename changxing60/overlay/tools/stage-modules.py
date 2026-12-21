@@ -26,17 +26,11 @@ ROOTFS_ROOTS = [
     # wifi-start, in load order
     "pcie-sprd-misc", "pcie-sprd", "wcn_bsp", "sprd_wlan_combo",
     # extra-modules
-    "sprd_soc_thm", "thermal-generic-adc", "sprd_cpu_cooling", "leds-sc27xx-bltc",
+    "sprd_soc_thm", "thermal-generic-adc", "sprd_cpu_cooling",
     "zte_card_holder_det", "sprd_cp_dvfs",
-    "sprd_ddr_dvfs", "sprd_gpu_cooling",
-    # extra-modules, Mali. Out-of-tree: kernel/build-mali.sh builds it from the realme C51/C53
-    # kernel_modules tree (kernel5.4/gpu/natt/mali, DDK r40p0-01eac0) and drops the .ko into
-    # out-linux/, so it lands in this index like any other module. It is a hard root now -- it
-    # silently stayed out of the rootfs and extra-modules logged "FAILED mali_kbase" at boot.
-    "mali_kbase",
+    "sprd_ddr_dvfs",
     # zram-start (zram -> zsmalloc)
     "zram",
-    # on this board (no ucp1301 PA in the DT), kept out of the rootfs like Android does.
 ]
 
 # Named by the rootfs scripts but absent from out-linux: sprdbt_tty and zte_sar come from the realme

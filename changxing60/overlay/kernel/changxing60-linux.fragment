@@ -175,7 +175,7 @@ CONFIG_NFT_BRIDGE_REJECT=y
 # --- 7552N phone modules (run #55: cache key v2 cold build exposed that these were
 # only ever stale .ko in the cached volume -- an F50 stock base would not
 # enable them; device.config (the baseline) does.
-# Values from device.config; module-order/touch-ctl/display-modules/vendor-modules
+# Values from device.config; module-order/display-modules/vendor-modules
 # load them. phy-sprd-dummy has no in-tree symbol: build-dummyphy.sh builds it.)
 # DEV_MONITOR_SYSTEM gates the zlog/ subdir in drivers/vendor/common/Makefile:
 # without it the three zlog configs pass Kconfig but build nothing, and modpost

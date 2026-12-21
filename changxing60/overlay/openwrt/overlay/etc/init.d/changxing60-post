@@ -9,11 +9,26 @@ start_service() {
 	# ("Spreadtrum UMS9620 SoC") every boot, and the uci-defaults rename
 	# (95-changxing60) only runs on first boot -- so re-apply it here.
 	if [ -f /etc/board.json ] && ! grep -q 'ZTE Changxing 60 (7552N)' /etc/board.json; then
-		awk '/"model"[[:space:]]*:/ { m=1 }
-		     m && !done && /"name"[[:space:]]*:/ {
-			sub(/"name"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"name\": \"ZTE Changxing 60 (7552N)\""); done=1 }
+		# Only the name inside the model block: board.json carries other name
+		# fields further down (leds etc.), and if model has no name the first
+		# of those must not be renamed instead. Track the block's brace depth
+		# and stop at its closing brace, then check model.name really is the
+		# target before replacing the file -- on any mismatch (no model name,
+		# unexpected shape) the original is left untouched.
+		if awk '/"model"[[:space:]]*:[[:space:]]*\{/ { m=1; d=0 }
+		     m && !done && $0 !~ /^[[:space:]]*\}/ && /"name"[[:space:]]*:/ {
+			if (sub(/"name"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"name\": \"ZTE Changxing 60 (7552N)\"")) done=1 }
+		     m { t=$0; d+=gsub(/\{/,"{",t)-gsub(/\}/,"}",t); if (d<=0) m=0 }
 		     { print }' /etc/board.json > /tmp/board.json.cx60 && \
+		   awk '/"model"[[:space:]]*:[[:space:]]*\{/ { m=1; d=0 }
+		     m && $0 !~ /^[[:space:]]*\}/ && /"name"[[:space:]]*:/ { print; exit }
+		     m { t=$0; d+=gsub(/\{/,"{",t)-gsub(/\}/,"}",t); if (d<=0) exit }' \
+			/tmp/board.json.cx60 | \
+			grep -q '"name"[[:space:]]*:[[:space:]]*"ZTE Changxing 60 (7552N)"'; then
 			mv /tmp/board.json.cx60 /etc/board.json
+		else
+			rm -f /tmp/board.json.cx60
+		fi
 	fi
 	[ -d /tmp/sysinfo ] && echo 'ZTE Changxing 60 (7552N)' > /tmp/sysinfo/model
 	# Why did this boot happen? Write it down. /proc/cmdline's bootcause is generated per boot by the

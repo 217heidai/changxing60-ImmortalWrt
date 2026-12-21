@@ -6,7 +6,7 @@ static void panel_wake(void)
 	backlight_apply();
 	/* Without this the idle timer is still past its deadline and the next tick blanks the panel
 	 * again in the same second, which looks exactly like "the wake key did nothing". */
-	bl_idle_seen = time(NULL);
+	bl_idle_seen = mono_ms() / 1000;
 }
 
 static void handle_key(__u16 code, __s32 value)
@@ -24,7 +24,7 @@ static void handle_key(__u16 code, __s32 value)
 		return;
 	}
 
-	bl_idle_seen = time(NULL);
+	bl_idle_seen = mono_ms() / 1000;
 
 	if (code == KEY_POWER) {
 		/* Single press while lit: blank now, keep the brightness step for the next wake. */

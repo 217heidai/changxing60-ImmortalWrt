@@ -1028,6 +1028,8 @@ rm -rf $R/boot
 # Modules are removed here, downstream of the kernel job, so check-parity (which runs in the
 # kernel job against the full module set) is unaffected. NFS/CIFS clients and server, kheaders
 # (BPF), spare TCP congestion modules, and assorted unreferenced vendor modules: about 9M.
+# spi-sprd: only the removed touch stack loaded it (module-order carries spi-sprd-adi, the PMIC
+# bus, which stays); slimming it is parity-safe, unlike a fragment off.
 for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_krb5 \
          dns_resolver lockd grace tcp_bic tcp_htcp tcp_westwood md4 virtio_crypto spidev \
          usblp ifb cpufreq_userspace leds-sc27xx-keypad sprd_npu_cooling \
@@ -1040,7 +1042,7 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sprd-dmaengine-pcm audio-dsp-dump audio-pipe sprd-compr-2stage-dma \
          sprd_audcp_boot sprd_audcp_dvfs snd-soc-sprd-vbc-fe snd-soc-sprd-pa-ucp1301 \
          snd-soc-aw883xx zte_tpd lcd_state_notify sc27xx-vibra \
-         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a; do
+         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd; do
     rm -f $M/$m.ko
 done
 # ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only
@@ -1186,7 +1188,7 @@ for b in opt/changxing60/bin/changxing60-modemd opt/changxing60/bin/changxing60-
          opt/changxing60/bin/changxing60-wedge-watch.sh opt/changxing60/bin/changxing60-wan-keepalive.sh \
          opt/changxing60/bin/net-down-test.sh opt/changxing60/bin/net-scope-test.sh \
          opt/changxing60/bin/net-v6-client-test.sh opt/changxing60/bin/modem-ioctl \
-         opt/changxing60/bin/bluetooth-start opt/changxing60/bin/touch-ctl \
+         opt/changxing60/bin/bluetooth-start \
          opt/changxing60/bin/thermal-guard \
          opt/changxing60/bin/changxing60-smsd opt/changxing60/bin/changxing60-atd \
          opt/changxing60/bin/changxing60-at opt/changxing60/bin/android-vendor-start \
