@@ -5,6 +5,17 @@ USE_PROCD=1
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
 start_service() {
+	# LuCI model: board_detect reseeds /etc/board.json from the DT model
+	# ("Spreadtrum UMS9620 SoC") every boot, and the uci-defaults rename
+	# (95-changxing60) only runs on first boot -- so re-apply it here.
+	if [ -f /etc/board.json ] && ! grep -q 'ZTE Changxing 60 (7552N)' /etc/board.json; then
+		awk '/"model"[[:space:]]*:/ { m=1 }
+		     m && !done && /"name"[[:space:]]*:/ {
+			sub(/"name"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"name\": \"ZTE Changxing 60 (7552N)\""); done=1 }
+		     { print }' /etc/board.json > /tmp/board.json.cx60 && \
+			mv /tmp/board.json.cx60 /etc/board.json
+	fi
+	[ -d /tmp/sysinfo ] && echo 'ZTE Changxing 60 (7552N)' > /tmp/sysinfo/model
 	# Why did this boot happen? Write it down. /proc/cmdline's bootcause is generated per boot by the
 	# bootloader, and pstore keeps only ONE crash record, so without this line a reboot's cause is gone
 	# the moment the next one lands. That is not hypothetical: on 2026-10-16 an oops in the audio path
