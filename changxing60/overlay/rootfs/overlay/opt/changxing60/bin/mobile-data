@@ -143,7 +143,7 @@ up() {
     modem_stack || { echo "no modem stack in this kernel ($(uname -r))" >&2; exit 3; }
     # cx60-netswitch: user switched network off: refuse attach (exit 3 makes
     # netifd proto_block_restart, so retries cannot clear marker / revive radio).
-    if [ -e /run/changxing60-mobile-data-down ] && [ "${CX60_FORCE_UP:-}" != 1 ]; then
+    if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && [ "${CX60_FORCE_UP:-}" != 1 ]; then
         echo "network switched off by user (down marker present)" >&2
         exit 3
     fi
@@ -163,8 +163,25 @@ up() {
     if [ -n "${1:-}" ]; then
         at "AT+CGDCONT=$CID,\"IPV4V6\",\"$1\"" >/dev/null
     fi
-    at "AT+CGACT?" | grep -q "+CGACT:$CID,1" || at "AT+CGACT=1,$CID" 20 >/dev/null
+    # cx60-netswitch5: first dial after boot raced PS attach -- CEREG=1
+    # while CGATT still 0, CGACT=1,1 failed, yet CGCONTRDP handed back an
+    # address and WAN reported up with bearer cid$CID inactive (only the
+    # default cid11 bearer up). Wait for PS attach, activate, and poll
+    # until the bearer really is active (reassert once) before the address.
+    for n in $(seq 1 15); do
+        at 'AT+CGATT?' | grep -q '+CGATT: 1' && break
+        sleep 2
+    done
+    at "AT+CGACT=1,$CID" 20 >/dev/null
+    _cx_act=0
+    for n in $(seq 1 10); do
+        if at "AT+CGACT?" | grep -q "+CGACT:$CID,1"; then _cx_act=1; break; fi
+        [ "$n" = 5 ] && at "AT+CGACT=1,$CID" 8 >/dev/null
+        sleep 2
+    done
+    [ "$_cx_act" = 1 ] || { echo "bearer cid$CID not active after CGACT" >&2; exit 1; }
     rdp=$(at "AT+CGCONTRDP=$CID" 4 | grep '^+CGCONTRDP:' | head -1)
+    [ -n "$rdp" ] || { sleep 2; rdp=$(at "AT+CGCONTRDP=$CID" 4 | grep '^+CGCONTRDP:' | head -1); }
     # +CGCONTRDP: cid,bearer,apn,"a.b.c.d.m.m.m.m",gw,dns1,dns2,...
     addrmask=$(echo "$rdp" | cut -d, -f4 | tr -d '"')
     ip4=$(echo "$addrmask" | cut -d. -f1-4)
@@ -172,11 +189,17 @@ up() {
     dns1=$(echo "$rdp" | cut -d, -f6 | tr -d '"')
     dns2=$(echo "$rdp" | cut -d, -f7 | tr -d '"')
     [ -n "$ip4" ] || { echo "no IPv4 address from AT+CGCONTRDP" >&2; exit 1; }
-    at "AT+CGDATA=\"M-ETHER\",$CID" 8 | grep -q CONNECT || true
-    # cx60-netswitch3: CGCONTRDP can hand back an address while bearer cid$CID
-    # never activated (only default cid11 up): netifd reports WAN up with dead
-    # data path and never retries. Fail attach so netifd re-attaches.
-    at "AT+CGACT?" | grep -q "+CGACT:$CID,1" || { echo "bearer cid$CID not active after attach" >&2; exit 1; }
+    # cx60-netswitch5: CGDATA CONNECT can take 10-20 s on this modem
+    # (mu300 measured); the old 8 s budget gave up first and the late
+    # reply poisoned the next command. Wait it out, then poll bearer
+    # activation instead of v3's single check.
+    at "AT+CGDATA=\"M-ETHER\",$CID" 45 | grep -q CONNECT || true
+    _cx_act=0
+    for n in $(seq 1 8); do
+        if at "AT+CGACT?" | grep -q "+CGACT:$CID,1"; then _cx_act=1; break; fi
+        sleep 2
+    done
+    [ "$_cx_act" = 1 ] || { echo "bearer cid$CID not active after CGDATA" >&2; exit 1; }
     prefix=$(python3 -c "import ipaddress,sys;print(ipaddress.IPv4Network('0.0.0.0/'+sys.argv[1]).prefixlen)" "$mask" 2>/dev/null || echo 32)
     if [ "${CHANGXING60_NETIFD:-0}" = 1 ]; then
         # OpenWrt: netifd (proto changxing60cell) configures the address, routes, DNS and firewall itself
@@ -478,7 +501,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     # Busy is not wedged: a lock apply / dial holding the radio lock, or an
     # owner-requested down, must never be escalated into a CP restart or
     # reboot -- the holder is mid-state-machine and will finish or time out.
-    [ -e /run/changxing60-mobile-data-down ] && return 0
+    grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && return 0
     radio_busy_fresh && return 0
     read -r now _ < /proc/uptime 2>/dev/null || return 0
     now=${now%.*}
@@ -564,7 +587,7 @@ watch() {
     WAN_PROBES=$(wan_probes | tr '\n' ' ')
     while :; do
         sleep "${CHANGXING60_WATCH_INTERVAL:-30}"
-        if [ -e /run/changxing60-mobile-data-down ]; then
+        if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
             # cx60-netswitch: user off (UFI) is not a fault: clear counters,
             # health=off (screen alarms only on "dead"), never repair/escalate.
             fails=0; unreach=0; backoff=0; bad_since=0
@@ -594,13 +617,18 @@ watch() {
             # for ever and the probe below would never run.
             rx_now=0
             read -r rx_now _ < "/sys/class/net/$IFACE/statistics/rx_packets" 2>/dev/null || true
-            if [ "${rx_now:-0}" -gt "${rx_last:-0}" ]; then
-                rx_last=$rx_now
-                unreach=0; backoff=0; bad_since=0
+            _cx_rx_grew=0
+            [ "${rx_now:-0}" -gt "${rx_last:-0}" ] && _cx_rx_grew=1
+            rx_last=$rx_now
+            ticks=$((ticks + 1))
+            if [ "$_cx_rx_grew" = 1 ] && [ "$unreach" -eq 0 ] && [ $((ticks % 3)) -ne 0 ]; then
+                # cx60-netswitch5: rx growth alone no longer exempts the
+                # probe for ever -- default-bearer/IMS trickle kept rx
+                # moving while bearer cid1 was dead, health said ok and
+                # nothing self-healed. Probe every third tick regardless.
                 set_health ok
                 continue
             fi
-            rx_last=$rx_now
             # Idle, so ask the far side. Every third tick (~90 s): often enough to catch a wedged
             # call quickly, rare enough not to keep waking the radio for no reason. But once a
             # probe has failed, ask again next tick (~30 s) instead of waiting out the cadence:
@@ -608,7 +636,6 @@ watch() {
             # rx_packets stuck at 55, sipa transfer errors, ping/DNS/HTTP all dead) and a plain
             # ifdown/ifup restored it in 5 s -- the outage was mostly this loop's own delay
             # (3 probes at 90 s cadence ~= 4.5 min before repairing).
-            ticks=$((ticks + 1))
             if [ "$unreach" -eq 0 ] && [ $((ticks % 3)) -ne 0 ]; then continue; fi
             if probe_ok; then
                 unreach=0; backoff=0; bad_since=0
@@ -672,7 +699,7 @@ watch() {
         fi
         # cx60-netswitch: re-check marker right before repairing (user may
         # have switched off while this tick was probing).
-        if [ -e /run/changxing60-mobile-data-down ]; then
+        if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
             fails=0; unreach=0; backoff=0; bad_since=0
             continue
         fi
