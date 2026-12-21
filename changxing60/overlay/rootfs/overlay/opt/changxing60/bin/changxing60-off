@@ -1,0 +1,67 @@
+#!/bin/sh
+# True power-off: plain `poweroff` only cuts the AP rail via the PMIC; the
+# modem CP / WCN can stay powered and drain ~10% overnight (measured
+# 2026-12-21: ramoops gone = AP/DDR off, yet 25-38 mA average drain).
+# Android's RIL shuts the protocol stack down before power-off; nobody did
+# that here. So: stop everything that can re-enable a radio, shut the CP
+# stack down the vendor way (AT+SFUN=5), drop WiFi/BT, blank panel/LEDs,
+# clear a stuck OTG boost, then let the PMIC cut power.
+#   changxing60-off        all-off + poweroff (manual / UFI button)
+#   changxing60-off hook   all-off only (init.d stop() during shutdown;
+#                          procd is already powering off, do not recurse)
+# Idempotent and bounded: worst case ~15 s of AT waits, every step may fail.
+LOG=/root/cx60-off-all.log
+{
+  echo "== shutdown $(date '+%F %T') mode=${1:-off} =="
+  printf 'battery_cap=%s battery_uV=%s current_uA=%s fgu_permille=%s ocv_uV=%s\n' \
+    "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)" \
+    "$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
+    "$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)" \
+    "$(cat /sys/class/power_supply/sc27xx-fgu/capacity 2>/dev/null)" \
+    "$(cat /sys/class/power_supply/sc27xx-fgu/voltage_ocv 2>/dev/null)"
+} >>"$LOG" 2>/dev/null
+
+# Watch first: it would redial / re-enable the radio behind our back.
+for s in changxing60-watch mobile-data changxing60-voiced changxing60-smsd; do
+  [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" stop >/dev/null 2>&1
+done
+killall mobile-data 2>/dev/null
+
+# CP: vendor RIL stack shutdown; if it still reports CFUN=1, flight mode.
+if [ -x /opt/changxing60/bin/changxing60-at ]; then
+  /opt/changxing60/bin/changxing60-at -t 10 'AT+SFUN=5' >/dev/null 2>&1
+  sleep 2
+  /opt/changxing60/bin/changxing60-at -t 5 'AT+CFUN?' 2>/dev/null | grep -q '+CFUN: 1' && \
+    /opt/changxing60/bin/changxing60-at -t 10 'AT+CFUN=4' >/dev/null 2>&1
+fi
+
+# WCN: WiFi down + BT service stop (rfkill-blocks bluetooth) + rfkill both.
+wifi down >/dev/null 2>&1
+for s in changxing60-bluetooth bluetoothd; do
+  [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" stop >/dev/null 2>&1
+done
+rfkill block wlan >/dev/null 2>&1
+rfkill block bluetooth >/dev/null 2>&1
+
+# Panel/LEDs: blank only, never touch the persisted brightness setting.
+for f in /sys/class/backlight/*/brightness /sys/class/leds/*/brightness; do
+  [ -w "$f" ] && echo 0 >"$f" 2>/dev/null
+done
+
+# Charger: clear only the measured OTG-boost bit; never BATFET/ship mode
+# (ship mode can leave the power key unable to boot the device).
+R=/sys/class/power_supply/bq2560x_charger/device/registers
+if [ -r "$R" ]; then
+  v=$(awk '$1=="Reg[01]"{print $3}' "$R")
+  case $v in 0x[0-9a-f][0-9a-f])
+    [ $((v & 0x20)) -ne 0 ] && echo "0 0x01 $(printf '0x%02x' $((v & ~0x20)))" >"$R" 2>/dev/null
+    ;;
+  esac
+fi
+
+# Read capacity once so the FGU stores its retained value before power cut.
+cat /sys/class/power_supply/battery/capacity /sys/class/power_supply/sc27xx-fgu/capacity >/dev/null 2>&1
+sync
+[ "$1" = hook ] && exit 0
+echo "changxing60-off: subsystems off, powering off now (unplug USB/charger)"
+poweroff

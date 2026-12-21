@@ -23,6 +23,9 @@
             <button id="cx60reboot_openwrt" style="flex:1;padding:10px 5px;">重启回 OpenWrt</button>
             <button id="cx60reboot_android" style="flex:1;padding:10px 5px;">重启回 Android</button>
         </div>
+        <div style="display:flex;gap:10px;margin:0 2px 6px;">
+            <button id="cx60reboot_off" style="flex:1;padding:10px 5px;">彻底关机(关基带/WiFi/蓝牙)</button>
+        </div>
         <div id="cx60reboot_status" style="color:#f8f8f2;margin:8px 2px 0;font-size:13px;"></div>
     </div>
     <div class="btn" style="text-align: right;">
@@ -66,4 +69,18 @@
 
         getElement("cx60reboot_openwrt").onclick = () => go("openwrt");
         getElement("cx60reboot_android").onclick = () => go("android");
+        // 彻底关机: 普通 poweroff 只切 AP 电源, 基带/WCN 可能常电一晚掉10%;
+        // changxing60-off 先关协议栈/WiFi/蓝牙再断电。后台延迟执行让提示先显示。
+        getElement("cx60reboot_off").onclick = async () => {
+            if (!confirm("确定彻底关机? 热点将断开, 需按电源键开机。")) return;
+            getElement("cx60reboot_off").disabled = true;
+            set("cx60reboot_status", "正在关基带/WiFi/蓝牙后关机, 请拔掉充电线...");
+            try {
+                await runShellWithRoot("(sleep 1; /opt/changxing60/bin/changxing60-off) >/dev/null 2>&1 & echo ok");
+                createToast("正在彻底关机");
+            } catch (e) {
+                set("cx60reboot_status", "出错, 未关机: " + (e && e.message ? e.message : e));
+                getElement("cx60reboot_off").disabled = false;
+            }
+        };
     })();

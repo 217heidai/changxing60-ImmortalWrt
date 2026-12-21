@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# Shutdown hook: plain poweroff cuts only the AP rail; CP/WCN can stay
+# powered and drain ~10% overnight. stop() runs the all-off sequence
+# (changxing60-off hook) before procd cuts power, so every shutdown path
+# (poweroff, LuCI, UFI) gets it. START=99/STOP=01: nothing to start at
+# boot, first to stop at shutdown while AT/WiFi/BT are still reachable.
+# build-rootfs.sh links both S99 and K01; the S link only satisfies the
+# enable gate, start() is a no-op.
+START=99
+STOP=01
+
+start() { :; }
+stop() {
+	[ -x /opt/changxing60/bin/changxing60-off ] && \
+		/opt/changxing60/bin/changxing60-off hook
+}
