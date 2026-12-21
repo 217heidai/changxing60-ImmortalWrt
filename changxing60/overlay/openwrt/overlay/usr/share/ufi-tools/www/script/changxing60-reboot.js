@@ -13,6 +13,16 @@
             if (!box) await new Promise((r) => setTimeout(r, 200));
         }
         if (!box || document.getElementById("cx60reboot_btn")) return;
+        // 移除UFI自带「重启设备/关闭电源」: 普通poweroff会误入charger模式/基带常电, 只留高级关机。
+        const removeNativePower = () => {
+            box.querySelectorAll("button, .btn, a").forEach((n) => {
+                const t = (n.textContent || "").replace(/\s+/g, "");
+                if (t === "重启设备" || t === "关闭电源") n.remove();
+            });
+        };
+        removeNativePower();
+        // 功能列表可能异步重渲染, 盯住容器, 自带按钮一回来就再移除。
+        new MutationObserver(removeNativePower).observe(box, { childList: true, subtree: true });
         box.insertAdjacentHTML("beforeend", `<button id="cx60reboot_btn" class="btn">高级关机</button>`);
         document.body.insertAdjacentHTML("beforeend", `
 <div class="modal" id="cx60RebootModal" style="display: none">
