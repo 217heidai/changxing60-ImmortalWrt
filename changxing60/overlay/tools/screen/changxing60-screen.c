@@ -9,8 +9,10 @@
  *  - The power key is on gpio-keys /dev/input/event0 (KEY_POWER=116). There is no acpid here, so
  *    without this program the key does nothing at all; we bind it to the backlight and nothing else.
  *    One short press toggles the panel on/off (keeping the brightness step); the volume keys walk
- *    the four brightness steps, kept in /etc/changxing60/backlight. A long press is still the
- *    PMIC's power-off: no software handler here must shadow it.
+ *    the four brightness steps, kept in /etc/changxing60/backlight. Holding power for 0.8 s opens
+ *    a menu (power off / reboot OpenWrt / reboot Android / cancel): volume keys move, a short
+ *    power press confirms, 15 s without a key cancels. Holding far longer is still the PMIC's hardware
+ *    power-off, untouched as the last resort.
  *
  * Data sources are read-only and never touch the modem's AT port -- an AT query on a live data call
  * is exactly the failure mode fixed on 2026-10-13 (see rootfs/overlay/opt/changxing60/bin/mobile-data).
@@ -537,6 +539,13 @@ static int bl_levels[] = { 100, 75, 50, 25 };   /* percent; volume-down stops at
 static int bl_index = 0;
 static int screen_on = 1;
 
+/* Power menu: hold power 0.8 s to open (release does not confirm), volume keys move the
+ * selection, a short power press confirms, 15 s without a key cancels. */
+#define MENU_HOLD_MS 800
+#define MENU_TIMEOUT_MS 15000
+static int menu_on = 0, menu_sel = 0, menu_busy = 0, pwr_long_fired = 0;
+static long menu_until_ms = 0, pwr_down_ms = 0;
+
 /* The step is remembered across reboots: asking for a dim page is asking for it to stay dim, and
  * this panel is the device's only display. /etc sits on the persistent ext4 rootfs, not a tmpfs.
  * There is no "off" step: volume-down stops at the darkest step, and only the power key blanks. */
@@ -637,6 +646,7 @@ static void idle_config(void)
 /* Called on the refresh tick; darkens the panel once the idle timeout has passed. */
 static void idle_tick(void)
 {
+	if (menu_on) return;                        /* the menu is being read; do not darken it */
 	if (bl_idle_s <= 0 || bl_idle_dark) return;
 	if (bl_levels[bl_index] == 0) return;       /* already off, and that was the user's choice */
 	/* A call keeps the page lit regardless of the idle timer. Blanking it would hide the caller id
@@ -891,6 +901,88 @@ static void call_page(int sc, int portrait)
 		draw_centred(bar + 18 * sc, sc + 1, FB_BAD, "VOL-  hang up");
 	} else {
 		draw_centred(bar + 9 * sc, sc + 1, FB_BAD, "VOL-  hang up");
+	}
+}
+
+
+/* ---------- power menu page ---------- */
+static const char *menu_items[4] = { "Power off", "Reboot OpenWrt", "Reboot Android", "Cancel" };
+
+static void menu_page(int sc, int portrait)
+{
+	fill_rect(0, 0, fb_w, 20 * sc, FB_PANEL);
+	draw_text(8, 4 * sc, sc, FB_ACCENT, "changxing60");
+	draw_text(fb_w - 8 - text_w(sc, "power"), 4 * sc, sc, FB_DIM, "power");
+	int tsc = fit_scale("POWER MENU", sc + 1);
+	int y = fb_h / 2 - (portrait ? 90 : 115) * sc;
+	if (y < 30 * sc) y = 30 * sc;
+	draw_centred(y, tsc, FB_TEXT, "POWER MENU");
+	y += 16 * tsc + (portrait ? 24 : 8) * sc;
+	for (int i = 0; i < 4; i++) {
+		int isc = fit_scale(menu_items[i], sc + 1);
+		char line[40];
+		snprintf(line, sizeof line, "%s %s", i == menu_sel ? ">" : " ", menu_items[i]);
+		if (i == menu_sel)
+			fill_rect(fb_w / 8, y - 4 * sc, fb_w * 3 / 4, 16 * isc + 8 * sc, FB_PANEL);
+		draw_centred(y, isc, i == menu_sel ? FB_ACCENT : FB_DIM, line);
+		y += 16 * isc + (portrait ? 18 : 8) * sc;
+	}
+	y += 10 * sc;
+	if (menu_busy) {
+		draw_centred(y, sc, FB_WARN, "working...");
+		draw_centred(y + 18 * sc, sc, FB_DIM, "power off: unplug the cable");
+	} else {
+		draw_centred(y, sc, FB_DIM, "VOL+ / VOL-  select");
+		draw_centred(y + 18 * sc, sc, FB_DIM, "POWER  confirm");
+	}
+}
+
+/* Run the chosen action detached, the same double-fork shape as voice_cmd_run: the screen
+ * program must not block on a shutdown sequence that waits for the cable to be unplugged. */
+static void menu_exec(void)
+{
+	static const char *cmds[3] = {  /* Cancel (index 3) runs no command */
+		/* Thorough off only, same as UFI 高级关机: changxing60-off (VBUS interlock +
+		 * CP/WCN off) or the identical cx60-off-all the installer puts in /root.
+		 * Never a bare poweroff: that can land in LK charger mode and drain. */
+		"sleep 1; if [ -x /opt/changxing60/bin/changxing60-off ]; then"
+		" /opt/changxing60/bin/changxing60-off;"
+		" elif [ -x /root/cx60-off-all ]; then /root/cx60-off-all; fi",
+		"sleep 1; if /opt/changxing60/bin/changxing60-next-boot linux;"
+		" then sync; reboot; fi",
+		"sleep 1; if /opt/changxing60/bin/changxing60-next-boot android;"
+		" then sync; reboot; fi",
+	};
+	fprintf(stderr, "changxing60-screen: power menu: %s\n", menu_items[menu_sel]);
+	if (menu_sel == 3) { menu_on = 0; menu_busy = 0; return; }  /* Cancel: just close */
+	menu_busy = 1;
+	menu_until_ms = mono_ms() + 10000;  /* if it failed, the menu closes itself again */
+	if (fork() != 0) return;
+	if (fork() != 0) _exit(0);
+	setsid();
+	int fd = open("/dev/null", O_RDWR);
+	if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+	execl("/bin/sh", "sh", "-c", cmds[menu_sel], (char *)NULL);
+	_exit(127);
+}
+
+/* Called every loop tick: opens the menu once power has been held long enough, and closes
+ * it on timeout. The release after a long hold must not confirm -- pwr_long_fired marks it. */
+static void menu_tick(void)
+{
+	long now = mono_ms();
+	if (pwr_down_ms && !pwr_long_fired && now - pwr_down_ms >= MENU_HOLD_MS) {
+		pwr_long_fired = 1;
+		if (!menu_on) { menu_on = 1; menu_sel = 0; menu_busy = 0; }
+		menu_until_ms = now + MENU_TIMEOUT_MS;
+		bl_idle_dark = 0;
+		backlight_apply();
+		fprintf(stderr, "changxing60-screen: power menu open\n");
+	}
+	if (menu_on && now > menu_until_ms) {
+		menu_on = 0;
+		menu_busy = 0;
+		fprintf(stderr, "changxing60-screen: power menu closed (timeout)\n");
 	}
 }
 
@@ -1414,6 +1506,7 @@ static void render(void)
 
 	/* A call takes the whole page. Nothing on the status page is worth a row while somebody is
 	 * waiting to be answered, and the page has to be unambiguous at arm's length. */
+	if (menu_on) { menu_page(sc, portrait); present(); return; }
 	if (voice_active()) { call_page(sc, portrait); present(); return; }
 
 	/* --- header --- */
@@ -1669,8 +1762,47 @@ static int input_scan(void)
 
 static void handle_key(__u16 code, __s32 value)
 {
-	if (value != 1) return;                 /* press only: ignore release and autorepeat */
-	bl_idle_seen = mono_ms() / 1000;
+	long now = mono_ms();
+	if (code == KEY_POWER) {
+		if (value == 1) {               /* press: act on release, so a hold can open the menu */
+			pwr_down_ms = now;
+			pwr_long_fired = 0;
+			bl_idle_seen = now / 1000;
+			return;
+		}
+		if (value != 0) return;         /* autorepeat */
+		long held = pwr_down_ms ? now - pwr_down_ms : 0;
+		pwr_down_ms = 0;
+		if (pwr_long_fired) return;     /* the hold opened the menu; this release confirms nothing */
+		if (menu_on) {
+			if (!menu_busy) menu_exec();
+			return;
+		}
+		if (held >= MENU_HOLD_MS) return;   /* menu_tick should have fired; never blank on a hold */
+		/* Short press: wake if dark, blank if lit, keeping the brightness step either way. */
+		if (bl_idle_dark || !screen_on) {
+			bl_idle_dark = 0;
+			if (bl_levels[bl_index] == 0) { bl_index = 0; backlight_save(); }
+			backlight_apply();
+		} else {
+			bl_idle_dark = 1;
+			backlight_write_pct(0);
+			fprintf(stderr, "changxing60-screen: power key, backlight off (step %d%% kept)\n",
+				bl_levels[bl_index]);
+		}
+		return;
+	}
+	if (value != 1) return;                 /* volume: press only */
+	bl_idle_seen = now / 1000;
+
+	if (menu_on) {
+		if (menu_busy) return;
+		if (code == KEY_VOLUMEUP) menu_sel = (menu_sel + 3) % 4;
+		else if (code == KEY_VOLUMEDOWN) menu_sel = (menu_sel + 1) % 4;
+		else return;
+		menu_until_ms = now + MENU_TIMEOUT_MS;
+		return;
+	}
 
 	/* A call owns the two volume keys while it is up: volume up answers, volume down ends it. This
 	 * is checked before the wake-up branch below on purpose -- the press that answers a call must be
@@ -1692,26 +1824,10 @@ static void handle_key(__u16 code, __s32 value)
 	}
 
 	if (bl_idle_dark || !screen_on) {
-		/* Dark (power-key blank, idle blank, or volume stepped to off): only a short power
-		 * press wakes, at the kept step. Volume keys are ignored while dark so a pocket
-		 * press cannot light the panel. */
-		if (code != KEY_POWER) return;
-		bl_idle_dark = 0;
-		if (bl_levels[bl_index] == 0) { bl_index = 0; backlight_save(); }
-		backlight_apply();
+		/* Dark: volume keys are ignored so a pocket press cannot light the panel. */
 		return;
 	}
-	if (code == KEY_POWER) {
-		/* Short press while lit: blank now, keep the brightness step for the next wake.
-		 * A long press is deliberately left to the hardware: the PMIC turns it into a power-off, and
-		 * shadowing that with a software handler would be the one way to lose the ability to turn the
-		 * device off from the panel at all. Only value==1 (press) is handled above, so holding
-		 * the key adds no software action on top of the PMIC path. */
-		bl_idle_dark = 1;
-		backlight_write_pct(0);
-		fprintf(stderr, "changxing60-screen: power key, backlight off (step %d%% kept)\n",
-			bl_levels[bl_index]);
-	} else if (code == KEY_VOLUMEUP) {
+	if (code == KEY_VOLUMEUP) {
 		if (bl_index > 0) bl_index--;
 		backlight_apply();
 		backlight_save();
@@ -1812,11 +1928,12 @@ int main(int argc, char **argv)
 		/* Flags after the file name, in any order: `portrait` selects the panel's own
 		 * orientation, and `call` / `talk` preview the call page (the one screen whose layout
 		 * can otherwise only be seen by ringing the device, and the one that matters most). */
-		int want_portrait = 0, want_call = 0, want_talk = 0;
+		int want_portrait = 0, want_call = 0, want_talk = 0, want_menu = 0;
 		for (int i = 3; i < argc; i++) {
 			if (!strcmp(argv[i], "portrait")) want_portrait = 1;
 			else if (!strcmp(argv[i], "call")) want_call = 1;
 			else if (!strcmp(argv[i], "talk")) { want_call = 1; want_talk = 1; }
+			else if (!strcmp(argv[i], "menu")) want_menu = 1;
 			else {
 				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
 				return 2;
@@ -1832,6 +1949,7 @@ int main(int argc, char **argv)
 		if (!fb) return 1;
 		mock_data();
 		if (want_call) mock_call(want_talk);
+		if (want_menu) { menu_on = 1; menu_sel = 1; }
 		render();
 		return dump_ppm(argv[2]) == 0 ? 0 : 1;
 	}
@@ -1866,7 +1984,8 @@ int main(int argc, char **argv)
 	long tv_last_ms = 0;
 	while (!stop_flag) {
 		fd_set rfds;
-		struct timeval tv = { 2, 0 };
+		struct timeval tv = (pwr_down_ms || menu_on) ? (struct timeval){ 0, 100000 }
+							     : (struct timeval){ 2, 0 };
 		FD_ZERO(&rfds);
 		int maxfd = -1;
 		for (int i = 0; i < in_n; i++) {
@@ -1884,12 +2003,13 @@ int main(int argc, char **argv)
 			 * the repaint (and spun this loop). */
 			for (int budget = 64; budget > 0 &&
 			     (got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev; budget--) {
-				if (ev.type == EV_KEY && ev.value == 1) {
-					/* Press only, monotonic: releases used to eat the
-					 * debounce window and swallow the next press, and a
-					 * wall-clock step could stretch or erase it. */
+				if (ev.type == EV_KEY && ev.value <= 1) {
+					/* Presses are debounced (monotonic); releases always pass --
+					 * the power key acts on release, and a swallowed release would
+					 * leave it looking held for ever. */
 					long now_ms = mono_ms();
-					if (now_ms - tv_last_ms >= 150) { tv_last_ms = now_ms; handle_key(ev.code, ev.value); }
+					if (ev.value == 0) handle_key(ev.code, ev.value);
+					else if (now_ms - tv_last_ms >= 150) { tv_last_ms = now_ms; handle_key(ev.code, ev.value); }
 				}
 			}
 			/* ENODEV is a device that has been removed (a driver unbound, the injector gone).
@@ -1922,7 +2042,14 @@ int main(int argc, char **argv)
 			backlight_apply();
 			fprintf(stderr, "changxing60-screen: call (%s), backlight back on\n", vc_state);
 		}
+		menu_tick();                                    /* long-hold opens the menu; timeout closes it */
 		idle_tick();                                    /* darken once the panel has been idle */
+		if (menu_on) {
+			static long last_menu_ms = 0;
+			long mnow = mono_ms();
+			if (mnow - last_menu_ms >= 200) { last_menu_ms = mnow; render(); }
+			continue;
+		}
 		if (!screen_on || bl_idle_dark) continue;       /* nothing to repaint while dark */
 		/* Touch/key events wake select() at once; without a throttle each
 		 * one ran read_wan()'s popens + a repaint (popen storm). Data and
