@@ -902,7 +902,6 @@ jobs:
             changxing60/installer-bundle/boot-control.py \
             changxing60/installer-bundle/android-bootchain.sh \
             changxing60/installer-bundle/sprd-bt-config.py \
-            changxing60/installer-bundle/vbc-profile.py \
             changxing60/installer-bundle/android-tf.sh \
             changxing60/installer-bundle/device-flash-boot.sh \
             changxing60/installer-bundle/nv-persistence.py \
