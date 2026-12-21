@@ -74,6 +74,64 @@ one_request() {  # one_request CMD: true when CMD is exactly one modem command
     case $_p in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
 }
 one_request "$cmd" || { echo "changxing60-at: one command per call (no line feed, and a CR only in AT+CMGS=N<CR>PDU<Ctrl-Z>)" >&2; exit 2; }
+
+# cx60-netswitch: UFI network switch sends AT+SFUN=5/4 (or CFUN) without telling
+# OpenWrt; watch then repairs the "fault" and turns the radio back on (measured
+# 2026-12-21: off held only ~2-3 min), and turning on never rebuilds the data
+# call. Intercept at this single choke point (the unisoc-modem adapter is
+# bypassed by ufi-api, proven by empty log). mobile-data's own commands carry
+# CX60_AT_INTERNAL=1 and pass untouched (sim_reset SFUN=5 must not set marker).
+if [ "${CX60_AT_INTERNAL:-}" != 1 ]; then
+    _cx_compact=$(printf %s "$cmd" | tr -d ' \t\r' | tr 'a-z' 'A-Z')
+    case "$_cx_compact" in
+        AT+CFUN=0|AT+CFUN=0,*|AT+CFUN=4|AT+CFUN=4,*|AT+SFUN=5|AT+SFUN=5,*)
+            echo "$(date '+%F %T') off cmd=[$cmd] ppid=$PPID parent=[$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null)]" >> /tmp/cx60-cfun.log
+            touch /run/changxing60-mobile-data-down
+            ( sleep 6
+              _s=$(CX60_AT_INTERNAL=1 timeout -k 2 10 /opt/changxing60/bin/changxing60-at -t 5 'AT+CFUN?' 2>/dev/null)
+              case "$_s" in *"+CFUN: 0"*|*"+CFUN: 4"*)
+                  touch /run/changxing60-mobile-data-down
+                  ifdown wan >/dev/null 2>&1
+                  touch /run/changxing60-mobile-data-down
+                  echo "$(date '+%F %T') off-helper: ifdown done" >> /tmp/cx60-cfun.log ;;
+              *) echo "$(date '+%F %T') off-helper: radio back on, skip" >> /tmp/cx60-cfun.log ;; esac
+            ) </dev/null >>/tmp/cx60-cfun.log 2>&1 &
+            ;;
+        AT+CFUN=1|AT+CFUN=1,0|AT+SFUN=4|AT+SFUN=4,*)
+            echo "$(date '+%F %T') on cmd=[$cmd] ppid=$PPID parent=[$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null)]" >> /tmp/cx60-cfun.log
+            ( sleep 6
+              _s=$(CX60_AT_INTERNAL=1 timeout -k 2 10 /opt/changxing60/bin/changxing60-at -t 5 'AT+CFUN?' 2>/dev/null)
+              case "$_s" in *"+CFUN: 1"*)
+                  # cx60-netswitch3: a redial can report up with bearer cid1
+                  # inactive (IP present, data dead; measured 2026-12-21).
+                  # Verify bearer+data and retry once; abort if user off again.
+                  # ifdown first, then remove marker: teardown's down() writes
+                  # it, and up() refuses while it exists.
+                  _cx_try=0
+                  while [ $_cx_try -lt 2 ]; do
+                    _cx_try=$((_cx_try+1))
+                    if [ $_cx_try -gt 1 ] && [ -e /run/changxing60-mobile-data-down ]; then
+                      echo "$(date '+%F %T') on-helper: user off again, abort" >> /tmp/cx60-cfun.log; break
+                    fi
+                    ifdown wan >/dev/null 2>&1
+                    rm -f /run/changxing60-mobile-data-down
+                    sleep 2; ifup wan >/dev/null 2>&1
+                    _cx_wait=0; _cx_ok=0
+                    while [ $_cx_wait -lt 60 ]; do
+                      sleep 5; _cx_wait=$((_cx_wait+5))
+                      [ -e /run/changxing60-mobile-data-down ] && break
+                      if CX60_AT_INTERNAL=1 timeout -k 2 10 /opt/changxing60/bin/changxing60-at -t 5 'AT+CGACT?' 2>/dev/null | grep -q 'CGACT:1,1' && { ping -c1 -W2 223.5.5.5 >/dev/null 2>&1 || wget -q -T5 -O /dev/null http://www.baidu.com/ 2>/dev/null; }; then
+                        _cx_ok=1; break
+                      fi
+                    done
+                    echo "$(date '+%F %T') on-helper: attempt $_cx_try data_ok=$_cx_ok" >> /tmp/cx60-cfun.log
+                    [ $_cx_ok = 1 ] && break
+                  done ;;
+              *) echo "$(date '+%F %T') on-helper: radio not on, skip" >> /tmp/cx60-cfun.log ;; esac
+            ) </dev/null >>/tmp/cx60-cfun.log 2>&1 &
+            ;;
+    esac
+fi
 # the static busybox next to us sleeps fractions of a second; the image's /bin/sleep does not (see below)
 # Deadlines on uptime, not wall clock (NTP steps); lock.until is
 # written and read in the same uptime frame.

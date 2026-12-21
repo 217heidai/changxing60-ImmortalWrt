@@ -63,7 +63,7 @@ at() {
         # Failure is logged, not swallowed: rc!=0 means no final result code
         # (silence/ERROR/refused), which callers grepping empty output would
         # otherwise read as a plain negative. Still return 0 (see above).
-        out=$(CHANGXING60_AT_DIR="$dir" "$AT_BIN" -t "$t" "$cmd" 2>/dev/null) || \
+        out=$(CX60_AT_INTERNAL=1 CHANGXING60_AT_DIR="$dir" "$AT_BIN" -t "$t" "$cmd" 2>/dev/null) || \
             echo "mobile-data: AT failed (rc=$?): $cmd" >&2
         [ -n "$out" ] && printf '%s\n' "$out"
         return 0
@@ -141,6 +141,12 @@ up_locked() {
 
 up() {
     modem_stack || { echo "no modem stack in this kernel ($(uname -r))" >&2; exit 3; }
+    # cx60-netswitch: user switched network off: refuse attach (exit 3 makes
+    # netifd proto_block_restart, so retries cannot clear marker / revive radio).
+    if [ -e /run/changxing60-mobile-data-down ] && [ "${CX60_FORCE_UP:-}" != 1 ]; then
+        echo "network switched off by user (down marker present)" >&2
+        exit 3
+    fi
     rm -f /run/changxing60-mobile-data-down
     # some tty flags are not supported by the modem tty; only while this script owns it (see own_tty)
     if own_tty; then stty -F "$DEV" raw -echo 2>/dev/null || true; fi
@@ -167,6 +173,10 @@ up() {
     dns2=$(echo "$rdp" | cut -d, -f7 | tr -d '"')
     [ -n "$ip4" ] || { echo "no IPv4 address from AT+CGCONTRDP" >&2; exit 1; }
     at "AT+CGDATA=\"M-ETHER\",$CID" 8 | grep -q CONNECT || true
+    # cx60-netswitch3: CGCONTRDP can hand back an address while bearer cid$CID
+    # never activated (only default cid11 up): netifd reports WAN up with dead
+    # data path and never retries. Fail attach so netifd re-attaches.
+    at "AT+CGACT?" | grep -q "+CGACT:$CID,1" || { echo "bearer cid$CID not active after attach" >&2; exit 1; }
     prefix=$(python3 -c "import ipaddress,sys;print(ipaddress.IPv4Network('0.0.0.0/'+sys.argv[1]).prefixlen)" "$mask" 2>/dev/null || echo 32)
     if [ "${CHANGXING60_NETIFD:-0}" = 1 ]; then
         # OpenWrt: netifd (proto changxing60cell) configures the address, routes, DNS and firewall itself
@@ -554,7 +564,13 @@ watch() {
     WAN_PROBES=$(wan_probes | tr '\n' ' ')
     while :; do
         sleep "${CHANGXING60_WATCH_INTERVAL:-30}"
-        [ -e /run/changxing60-mobile-data-down ] && continue
+        if [ -e /run/changxing60-mobile-data-down ]; then
+            # cx60-netswitch: user off (UFI) is not a fault: clear counters,
+            # health=off (screen alarms only on "dead"), never repair/escalate.
+            fails=0; unreach=0; backoff=0; bad_since=0
+            grep -q '^off ' /tmp/changxing60-wan-health 2>/dev/null || set_health off
+            continue
+        fi
         [ -c "$DEV" ] || continue
         if [ "${CHANGXING60_NETIFD:-0}" = 1 ] && wan_pending; then
             # netifd is midway through attaching: /dev/stty_nr1 is in use and an `ifup` now would
@@ -652,6 +668,12 @@ watch() {
             # repair has run yet would read as "a repair began when the call went bad", which is not
             # true -- pass last_try, which is 0 until one really has.
             maybe_reboot "$bad_since" "$last_try"
+            continue
+        fi
+        # cx60-netswitch: re-check marker right before repairing (user may
+        # have switched off while this tick was probing).
+        if [ -e /run/changxing60-mobile-data-down ]; then
+            fails=0; unreach=0; backoff=0; bad_since=0
             continue
         fi
         last_try=$now
