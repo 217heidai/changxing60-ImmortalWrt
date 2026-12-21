@@ -9,11 +9,10 @@
 # Groups (the Android-vs-OpenWrt table behind this list is docs/changxing60/drivers.md):
 #   crypto   CPU crypto offload (AES/PMULL/GHASH/SHA1/ARC4/Twofish). No probe and no device node: it
 #            only makes the kernel's crypto API faster, which is what WPA, OpenVPN and Clash pay for.
-#   usbnet   USB-Ethernet adapters (asix, ax88179_178a) on the OTG port. Dormant until one is plugged.
 #   misc     Vendor glue Android loads at boot: sensor hub, ION heaps, DMA engine, AP/DPU/GSP DVFS,
 #            uid/stats/bootreason and the status-LED pattern trigger.
 #
-# ONLY crypto + usbnet are in GROUPS, because one of the misc modules arms a timer with a NULL
+# ONLY crypto is in GROUPS, because one of the misc modules arms a timer with a NULL
 # callback and takes the kernel down with `CFI failure (target: 0x0)` about three seconds after it
 # loads (2026-10-16, first adaptation boot). Which one is not known yet, so `vendor-modules bisect`
 # walks /etc/changxing60/vendor-candidates one batch per 20 s window, records every attempt in
@@ -24,7 +23,7 @@
 #
 # Status 2026-10-16: it converged. /etc/changxing60/vendor-bad is empty and all 11 batches (13 modules)
 # are in /etc/changxing60/vendor-good, so load_good() below loads them *every boot*. GROUPS staying at
-# "crypto usbnet" is therefore belt-and-braces, not a statement that the misc set is off: what
+# "crypto" is therefore belt-and-braces, not a statement that the misc set is off: what
 # actually gates those 13 is vendor-good, and the TRYING/OK pair around good-set is what drops one
 # again if it ever starts killing the kernel.
 #
@@ -46,7 +45,7 @@
 # batch (2026-10-16).  One script, one PATH: this must not depend on who calls it.
 PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin:/opt/changxing60/bin"
 MODDIR=/lib/modules/$(uname -r)
-GROUPS="${CHANGXING60_VENDOR_GROUPS:-crypto usbnet}"
+GROUPS="${CHANGXING60_VENDOR_GROUPS:-crypto}"
 GOOD=/etc/changxing60/vendor-good
 BISECT_LIST=/etc/changxing60/vendor-candidates
 BISECT_BAD=/etc/changxing60/vendor-bad
@@ -104,19 +103,13 @@ group_crypto() {
 	return $rc
 }
 
-group_usbnet() {
-	rc=0
-	for m in asix ax88179_178a; do load $m.ko || rc=1; done
-	return $rc
-}
-
 group_misc() {
 	# Order matters where one module registers a provider another probes against: virt-dma
 	# before sprd-dma, ion_ipc_trusty before ion_cma_heap. zlog (bootreason, sensorhub) and
 	# kfifo_buf/sipc-core/soc_id/systimer are already up from the boot set.
 	rc=0
 	for m in virt-dma sprd-dma apsys-dvfs sprd_map misc_sprd_uid ion_ipc_trusty ion_cma_heap \
-	         zte_bootreason zte_stats_info smartpa_stat ledtrig-pattern sensorhub; do
+	         zte_bootreason zte_stats_info ledtrig-pattern sensorhub; do
 		load $m.ko || rc=1
 	done
 	return $rc
@@ -265,7 +258,6 @@ status)
 	for g in $GROUPS; do
 		case "$g" in
 		crypto) group_crypto || rc=1 ;;
-		usbnet) group_usbnet || rc=1 ;;
 		misc) group_misc || rc=1 ;;
 		*) echo "unknown group $g"; rc=1 ;;
 		esac
@@ -277,13 +269,12 @@ status)
 	# run in the same boot cannot judge (or drop) anything twice.
 	bisect_verdict
 	load_good || rc=1
-	# The touchscreen loads by default (owner decision 2026-12-13; the
-	# digitizer on this unit was reported misbehaving, which is why it
-	# used to be opt-in -- see touch-ctl). `touch-ctl off` writes off
-	# to the flag and keeps it off across boots. Default branch only:
-	# status/probe/bisect are read-only or diagnostic and must not
-	# load touch as a side effect.
-	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = off ] || /opt/changxing60/bin/touch-ctl on 9>&- || rc=1
+	# The touchscreen is OFF by default (owner decision 2026-12-21, reversing
+	# 2026-12-13). `touch-ctl on` writes on to the flag and loads it at boot;
+	# anything else leaves it unloaded. Default branch only: status/probe/
+	# bisect are read-only or diagnostic and must not load touch as a
+	# side effect.
+	[ "$(cat /etc/changxing60/touch 2>/dev/null)" = on ] && { /opt/changxing60/bin/touch-ctl on 9>&- || rc=1; }
 	exit $rc
 	;;
 *)

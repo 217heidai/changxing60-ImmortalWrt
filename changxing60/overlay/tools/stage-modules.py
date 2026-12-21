@@ -27,7 +27,7 @@ ROOTFS_ROOTS = [
     "pcie-sprd-misc", "pcie-sprd", "wcn_bsp", "sprd_wlan_combo",
     # extra-modules
     "sprd_soc_thm", "thermal-generic-adc", "sprd_cpu_cooling", "leds-sc27xx-bltc",
-    "zte_card_holder_det", "sc27xx-vibra", "sprd_cp_dvfs",
+    "zte_card_holder_det", "sprd_cp_dvfs",
     "sprd_ddr_dvfs", "sprd_gpu_cooling",
     # extra-modules, Mali. Out-of-tree: kernel/build-mali.sh builds it from the realme C51/C53
     # kernel_modules tree (kernel5.4/gpu/natt/mali, DDK r40p0-01eac0) and drops the .ko into
@@ -36,39 +36,6 @@ ROOTFS_ROOTS = [
     "mali_kbase",
     # zram-start (zram -> zsmalloc)
     "zram",
-    # changxing60-voiced, the call-audio stack. Out-of-tree: kernel/build-audio.sh builds it
-    # from the realme C51/C53 kernel_modules tree (kernel5.4/audio_driver) the same way; see
-    # docs/changxing60/telephony.md. The depends= closure only pulls what these modules
-    # *depend on*, so the leaf services (which depend on the stack, but are not depended
-    # on by it) have to be named explicitly -- that is the same reason Android keeps a
-    # modules.load list instead of trusting modules.dep: the UMP9620 codec, the AGDSP boot
-    # and DVFS loaders, the DSP debug/pipe services, saudio, the BT-SCO / vaudio / TDM /
-    # PDM DAIs, the DP codec, the routing helper and the voice triggers would never be
-    # reached from below.
-    "snd-soc-sprd-card",
-    "snd-soc-sprd-vbc-fe",
-    "snd-soc-sprd-vbc-v4",
-    "snd-soc-sprd-dai",
-    "sprd-dmaengine-pcm",
-    "sprd-compr-2stage-dma",
-    "sprd-platform-pcm-routing",
-    "snd-soc-sprd-codec-ump9620",
-    "snd-soc-sprd-codec-ump9620-power",
-    "snd-soc-sprd-codec-ump9620-power-dev",
-    "sprd_audcp_boot",
-    "sprd_audcp_dvfs",
-    "audio-dsp-dump",
-    "audio-pipe",
-    "saudio",
-    "sprd_apipe",
-    "snd-soc-sprd-dummy-codec",
-    "snd-soc-sprd-vaudio",
-    "snd-soc-sprd-tdm",
-    "snd-soc-sprd-pdm-r2p0",
-    "snd-soc-unisoc-dp-codec",
-    "voice_trigger_irq",
-    "voice_trigger_node",
-    # built here but deliberately not a load root: snd-soc-sprd-pa-ucp1301 binds no node
     # on this board (no ucp1301 PA in the DT), kept out of the rootfs like Android does.
 ]
 

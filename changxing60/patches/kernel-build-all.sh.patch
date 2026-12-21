@@ -1,27 +1,16 @@
-diff --git a/kernel/build-all.sh b/kernel/build-all.sh
 --- a/kernel/build-all.sh
 +++ b/kernel/build-all.sh
-@@ -65 +65 @@
--fetch /src/realme "$MODULES_REPO" "$MODULES_REV" $M/wcn/wlan/wlan_combo $M/wcn/bluetooth/driver $M/gpu/natt/mali
-+fetch /src/realme "$MODULES_REPO" "$MODULES_REV" $M/wcn/wlan/wlan_combo $M/wcn/bluetooth/driver $M/gpu/natt/mali $M/audio_driver
 @@ -70 +70 @@
 -    local sum; sum=$(cat /work/patches/$3 | sha256sum | cut -d" " -f1)
 +    local sum; sum=$({ printf "%s\n" "$MODULES_REV"; cat /work/patches/$3; } | sha256sum | cut -d" " -f1)
-@@ -95,0 +96,16 @@
-+echo "==> internal display + audio modules (changxing60 panel/sound)"
+@@ -95,0 +96,10 @@
++echo "==> internal display modules (changxing60 panel)"
 +# phy-sprd-dummy (7552N usb3 dummy PHY) has no in-tree symbol; build-dummyphy.sh
 +# was never called, the .ko only ever came from the cached volume (run #55)
 +DSRC=/work/ext-dummy-phy bash /work/build-dummyphy.sh >/dev/null
 +cp /src/out-linux/phy-sprd-dummy.ko /work/out/modules/
 +bash /work/build-internal-display.sh >/dev/null
 +cp /src/out-display/*.ko /work/out/modules/
-+# a cached volume may hold the old sparse set without audio_driver (fetch() no-ops on same rev)
-+[ -d /src/realme/$M/audio_driver ] || git -C /src/realme sparse-checkout set $M/wcn/wlan/wlan_combo $M/wcn/bluetooth/driver $M/gpu/natt/mali $M/audio_driver
-+mkdir -p /mnt/audio && cp -a /src/realme/$M/audio_driver/. /mnt/audio/
-+bash /work/build-audio.sh
-+cp /work/out/*.ko /work/out/modules/
-+rm -f /work/out/*.ko
-+for ko in sprd-drm sprd-vpu-pd snd-soc-sprd-card snd-soc-sprd-vbc-fe phy-sprd-dummy; do
-+    test -f /work/out/modules/$ko.ko || { echo "missing $ko.ko after display/audio build" >&2; exit 1; }
++for ko in sprd-drm sprd-vpu-pd phy-sprd-dummy; do
++    test -f /work/out/modules/$ko.ko || { echo "missing $ko.ko after display build" >&2; exit 1; }
 +done
-+echo "display+audio modules collected: $(ls /work/out/modules | wc -l) total"

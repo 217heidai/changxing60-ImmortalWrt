@@ -13,17 +13,6 @@ static void handle_key(__u16 code, __s32 value)
 {
 	if (value != 1) return;                 /* press only: ignore release and autorepeat */
 
-	/* A call owns the two volume keys while it is up: volume up answers, volume down ends it. */
-	if (voice_active()) {
-		if (code == KEY_VOLUMEUP && strcmp(vc_state, "ringing") == 0) {
-			voice_cmd_run("answer");
-			return;
-		}
-		if (code == KEY_VOLUMEDOWN) {
-			voice_cmd_run("hangup");
-			return;
-		}
-	}
 
 	/* The panel counts as dark both when the idle timer blanked it and when the user stepped the
 	 * brightness to the "off" step.  While dark only a short press of the power key wakes it:
@@ -40,7 +29,7 @@ static void handle_key(__u16 code, __s32 value)
 	if (code == KEY_POWER) {
 		/* Single press while lit: blank now, keep the brightness step for the next wake. */
 		bl_idle_dark = 1;
-		backlight_write_pct(0);
+		panel_blank();
 		fprintf(stderr, "changxing60-screen: power key, backlight off (step %d%% kept)\n",
 			bl_levels[bl_index]);
 	} else if (code == KEY_VOLUMEUP) {

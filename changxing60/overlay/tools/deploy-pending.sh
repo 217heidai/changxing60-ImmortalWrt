@@ -124,7 +124,6 @@ echo "== files to push =="
 push "$top/rootfs/overlay/opt/changxing60/bin/power-policy"    /tmp/power-policy
 push "$top/rootfs/overlay/opt/changxing60/bin/extra-modules"   /tmp/extra-modules
 push "$top/rootfs/overlay/opt/changxing60/bin/android-run"         /tmp/android-run
-push "$top/rootfs/overlay/opt/changxing60/bin/android-gpu-run"     /tmp/android-gpu-run
 push "$top/rootfs/overlay/opt/changxing60/bin/android-vendor-start" /tmp/android-vendor-start
 # The init scripts are NOT named here one by one -- they come from the tree-derived pass further down.
 # Two of the eleven used to be listed here by hand, so the other nine could not be delivered at all.
@@ -218,12 +217,6 @@ done
 push "$top/tools/modem/changxing60-modemd"                  /tmp/changxing60-modemd
 
 MODS=
-if [ "$SET" = 54 ]; then
-	MODS=$(ls "$top"/out/modules/*.ko 2>/dev/null | wc -l)
-	echo "  $top/out/modules/*.ko ($MODS modules) -> /lib/modules/$KREL/"
-else
-	echo "  (6.18: the 5.4 module set does not go here -- the 6.18 modules come from upstream/out)"
-fi
 
 if [ "$APPLY" != 1 ]; then
 	echo
@@ -234,7 +227,7 @@ fi
 echo
 echo "== installing =="
 ssh_try "$HOST" 'set -e
-for f in power-policy extra-modules android-run android-gpu-run android-vendor-start \
+for f in power-policy extra-modules android-run android-vendor-start \
          changxing60-cp-reset changxing60-wedge-watch \
          net-split openwrt-wifi-config hotspot-watch wifi-fix ndp-learn vendor-modules; do
 	[ -e /tmp/$f ] || continue
@@ -278,24 +271,12 @@ done
 [ -e /tmp/changxing60-modemd ] && { cp /tmp/changxing60-modemd /opt/changxing60/bin/changxing60-modemd; chmod 755 /opt/changxing60/bin/changxing60-modemd; }
 echo "scripts installed"' || echo "script install reported an error" >&2
 
-if [ "$SET" = 54 ]; then
-	echo "pushing $MODS modules to /lib/modules/$KREL/ ..."
-	"${AUTH_CMD[@]}" scp "${SCP_OPTS[@]}" "$top"/out/modules/*.ko "$SCP_DEST:/lib/modules/$KREL/" \
-		|| { echo "module push failed" >&2; exit 1; }
-fi
 
 echo
 echo "== verification (this is the part that decides whether it worked) =="
 echo "--- services enabled ---"
 ssh_try "$HOST" 'ls -l /etc/rc.d/S*changxing60-*'
 echo "--- module present + loads ---"
-if [ "$SET" = 54 ]; then
-	ssh_try "$HOST" 'ls -l /lib/modules/'"$KREL"'/mali_kbase.ko; modprobe mali_kbase; echo "modprobe rc=$?"; ls -l /dev/mali0; dmesg | grep -i -m3 -E "mali|kbase"'
-	echo "--- extra-modules (expect loaded mali_kbase, no bare FAILED) ---"
-	ssh_try "$HOST" '/opt/changxing60/bin/extra-modules'
-	echo "--- GPU userspace: the real acceptance test ---"
-	ssh_try "$HOST" '/opt/changxing60/bin/android-gpu-run /system/bin/cltest 2>&1 | head -12'
-fi
 echo "--- power policy ---"
 ssh_try "$HOST" '/opt/changxing60/bin/power-policy status; /opt/changxing60/bin/power-policy apply'
 echo "--- USB link mode switch (goal W1) ---"
@@ -344,7 +325,7 @@ echo "--- every pushed /opt/changxing60/bin script is on the device byte for byt
 # so whatever the file says is what everybody believes. The md5 pair is the only witness.
 # (vendor-modules lives in openwrt/overlay, everything else in rootfs/overlay -- two trees, one /bin.)
 BIN_PUSHED="net-split openwrt-wifi-config hotspot-watch wifi-fix ndp-learn vendor-modules \
-power-policy extra-modules android-run android-gpu-run android-vendor-start"
+power-policy extra-modules android-run android-vendor-start"
 for rel in $BIN_PUSHED; do
     case "$rel" in
     vendor-modules) src="$top/openwrt/overlay/opt/changxing60/bin/$rel" ;;

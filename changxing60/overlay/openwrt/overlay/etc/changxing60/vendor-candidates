@@ -10,7 +10,6 @@ sprd-dma     virt-dma.ko sprd-dma.ko
 ledtrig      ledtrig-pattern.ko
 sprd-uid     misc_sprd_uid.ko
 bootreason   zte_bootreason.ko
-smartpa      smartpa_stat.ko
 zte-stats    zte_stats_info.ko
 ion          ion_ipc_trusty.ko ion_cma_heap.ko
 sensorhub    sensorhub.ko

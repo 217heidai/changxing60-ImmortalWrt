@@ -1,8 +1,9 @@
 #!/bin/sh
 # Vendor drivers Android loads that the initramfs does not. Loaded one by one; a failure is logged, not fatal.
 #
-# Two kernels, two module sets: the list below is the vendor 5.4 one (thermal throttling, status LEDs, SAR
-# power backoff, SIM tray detection, vibrator, DDR/CP DVFS, Mali). On mainline 6.18 those same jobs are done
+# Two kernels, two module sets: the list below is the vendor 5.4 one (thermal throttling, SAR
+# power backoff, SIM tray detection, DDR/CP DVFS, Mali). Status LEDs and vibrator were dropped
+# 2026-12-21 (owner decision). On mainline 6.18 those same jobs are done
 # by the four out-of-tree modules the 6.18 tree builds -- mali_kbase, mu300_thermal, sprd_pmic_wdt and (by
 # wifi-start, not here) the WCN pair -- and none of the vendor names exist, so modprobe would just log
 # FAILED for all of them and nothing would come up. Picked off uname, so 5.4 is untouched.
@@ -20,7 +21,7 @@ command -v timeout >/dev/null 2>&1 && TO="timeout 15" || TO=
 # system (uptime 1723s locate run); other 10 extra modules load clean. GPU stays off.
 case "$(uname -r)" in
 6.*) MODULES="mu300_thermal sprd_pmic_wdt" ;;
-*)   MODULES="sprd_soc_thm thermal-generic-adc sprd_cpu_cooling leds-sc27xx-bltc zte_sar zte_card_holder_det sc27xx-vibra sprd_cp_dvfs sprd_ddr_dvfs sprd_gpu_cooling" ;;
+*)   MODULES="sprd_soc_thm thermal-generic-adc sprd_cpu_cooling zte_sar zte_card_holder_det sprd_cp_dvfs sprd_ddr_dvfs" ;;
 esac
 
 for m in $MODULES; do

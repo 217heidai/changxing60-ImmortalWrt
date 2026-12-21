@@ -8,8 +8,8 @@ boot() {
 	# concurrently with wifi-start broke WCN/AP bring-up on hardware 2026-12-17 (ab18/ab20).
 	# Vendor drivers Android loads that the boot set does not carry: CPU crypto offload, USB-Ethernet,
 	# sensor hub, ION/DMA/DVFS glue. Staged from the same 5.4 build as the boot set, so the vermagic
-	# matches; see docs/changxing60/drivers.md. vendor-modules also loads the touchscreen by
-	# default (owner decision 2026-12-13); touch-ctl off keeps it off, see that script.
+	# matches; see docs/changxing60/drivers.md. The touchscreen is off by default
+	# (owner decision 2026-12-21); touch-ctl on re-enables it, see that script.
 	# Backgrounded: load_good's 15 s settle + insmod timeouts at S12
 	# delayed netifd (S20) by that much on every boot; nothing netifd
 	# needs comes from here (touch/crypto/misc).

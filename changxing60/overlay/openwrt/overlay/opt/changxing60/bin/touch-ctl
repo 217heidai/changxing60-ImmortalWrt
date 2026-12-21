@@ -1,5 +1,5 @@
 #!/bin/sh
-# Touchscreen. DEFAULT IS ON at boot (owner decision 2026-12-13).
+# Touchscreen. DEFAULT IS OFF at boot (owner decision 2026-12-21).
 #
 # The panel and the digitizer are separate stacks: the picture is sprd-drm (DPU0 + DSI, see
 # display-modules) and this is the SPI controller, the ZTE touch framework and the axs15205
@@ -8,11 +8,10 @@
 # firmware is compiled into the kernel (CONFIG_EXTRA_FIRMWARE), so the only missing pieces are the
 # three modules staged in /lib/modules/$(uname -r) next to the boot set.
 #
-# History: the digitizer on this unit was reported misbehaving and touch used to be opt-in
-# (default off, `touch-ctl on --persist` to enable). The owner reversed that on 2026-12-13:
-# vendor-modules loads it on every boot unless the flag says off.
+# History: opt-in, then default-on 2026-12-13, then dropped again 2026-12-21 with the
+# audio/voice/vibrator/LED set: vendor-modules loads it only when the flag says on.
 #
-#   touch-ctl on              load it now and clear any off flag (default at boot)
+#   touch-ctl on              load it now and set flag=on (loads at boot)
 #   touch-ctl on --persist    same as on (kept for compatibility)
 #   touch-ctl off             unload it and keep it off across boots (flag=off)
 #   touch-ctl status          what is loaded, and what the input layer sees
@@ -99,7 +98,7 @@ status)
 	for m in $LOAD; do
 		loaded "$m" && echo "loaded     $m" || echo "not loaded $m"
 	done
-	echo "flag: $([ -e "$FLAG" ] && cat $FLAG || echo 'none (on at boot, the default)')"
+	echo "flag: $([ -e "$FLAG" ] && cat $FLAG || echo 'none (off at boot, the default)')"
 	grep -i -A4 'axs_ts' /proc/bus/input/devices 2>/dev/null | grep -E 'Name|Handlers' || true
 	;;
 *)

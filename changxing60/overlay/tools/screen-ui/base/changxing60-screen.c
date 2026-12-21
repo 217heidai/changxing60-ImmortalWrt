@@ -53,6 +53,10 @@ static u32 *fb = NULL;             /* the buffer render() paints into -- never t
 static u32 *fb_buf[2] = { NULL, NULL };
 static u32 fb_id_buf[2] = { 0, 0 };
 static u32 crtc_saved = 0;
+static u32 con_saved = 0;
+static struct drm_mode_modeinfo mode_saved;
+static int panel_dpms_off = 0;     /* CRTC disabled: DPU/DSI runtime-suspended, not just backlight 0 */
+static int panel_dpms_enabled = 1; /* off for --once/--shot, which must leave a frame up */
 static int scan_buf = 0;           /* which fb_buf[] the CRTC is scanning out */
 static int flip_mode = 1;          /* page flip; cleared for good if the driver refuses one */
 static int present_enabled = 1;    /* off for --once/--shot: they read the buffer back, not the panel */
@@ -400,6 +404,8 @@ static int drm_init_card(int fd)
 		return -1;
 	}
 	crtc_saved = crtc_id;
+	con_saved = con_id;
+	mode_saved = mode;
 	scan_buf = 0;
 	fb = fb_buf[1];
 	fprintf(stderr, "changxing60-screen: mode set, %dx%d, pitch %d, scale %g, double buffered\n",
@@ -472,7 +478,7 @@ static int flip_drain(int ms)
 
 static void present(void)
 {
-	if (drm_fd < 0 || !present_enabled) return;
+	if (drm_fd < 0 || !present_enabled || panel_dpms_off) return;
 	if (flip_pending) {
 		/* The frame just drawn went into the pending flip's target; when
 		 * the flip lands it is what shows. Never memcpy over it. */
@@ -581,12 +587,51 @@ static void backlight_write_pct(int pct)
 	fclose(f);
 }
 
+/* Blank for real: disabling the CRTC (fb_id=0, no connectors, mode_valid=0) is the legacy
+ * DPMS-off, and it is what lets the sprd DPU/DSI runtime-suspend. Backlight 0 alone left
+ * dpms=On with both genpd devices active (measured 2026-12-18), scanning a frame nobody
+ * can see. Wake is the same SETCRTC that drm_init did. Any failure falls back to the old
+ * backlight-only blank and is logged, never retried in a loop. */
+static void panel_dpms(int on)
+{
+	if (!panel_dpms_enabled || drm_fd < 0 || !crtc_saved) return;
+	if (on == !panel_dpms_off) return;
+	if (!on) flip_drain(500);        /* no flip may land on a disabled CRTC */
+	struct drm_mode_crtc cr;
+	memset(&cr, 0, sizeof cr);
+	cr.crtc_id = crtc_saved;
+	if (on) {
+		cr.fb_id = fb_id_buf[scan_buf];
+		cr.set_connectors_ptr = (u64)(uintptr_t)&con_saved;
+		cr.count_connectors = 1;
+		cr.mode = mode_saved;
+		cr.mode_valid = 1;
+	}
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
+		fprintf(stderr, "changxing60-screen: DPMS %s failed: %s (backlight-only blank)\n",
+			on ? "on" : "off", strerror(errno));
+		if (on) panel_dpms_off = 0;  /* do not wedge dark: next present/key retries the modeset */
+		return;
+	}
+	panel_dpms_off = !on;
+	fprintf(stderr, "changxing60-screen: panel DPMS %s\n", on ? "on" : "off");
+}
+
 static void backlight_apply(void)
 {
 	int pct = bl_levels[bl_index];
 	screen_on = pct > 0;
+	if (pct > 0) panel_dpms(1);
 	backlight_write_pct(pct);
+	if (pct == 0) panel_dpms(0);
 	fprintf(stderr, "changxing60-screen: backlight %d%%\n", pct);
+}
+
+/* Darken without touching the remembered step: backlight 0 + DPMS off. */
+static void panel_blank(void)
+{
+	backlight_write_pct(0);
+	panel_dpms(0);
 }
 
 /* ---------- idle blank (power policy) ----------
@@ -603,9 +648,6 @@ static int bl_idle_s = 0;         /* seconds without a key before darkening; 0 =
 static int bl_idle_dark = 0;      /* backlight currently darkened by the idle timer */
 static long bl_idle_seen = 0;   /* monotonic seconds, not wall clock */   /* when a key was last pressed */
 
-/* Defined with the call page further down; the idle timer and the key handler both need to know
- * whether a call is up before that section is reached. */
-static int voice_active(void);
 
 static void idle_config(void)
 {
@@ -640,12 +682,9 @@ static void idle_tick(void)
 {
 	if (bl_idle_s <= 0 || bl_idle_dark) return;
 	if (bl_levels[bl_index] == 0) return;       /* already off, and that was the user's choice */
-	/* A call keeps the page lit regardless of the idle timer. Blanking it would hide the caller id
-	 * from the only display there is, at exactly the moment it is worth reading. */
-	if (voice_active()) { bl_idle_seen = mono_ms() / 1000; return; }
 	if (mono_ms() / 1000 - bl_idle_seen < bl_idle_s) return;
 	bl_idle_dark = 1;
-	backlight_write_pct(0);
+	panel_blank();
 	fprintf(stderr, "changxing60-screen: idle %d s, backlight off (step %d%% kept)\n",
 		bl_idle_s, bl_levels[bl_index]);
 }
@@ -669,32 +708,7 @@ static int tz = 1;   /* refresh cadence counter */
  * finger was on the panel (that is where the 2% -> 30% CPU came from). */
 static long last_sys_ms, last_wifi_ms, last_draw_ms, last_maint_ms, last_wan_ms;
 
-/* ---------- the call page ----------
- * This panel is the device's only display and its touchscreen is dead, so a call is something you
- * find out about by looking at it. While one is up, render() paints call_page() instead of the
- * status page: who it is, how long it has been going on, and which of the two volume keys does what.
- *
- * The state is not read from the modem here. /run/changxing60-voice/state has exactly one writer --
- * changxing60-voiced, which follows AT+CLCC -- and this program is one of its readers. Asking the
- * modem from the render loop would put a second client on the shared nr1 channel for something
- * already written down; the daemon's header spells out why that is the one thing not to do.
- *
- * Everything below is ASCII. The font is 8x16 console glyphs and a UTF-8 byte above 0x7f indexes a
- * blank cell, so a caller stored under a Chinese name would draw as nothing at all. The name is
- * printed as stored; only the labels around it are ours to choose. */
-static char vc_state[16] = "idle";
-static char vc_dir[8] = "";
-static char vc_number[48] = "";
-static char vc_name[64] = "";
-static long long vc_since = 0, vc_talk = 0;
-static char vc_state_file[80] = "/run/changxing60-voice/state";
-static char vc_bin[80] = "/opt/changxing60/bin/changxing60-voice";
-static char vc_last_cmd[24] = "";   /* what the last key press asked for; also the test's seam */
-
-static int voice_active(void) { return strcmp(vc_state, "idle") != 0; }
-
-/* The whole file, not the first line: read_file_str() stops at a newline and the state is eight
- * key=value lines. Returns the length, or -1. */
+/* The whole file, not the first line. Returns the length, or -1. */
 static int read_file_all(const char *path, char *buf, size_t n)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -704,199 +718,6 @@ static int read_file_all(const char *path, char *buf, size_t n)
 	if (r < 0) return -1;
 	buf[r] = 0;
 	return (int)r;
-}
-
-/* One "key=value" out of the state text; empty when the key is absent, which every caller reads as
- * "not known" rather than as an error. */
-static void state_field(const char *text, const char *key, char *out, size_t n)
-{
-	size_t klen = strlen(key);
-	out[0] = 0;
-	for (const char *p = text; *p; ) {
-		const char *e = strchr(p, '\n');
-		size_t len = e ? (size_t)(e - p) : strlen(p);
-		if (len > klen && p[klen] == '=' && strncmp(p, key, klen) == 0) {
-			size_t vlen = len - klen - 1;
-			if (vlen >= n) vlen = n - 1;
-			memcpy(out, p + klen + 1, vlen);
-			out[vlen] = 0;
-			return;
-		}
-		if (!e) break;
-		p = e + 1;
-	}
-}
-
-/* A missing file is "no call", not a failure: the daemon is not installed on every image, and the
- * ordinary case for a device nobody is calling is that there is nothing to say. */
-static void read_voice(void)
-{
-	char buf[512], tmp[32];
-	struct stat vst;
-	/* Freshness: voiced heartbeats the file while alive; a state older
-	 * than 30 s is a dead daemon's leftover, not a call still up. */
-	if (stat(vc_state_file, &vst) != 0 || time(NULL) - vst.st_mtime > 30 ||
-	    vst.st_mtime > time(NULL) + 5 ||
-	    read_file_all(vc_state_file, buf, sizeof buf) < 0) {
-		snprintf(vc_state, sizeof vc_state, "idle");
-		vc_dir[0] = vc_number[0] = vc_name[0] = 0;
-		vc_since = vc_talk = 0;
-		return;
-	}
-	state_field(buf, "state", vc_state, sizeof vc_state);
-	if (!vc_state[0]) snprintf(vc_state, sizeof vc_state, "idle");
-	state_field(buf, "dir", vc_dir, sizeof vc_dir);
-	state_field(buf, "number", vc_number, sizeof vc_number);
-	state_field(buf, "name", vc_name, sizeof vc_name);
-	state_field(buf, "since", tmp, sizeof tmp);
-	vc_since = atoll(tmp);
-	state_field(buf, "talk", tmp, sizeof tmp);
-	vc_talk = atoll(tmp);
-}
-
-/* mm:ss, or h:mm:ss once it runs past an hour. */
-static void fmt_dur(long long secs, char *out, size_t n)
-{
-	if (secs < 0) secs = 0;
-	if (secs >= 3600)
-		snprintf(out, n, "%lld:%02lld:%02lld", secs / 3600, (secs / 60) % 60, secs % 60);
-	else
-		snprintf(out, n, "%02lld:%02lld", secs / 60, secs % 60);
-}
-
-/* Answer or hang up by running the voice CLI, detached.
- *
- * Detached because these commands take the AT channel's lock and the modem's answer can take
- * seconds -- changxing60-at alone waits up to 90 s for it -- while this program repaints every two
- * seconds. Run one in the foreground and the panel freezes on the very page whose job is to show
- * what the call is doing. setsid so a restart of this process does not take the command with it,
- * Double-forked so it is reaped by init without SIGCHLD=SIG_IGN.
- *
- * CHANGXING60_SCREEN_DRYRUN records the subcommand instead of running it, which is how the host test
- * checks which key does what without a modem. */
-static void voice_cmd_run(const char *sub)
-{
-	snprintf(vc_last_cmd, sizeof vc_last_cmd, "%s", sub);
-	bl_idle_seen = mono_ms() / 1000;
-	if (getenv("CHANGXING60_SCREEN_DRYRUN")) {
-		fprintf(stderr, "changxing60-screen: dry run: %s %s\n", vc_bin, sub);
-		return;
-	}
-	pid_t pid = fork();
-	if (pid < 0) {
-		fprintf(stderr, "changxing60-screen: %s %s: fork: %s\n", vc_bin, sub, strerror(errno));
-		return;
-	}
-	if (pid > 0) {
-		/* Reap the intermediate child at once; the grandchild is
-		 * reparented and reaped by init. SIGCHLD must stay default:
-		 * SIG_IGN made run_cmd_t's waitpid fail with ECHILD, so a
-		 * failed command read as exit 0 and kill(-pid) could hit a
-		 * recycled process group. */
-		int st;
-		while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-		fprintf(stderr, "changxing60-screen: %s %s\n", vc_bin, sub);
-		return;
-	}
-	if (fork() != 0) _exit(0);
-	{
-		setsid();
-		int fd = open("/dev/null", O_RDWR);
-		if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-		execl(vc_bin, vc_bin, sub, (char *)NULL);
-		_exit(127);
-	}
-}
-
-static void draw_centred(int y, int scale, u32 color, const char *s)
-{
-	int w = text_w(scale, s);
-	draw_text((fb_w - w) / 2, y, scale, color, s);
-}
-
-/* The one-word state in the header. The raw state name is not enough: "active" says nothing about
- * which way the call is going, and that is the first thing anyone looking at it wants to know. */
-static const char *call_headline(void)
-{
-	if (!strcmp(vc_state, "ringing")) return strcmp(vc_dir, "out") == 0 ? "ringing" : "incoming";
-	if (!strcmp(vc_state, "dialing") || !strcmp(vc_state, "alerting")) return "outgoing";
-	if (!strcmp(vc_state, "held")) return "on hold";
-	if (!strcmp(vc_state, "active")) return strcmp(vc_dir, "out") == 0 ? "out call" : "in call";
-	return vc_state;
-}
-
-/* The largest scale at which S still fits the panel with a margin. */
-static int fit_scale(const char *s, int want)
-{
-	while (want > 1 && text_w(want, s) > fb_w - 16) want--;
-	return want;
-}
-
-static void call_page(int sc, int portrait)
-{
-	char line[128];
-	int ringing = strcmp(vc_state, "ringing") == 0;
-	int talking = strcmp(vc_state, "active") == 0;
-	const char *title = "CALL";
-	u32 tcol = FB_TEXT;
-	if (ringing) { title = "INCOMING CALL"; tcol = FB_ACCENT; }
-	else if (talking) { title = "IN CALL"; tcol = FB_OK; }
-	else if (!strcmp(vc_state, "dialing")) { title = "DIALING"; tcol = FB_WARN; }
-	else if (!strcmp(vc_state, "alerting")) { title = "CALLING"; tcol = FB_WARN; }
-	else if (!strcmp(vc_state, "held")) { title = "ON HOLD"; tcol = FB_DIM; }
-
-	/* The same header bar as the status page, so a glance at the top still says which box this is
-	 * and what the call is doing in one word. */
-	fill_rect(0, 0, fb_w, 20 * sc, FB_PANEL);
-	draw_text(8, 4 * sc, sc, FB_ACCENT, "changxing60");
-	snprintf(line, sizeof line, "%s", call_headline());
-	draw_text(fb_w - 8 - text_w(sc, line), 4 * sc, sc, tcol, line);
-
-	/* Everything between the header and the key bar is centred as one block. Pinning it to the top
-	 * left three quarters of a 854-pixel panel empty, which on a page whose whole job is to be read
-	 * from across a room is the wrong half of the screen to leave blank. */
-	int top = 20 * sc;
-	int bar = fb_h - (portrait ? 66 : 56) * sc;
-	int tsc = fit_scale(title, portrait ? sc + 1 : sc);
-	/* The number is the reason this page exists, so it gets the largest type that fits. */
-	const char *num = vc_number[0] ? vc_number : "number withheld";
-	int nsc = fit_scale(num, 4);
-	int csc = vc_name[0] ? fit_scale(vc_name, sc + 1) : 0;
-
-	int block = 16 * tsc + 20 * sc + 16 * nsc + 16 * sc + 16 * sc;
-	if (csc) block += 16 * csc + 12 * sc;
-	int y = top + ((bar - top) - block) / 2;
-	if (y < top) y = top;
-
-	draw_centred(y, tsc, tcol, title);
-	y += 16 * tsc + 20 * sc;
-	draw_centred(y, nsc, FB_TEXT, num);
-	y += 16 * nsc + 16 * sc;
-	if (csc) {
-		draw_centred(y, csc, FB_ACCENT, vc_name);
-		y += 16 * csc + 12 * sc;
-	}
-
-	/* How long it has been ringing, or how long the two of you have been talking. The two are
-	 * different questions and the state file keeps them apart (since vs talk), so ask the right one. */
-	long long now = (long long)time(NULL);
-	char dur[24] = "-";
-	if (talking && vc_talk > 0) fmt_dur(now - vc_talk, dur, sizeof dur);
-	else if (ringing && vc_since > 0) snprintf(dur, sizeof dur, "%llds", now - vc_since);
-	else if (vc_since > 0) fmt_dur(now - vc_since, dur, sizeof dur);
-	snprintf(line, sizeof line, "%s %s", talking ? "talking" : (ringing ? "ringing" : "for"), dur);
-	draw_centred(y, sc, FB_DIM, line);
-
-	/* What the keys do, in the bar the status page keeps its hints in. There is no on-screen button
-	 * to press -- there is no working touch -- so this is not decoration: it is the only place the
-	 * answer/hang-up mapping is written down where the person holding the phone can see it. */
-	fill_rect(0, bar - 8 * sc, fb_w, fb_h - (bar - 8 * sc), FB_PANEL);
-	if (ringing) {
-		draw_centred(bar, sc + 1, FB_OK, "VOL+  answer");
-		draw_centred(bar + 18 * sc, sc + 1, FB_BAD, "VOL-  hang up");
-	} else {
-		draw_centred(bar + 9 * sc, sc + 1, FB_BAD, "VOL-  hang up");
-	}
 }
 
 static void human_bytes(unsigned long long b, char *out, size_t n)
@@ -1292,9 +1113,6 @@ static void render(void)
 	int portrait = fb_h > fb_w + fb_w / 5;
 	int gap = portrait ? 10 : 0;
 
-	/* A call takes the whole page. Nothing on the status page is worth a row while somebody is
-	 * waiting to be answered, and the page has to be unambiguous at arm's length. */
-	if (voice_active()) { call_page(sc, portrait); present(); return; }
 
 	/* --- header --- */
 	fill_rect(0, 0, fb_w, 20 * sc, FB_PANEL);
@@ -1552,25 +1370,6 @@ static void handle_key(__u16 code, __s32 value)
 	if (value != 1) return;                 /* press only: ignore release and autorepeat */
 	bl_idle_seen = mono_ms() / 1000;
 
-	/* A call owns the two volume keys while it is up: volume up answers, volume down ends it. This
-	 * is checked before the wake-up branch below on purpose -- the press that answers a call must be
-	 * the answer, not "turn the screen on", and a call page is lit anyway (idle_tick leaves it alone
-	 * and the refresh loop turns the backlight back on when a call arrives).
-	 *
-	 * Only while ringing does volume-up mean answer. Mid-call there is nothing to answer, so it falls
-	 * through to the brightness step it has always been; volume-down is hang up for the whole call,
-	 * which is what the person holding the phone expects to be able to do at any point. */
-	if (voice_active()) {
-		if (code == KEY_VOLUMEUP && strcmp(vc_state, "ringing") == 0) {
-			voice_cmd_run("answer");
-			return;
-		}
-		if (code == KEY_VOLUMEDOWN) {
-			voice_cmd_run("hangup");
-			return;
-		}
-	}
-
 	if (bl_idle_dark) {
 		/* The press that wakes the page is the wake-up, not a brightness change: coming back
 		 * one step dimmer than you left it is exactly the surprise this avoids. */
@@ -1628,19 +1427,6 @@ static void mock_data(void)
 	sta[1].signal = -68;
 }
 
-/* The call page's own preview data. A real number is used because the layout question it answers is
- * "does a 14-character international number still fit", and a short fake would not answer it. */
-static void mock_call(int talking)
-{
-	snprintf(vc_state, sizeof vc_state, talking ? "active" : "ringing");
-	snprintf(vc_dir, sizeof vc_dir, "in");
-	snprintf(vc_number, sizeof vc_number, "+8613800138000");
-	snprintf(vc_name, sizeof vc_name, "Zhang Wei");
-	long long now = (long long)time(NULL);
-	vc_since = now - 7;
-	vc_talk = talking ? now - 83 : 0;
-}
-
 static int dump_ppm(const char *path)
 {
 	FILE *f = fopen(path, "wb");
@@ -1662,12 +1448,12 @@ int main(int argc, char **argv)
 	int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
 	if (argc > 1 && !once && strcmp(argv[1], "--shot") != 0 &&
 	    strcmp(argv[1], "--dump") != 0) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait]]\n");
 		return 2;
 	}
 	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3) ||
 	    (argc > 1 && strcmp(argv[1], "--dump") == 0 && argc < 3)) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait]]\n");
 		return 2;
 	}
 	/* --shot FILE: one modeset + one render, then write the scanout buffer out as a PPM. Same
@@ -1678,23 +1464,19 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	/* No SIGCHLD=SIG_IGN: run_cmd_t() needs waitpid() for the real exit
-	 * status; voice_cmd_run() double-forks instead. */
+	 * status; no child needs reaping here. */
 
 	if (argc > 2 && strcmp(argv[1], "--dump") == 0) {
 		/* No DRM, no panel: build a frame in ordinary memory from a representative sample of
 		 * data so the layout can be eyeballed (and checked in CI) on any machine.
 		 * `--dump FILE portrait` selects the panel's own orientation: the two branches below lay
 		 * out differently, and the wrong one is otherwise only ever seen on the real device. */
-		/* Flags after the file name, in any order: `portrait` selects the panel's own
-		 * orientation, and `call` / `talk` preview the call page (the one screen whose layout
-		 * can otherwise only be seen by ringing the device, and the one that matters most). */
-		int want_portrait = 0, want_call = 0, want_talk = 0;
+		/* Flags after the file name: `portrait` selects the panel's own orientation. */
+		int want_portrait = 0;
 		for (int i = 3; i < argc; i++) {
 			if (!strcmp(argv[i], "portrait")) want_portrait = 1;
-			else if (!strcmp(argv[i], "call")) want_call = 1;
-			else if (!strcmp(argv[i], "talk")) { want_call = 1; want_talk = 1; }
 			else {
-				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [call|talk]]\n");
+				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait]]\n");
 				return 2;
 			}
 		}
@@ -1707,7 +1489,6 @@ int main(int argc, char **argv)
 		fb = calloc(1, fb_size);
 		if (!fb) return 1;
 		mock_data();
-		if (want_call) mock_call(want_talk);
 		render();
 		return dump_ppm(argv[2]) == 0 ? 0 : 1;
 	}
@@ -1733,7 +1514,6 @@ int main(int argc, char **argv)
 	read_wan();
 	read_wifi();
 	read_counters();
-	read_voice();
 	(void)!write(1, "\n", 1);  /* flush line-buffered logs when attached to a terminal */
 	render();
 	if (shot) return dump_ppm(shot) == 0 ? 0 : 1;
@@ -1795,16 +1575,6 @@ int main(int argc, char **argv)
 				if (input_scan())
 					fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
 			}
-		}
-		/* Read the call state before the dark check below, because a call is the one thing that
-		 * must not wait for a key press to be seen: this panel is the only display, and an
-		 * incoming call left behind a dark backlight is a call nobody answers. It also has to be
-		 * read every tick rather than only when lit -- that is the tick where it is still dark. */
-		read_voice();
-		if (voice_active() && bl_idle_dark) {
-			bl_idle_dark = 0;
-			backlight_apply();
-			fprintf(stderr, "changxing60-screen: call (%s), backlight back on\n", vc_state);
 		}
 		idle_tick();                                    /* darken once the panel has been idle */
 		if (!screen_on || bl_idle_dark) continue;       /* nothing to repaint while dark */

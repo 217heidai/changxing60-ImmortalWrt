@@ -20,7 +20,7 @@
 # kernel will (by content) and refuse to build a payload whose pieces disagree with each other:
 #   * the manifest's three load groups must equal vendor-modules' group_* lists, and its touch group
 #     must equal touch-ctl's LOAD -- otherwise the loader and the payload are talking past each other;
-#   * vendor-modules must default to `crypto usbnet` (misc panics the kernel: CFI failure, NULL timer
+#   * vendor-modules must default to `crypto` (misc panics the kernel: CFI failure, NULL timer
 #     callback, ~3 s after load);
 #   * no init script or cron-run script other than touch-ctl may name a touch module.
 set -euo pipefail
@@ -50,23 +50,17 @@ crypto	ghash-ce.ko
 crypto	sha1-ce.ko
 crypto	twofish_common.ko
 crypto	twofish_generic.ko
-usbnet	asix.ko
-usbnet	ax88179_178a.ko
 misc	apsys-dvfs.ko
 misc	ion_cma_heap.ko
 misc	ion_ipc_trusty.ko
 misc	ledtrig-pattern.ko
 misc	misc_sprd_uid.ko
 misc	sensorhub.ko
-misc	smartpa_stat.ko
 misc	sprd-dma.ko
 misc	sprd_map.ko
 misc	virt-dma.ko
 misc	zte_bootreason.ko
 misc	zte_stats_info.ko
-touch	lcd_state_notify.ko
-touch	spi-sprd.ko
-touch	zte_tpd.ko
 EOF
 }
 
@@ -94,7 +88,7 @@ build() {
 	# cross_check() compares the two -- which is how a module added to a loader without being staged
 	# (or staged without a loader that would ever load it) gets caught here instead of on the device.
 	local g m
-	for g in crypto usbnet misc; do
+	for g in crypto misc; do
 		while read -r m; do [ -n "$m" ] || continue; stage_module "$g" "$m.ko"; done < <(group_members "$VMS_SRC" "$g")
 	done
 	while read -r m; do
@@ -155,8 +149,8 @@ cross_check() {
 	say "cross-checks: payload == loaders ($(echo "$got" | wc -l) modules; groups: $want)"
 
 	# 2. the default load set, read exactly as the boot path reads it
-	grep -q 'CHANGXING60_VENDOR_GROUPS:-crypto usbnet}' "$vms" || \
-		die "vendor-modules no longer defaults to 'crypto usbnet' -- misc in the default set is the CFI panic"
+	grep -q 'CHANGXING60_VENDOR_GROUPS:-crypto}' "$vms" || \
+		die "vendor-modules no longer defaults to 'crypto' -- misc in the default set is the CFI panic"
 	grep -q 'bisect_verdict' "$vms" || die "vendor-modules lost the bisect verdict"
 	grep -q 'usb_recover' "$bdiag" || die "bootdiag lost usb_recover (the late-UDC repair)"
 	grep -q 'vendor-modules bisect' "$bdiag" || die "bootdiag lost the bisect hook"

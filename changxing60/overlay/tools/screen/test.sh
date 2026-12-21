@@ -27,13 +27,6 @@ echo "== management address on the panel (test-lan) =="
 "$CC" -O1 -Wall -Wextra -o "$tmp/test-lan" "$here/test-lan.c" "$here/qr.c"
 "$tmp/test-lan"
 
-echo
-echo "== caller id page and the three keys (test-call) =="
-# Which key does what depends on which of six call states is up, and the state file is written by
-# another program. Both are invisible on a bench: a key that dims the page when somebody is trying
-# to answer looks exactly like a key that answered and a call that did not connect.
-"$CC" -O1 -Wall -Wextra -o "$tmp/test-call" "$here/test-call.c" "$here/qr.c"
-"$tmp/test-call"
 
 echo
 echo "== AP credentials from ubus (test-wifi) =="

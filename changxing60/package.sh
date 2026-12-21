@@ -339,7 +339,7 @@ for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
     storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh \
     part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
-    device-flash-boot.sh e5-ufs-id sprd-bt-config.py vbc-profile.py \
+    device-flash-boot.sh e5-ufs-id sprd-bt-config.py \
     adb.exe AdbWinApi.dll AdbWinUsbApi.dll adb-macos adb-linux; do
     need_nonempty "$INSTALLER_BUNDLE/$f"
 done
@@ -616,7 +616,7 @@ keys=$(find "$ROOT" \( -name authorized_keys -o -name '*host_key*' -o -name '*.k
   grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $WRT_VER $OVERLAY_SHA" "$ROOT/etc/changxing60/overlay-marker"; } 2>/dev/null ||
     die "rootfs overlay marker is not 'changxing60-overlay v1 $MU300_REV $FLAVOUR $WRT_VER $OVERLAY_SHA' (etc/changxing60/overlay-marker): not a changxing60 rootfs, or built from another mu300 revision/flavour/version/overlay content than the RELEASE.json stamp"
 # Re-gate what actually ships in the image, not what build-rootfs.sh
-# claimed: the tarball is an input here. The eleven vendor firmware
+# claimed: the tarball is an input here. The eight vendor firmware
 # files with a zeroed pskey device_addr (leading whitespace counts,
 # the ini parser reads indented lines too), the executable sysupgrade
 # wrapper, and every ELF in the tree ARM64 -- a wrong-arch binary
@@ -633,11 +633,11 @@ def no_link_components(rel):
         p = p / part
         if p.is_symlink():
             sys.exit('rootfs path component is a symlink: ' + str(p.relative_to(root)))
-# Same eleven as FW_FILES in openwrt/build-rootfs.sh (the definition
+# Same eight as FW_FILES in openwrt/build-rootfs.sh (the definition
 # there is the single source; keep this copy in sync with it).
 fw = ('wcnmodem.bin gnssmodem.bin wifi_board_config.ini wifi_board_config_aa.ini '
       'wifi_board_config.xpe.ini wifi_board_config_aa.xpe.ini bt_configure_pskey.ini '
-      'bt_configure_rf.ini audio_structure dsp_vbc cvs').split()
+      'bt_configure_rf.ini').split()
 for name in fw:
     no_link_components('lib/firmware/' + name)
     p = root / 'lib/firmware' / name
@@ -755,7 +755,7 @@ release = want.split()[0].decode()
 if vendor[0] != release:
     sys.exit('rootfs vendor modules under lib/modules/%s, vermagic release is %s'
              % (vendor[0], release))
-print('rootfs gates: firmware 11/11, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
+print('rootfs gates: firmware 8/8, pskey zeroed, sysupgrade wrapper, %d ELF files ARM64' % checked)
 PYEOF
 # usr/bin too: the flock rm/cp below writes through a symlinked
 # usr/bin onto the build host.
@@ -1016,9 +1016,6 @@ cp "$INSTALLER_BUNDLE/adb-linux" "$STAGE/tools/adb"
 chmod 755 "$STAGE/tools/adb.exe" "$STAGE/tools/macos/adb" "$STAGE/tools/adb"
 cp "$INSTALLER_BUNDLE/sprd-bt-config.py" "$STAGE/scripts/tools/sprd-bt-config.py"
 chmod 755 "$STAGE/scripts/tools/sprd-bt-config.py"
-mkdir -p "$STAGE/scripts/tools/vbc-profile"
-cp "$INSTALLER_BUNDLE/vbc-profile.py" "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"
-chmod 755 "$STAGE/scripts/tools/vbc-profile/vbc-profile.py"
 
 # --- device files ---
 cp "$BUSYBOX" "$STAGE/files/busybox"; chmod 755 "$STAGE/files/busybox"
@@ -1112,7 +1109,6 @@ for f in "$STAGE/OpenWrt-Installer.py" "$STAGE/files/busybox" \
     "$STAGE/scripts/installer/gpt-api.py" \
     "$STAGE/scripts/tools/e5-update.py" \
     "$STAGE/scripts/tools/sprd-bt-config.py" \
-    "$STAGE/scripts/tools/vbc-profile/vbc-profile.py" \
     "$STAGE/tools/adb.exe" "$STAGE/tools/macos/adb" "$STAGE/tools/adb"; do
     [ -f "$f" ] && [ -x "$f" ] || die "not an executable file in package staging: $f"
 done

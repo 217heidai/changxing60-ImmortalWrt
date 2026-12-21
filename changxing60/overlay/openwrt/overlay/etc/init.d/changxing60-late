@@ -1,7 +1,8 @@
 #!/bin/sh /etc/rc.common
 # Late serial module load, after the AP is up.
 #
-# Hardware 2026-12-17 (ab18/ab20): extra-modules at S12 and the audio set at S25,
+# Hardware 2026-12-17 (ab18/ab20): extra-modules at S12 (and the audio set at S25, until it was
+# dropped 2026-12-21 -- owner decision: no speaker/mic/voice/call audio on this hotspot),
 # concurrent with wifi-start/netifd, broke WCN/AP bring-up (radio firmware never
 # downloaded, hotspot-watch rebooted the box) even after the two proven wedge
 # culprits were removed (mali_kbase loading, VBC profile write). Loading the same
@@ -24,7 +25,7 @@ start() {
 			i=$((i + 1))
 		done
 		if ! pidof hostapd >/dev/null 2>&1; then
-			echo "late-load AP never came up in 180s, skipping extra+audio+vendor uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
+			echo "late-load AP never came up in 180s, skipping extra+vendor uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
 			sync
 			exit 0
 		fi
@@ -32,10 +33,6 @@ start() {
 		sync
 		/opt/changxing60/bin/extra-modules >>"$LOG" 2>&1
 		echo "late-load extra done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
-		sync
-		/opt/changxing60/bin/changxing60-audio-load >>"$LOG" 2>&1
-		echo "late-load audio done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"
-		[ -d /dev/snd ] || mkdir -p /dev/snd 2>/dev/null
 		sync
 		/opt/changxing60/bin/vendor-modules >>"$LOG" 2>&1
 		echo "late-load vendor done rc=$? uptime=$(cut -d. -f1 /proc/uptime)" >>"$LOG"

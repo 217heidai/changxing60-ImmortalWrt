@@ -1,7 +1,7 @@
 #!/bin/sh
 # Drive the 6.18 trial from the device's *own* OpenWrt shell -- no adb, no Android.
 #
-# Why a second flash path: boot/flash-trial.sh and mainline-7552n/tools/flash-7552n.sh both assume the
+# Why a second flash path: boot/flash-trial.sh assumes the
 # device is sitting in Android on slot a with `adb` + `su`, because that is how the first trials were
 # run.  But the device spends its life in OpenWrt on slot b, and slot b is exactly what we are
 # replacing -- so pushing the images over the management link and doing the dd on the device itself is

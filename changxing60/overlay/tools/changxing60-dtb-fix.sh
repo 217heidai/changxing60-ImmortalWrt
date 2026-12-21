@@ -2,7 +2,7 @@
 # Bring the box back over USB: restore `status = "okay"` on /soc/ipa-apb/dummyphy in the DTB inside
 # vendor_boot_b, from rooted Android over adb.
 #
-# Why the fix is 9 bytes: see mainline-7552n/tools/vendor-dtb-status.py (the "why this exists" note)
+# Why the fix is 9 bytes: see tools/vendor-dtb-status.py (the "why this exists" note)
 # and docs/changxing60/drivers.md §USB.  Short version: patch-vendor-dtb.py disables that node for the 6.18
 # mainline boot, vendor_boot_b is *also* the DT source for the 5.4 OpenWrt slot-b boot, and with the
 # node disabled phy_sprd_dummy never probes -> no usb_phy -> dwc3-sprd "unable to get usb2.0 phy
@@ -71,16 +71,16 @@ fi
 
 # ---------------------------------------------------------------- 2. is there anything to fix?
 say "--- dummyphy status in the installed DTB"
-python3 "$ROOT/mainline-7552n/tools/vendor-dtb-status.py" \
+python3 "$ROOT/tools/vendor-dtb-status.py" \
     --image "$OUT/vendor_boot_b.installed.img" --node dummyphy --show
-if python3 "$ROOT/mainline-7552n/tools/vendor-dtb-status.py" \
+if python3 "$ROOT/tools/vendor-dtb-status.py" \
         --image "$OUT/vendor_boot_b.installed.img" --node dummyphy --show | grep -q "status = 'okay'"; then
     say "already okay -- no DTB change needed; USB should work on the next slot-b boot"
     NOARM=${NOARM:-1}
 else
     # ------------------------------------------------------------ 3. build the patch
     say "--- patching (in place, size preserving)"
-    python3 "$ROOT/mainline-7552n/tools/vendor-dtb-status.py" \
+    python3 "$ROOT/tools/vendor-dtb-status.py" \
         --image "$OUT/vendor_boot_b.installed.img" --node dummyphy --set okay --prep "$PREP"
 
     # ------------------------------------------------------------ 4. the misc arm block

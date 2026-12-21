@@ -13,7 +13,7 @@
 # Why step 4 reads the loaders by content: on 2026-10-16 02:42 this install was made from a
 # hand-assembled snapshot in work/adapt/ (mtime 02:42) while the repo's overlay had already moved on
 # (03:10-03:13).  The two differ in exactly the way that matters --
-#   * vendor-modules: snapshot defaults to `crypto usbnet misc`, repo to `crypto usbnet`.  The misc
+#   * vendor-modules: snapshot defaults to `crypto misc`, repo to `crypto`.  The misc
 #     group arms a timer with a NULL callback and takes the kernel down with `CFI failure
 #     (target: 0x0)` about three seconds after it loads, which is why it is opt-in now;
 #   * bootdiag: snapshot has no usb_recover() and no bisect hook.
@@ -145,8 +145,8 @@ say "  installed + parses: etc/init.d/changxing60-hw"
 
 say "== 4. the loaders still say what they must (a hash cannot prove this)"
 # misc in the default set = the CFI panic on the next boot.  Read the line the kernel path reads.
-grep -q 'CHANGXING60_VENDOR_GROUPS:-crypto usbnet}' $D$BINDIR/vendor-modules || \
-    die "vendor-modules does not default to 'crypto usbnet' -- misc in the default groups panics the kernel (CFI failure target 0x0)"
+grep -q 'CHANGXING60_VENDOR_GROUPS:-crypto}' $D$BINDIR/vendor-modules || \
+    die "vendor-modules does not default to 'crypto' -- misc in the default groups panics the kernel (CFI failure target 0x0)"
 grep -q 'bisect_verdict' $D$BINDIR/vendor-modules || die "vendor-modules lost the bisect verdict"
 grep -q 'usb_recover' $D$BINDIR/bootdiag || die "bootdiag lost usb_recover (the late-UDC repair)"
 grep -q 'vendor-modules bisect' $D$BINDIR/bootdiag || die "bootdiag lost the bisect hook"

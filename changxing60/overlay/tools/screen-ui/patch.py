@@ -25,9 +25,9 @@ assert anchor in src
 src = src.replace(anchor, inc + "\n" + anchor, 1)
 
 # 3. portrait pages take the new renderer
-old = "\tif (voice_active()) { call_page(sc, portrait); present(); return; }"
+old = "\t/* --- header --- */"
 assert old in src
-src = src.replace(old, old + "\n\n\tif (portrait) { render_portrait(); present(); return; }", 1)
+src = src.replace(old, "\tif (portrait) { render_portrait(); present(); return; }\n\n" + old, 1)
 
 # 4. notice the touch panel when enumerating input devices
 old = "\t\tin_fd[in_n] = fd;"

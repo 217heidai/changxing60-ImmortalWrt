@@ -149,7 +149,7 @@ CONFIG_USB_U_ETHER=y
 # --- userspace hardware access and regulatory
 CONFIG_I2C_CHARDEV=m
 CONFIG_SPI_SPIDEV=m
-CONFIG_ZTE_AW883XX_SMART_PA=m
+# CONFIG_ZTE_AW883XX_SMART_PA is not set
 
 # --- give unused reserved-memory back to Linux (no display, no bootloader sysdump)
 CONFIG_OF_RESERVED_MEM_SKIP="logobuffer,sysdump-uboot"
@@ -184,11 +184,10 @@ CONFIG_VENDOR_ZTE_DEV_MONITOR_SYSTEM=y
 CONFIG_VENDOR_ZTE_LOG_EXCEPTION=m
 CONFIG_VENDOR_ZTE_LOG_COMMON=m
 CONFIG_VENDOR_ZTE_LOG_E_TEST=m
-CONFIG_TOUCHSCREEN_VENDOR_V2=m
-CONFIG_TOUCHSCREEN_AXS=y
-CONFIG_TOUCHSCREEN_BOARD_NAME="camelia"
-CONFIG_TOUCHSCREEN_POINT_REPORT_CHECK=y
-CONFIG_TOUCHSCREEN_LCD_NOTIFY=y
+# CONFIG_TOUCHSCREEN_VENDOR_V2 is not set
+# CONFIG_TOUCHSCREEN_AXS is not set
+# CONFIG_TOUCHSCREEN_POINT_REPORT_CHECK is not set
+# CONFIG_TOUCHSCREEN_LCD_NOTIFY is not set
 CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN=m
 CONFIG_ZTE_LCDBL_I2C_CTRL_VSP_VSN_ENHANCE=y
 CONFIG_SPRD_SENSOR_HUB_NEW=m
@@ -209,17 +208,9 @@ CONFIG_VENDOR_SQC_COMM_MODULE=y
 CONFIG_VENDOR_SQC_MODULE=m
 CONFIG_VENDOR_SQC_NETLINK=m
 CONFIG_VENDOR_SQC_BQ2560X=m
-# Touch firmware built into the kernel. The device.config baseline already
-# carries these two lines (device.config:1620-21); they are re-asserted here
-# so the fragment alone still states the requirement -- without them the
-# axs15205 driver has no firmware to load. The four .bin must exist under
-# drivers/vendor/common/firmware in the GPL kernel tree -- nothing in this
-# overlay or its patches provides them, so if that tree lacks them the
-# kernel build fails naming the missing file instead of shipping touch
-# without firmware.
-CONFIG_EXTRA_FIRMWARE="axs_4_96_default_firmware_easyquick.bin axs_4_96_default_firmware_lectron.bin axs_4_96_default_firmware_ykl_new.bin axs_4_96_default_firmware_lianchuang_new.bin"
-CONFIG_EXTRA_FIRMWARE_DIR="drivers/vendor/common/firmware"
-
+# Touch is off (2026-12-21: no speaker/mic/voice/touch/vibra/LED on this hotspot);
+# the axs firmware must not be embedded either.
+# CONFIG_EXTRA_FIRMWARE is not set
 # LCD switches + SAR parameter (values from device.config; SAR_PARA
 # must stay "default", not an F50 SAR table such as "anthurium").
 CONFIG_ZTE_LCD_COMMON_FUNCTION=y
@@ -243,3 +234,11 @@ CONFIG_SECURITY_PATH=y
 CONFIG_CRYPTO_DH=y
 CONFIG_CRYPTO_MD4=m
 CONFIG_CRC_ITU_T=y
+
+# --- killed 2026-12-21: vibrator and status LED (device.config baseline has them =m)
+# CONFIG_INPUT_SC27XX_VIBRA is not set
+# CONFIG_LEDS_SC27XX_BLTC is not set
+
+# USB-Ethernet adapters killed 2026-12-21 (asix/ax88179, device.config has them =m)
+# CONFIG_USB_NET_AX8817X is not set
+# CONFIG_USB_NET_AX88179_178A is not set
