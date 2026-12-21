@@ -1,5 +1,5 @@
 (async () => {
-        // 畅行60高级重启: 功能列表里加「高级重启」按钮, 点击弹出两个按钮。需开启高级功能。
+        // 畅行60高级关机: 功能列表里加「高级关机」按钮, 点击弹出重启/彻底关机选项。需开启高级功能。
         // 回OpenWrt: 必须先 changxing60-next-boot linux 恢复默认并武装 slot B, 再重启。
         //   只 reboot 不行: 从安卓试启动进来时 default-boot 仍是 android, init 会恢复 slot A。
         // 回Android: changxing60-next-boot android 切下次启动, 成功才重启, 失败不重启。
@@ -13,10 +13,10 @@
             if (!box) await new Promise((r) => setTimeout(r, 200));
         }
         if (!box || document.getElementById("cx60reboot_btn")) return;
-        box.insertAdjacentHTML("beforeend", `<button id="cx60reboot_btn" class="btn">高级重启</button>`);
+        box.insertAdjacentHTML("beforeend", `<button id="cx60reboot_btn" class="btn">高级关机</button>`);
         document.body.insertAdjacentHTML("beforeend", `
 <div class="modal" id="cx60RebootModal" style="display: none">
-    <div class="title">高级重启</div>
+    <div class="title">高级关机</div>
     <div class="content" style="padding: 15px; width: 66vw; max-width: 400px;">
         <div style="color:#bd93f9;margin:4px 2px 12px;font-size:13px;">重启期间热点断开约1分钟。回 Android 后, 在安卓 Magisk 模块页拨关「畅行60 重启进 OpenWrt」切回。</div>
         <div style="display:flex;gap:10px;margin:0 2px 6px;">
@@ -73,14 +73,14 @@
         // changxing60-off 先关协议栈/WiFi/蓝牙再断电。后台延迟执行让提示先显示。
         getElement("cx60reboot_off").onclick = async () => {
             if (!confirm("确定彻底关机? 热点将断开, 需按电源键开机。")) return;
-            getElement("cx60reboot_off").disabled = true;
-            set("cx60reboot_status", "正在关基带/WiFi/蓝牙后关机, 请拔掉充电线...");
+            ["cx60reboot_openwrt","cx60reboot_android","cx60reboot_off"].forEach((id)=>{getElement(id).disabled=true;});
+            set("cx60reboot_status", "请拔掉充电线: 检测到VBUS离线后自动彻底关机(最长等3分钟)...");
             try {
                 await runShellWithRoot("(sleep 1; /opt/changxing60/bin/changxing60-off) >/dev/null 2>&1 & echo ok");
                 createToast("正在彻底关机");
             } catch (e) {
                 set("cx60reboot_status", "出错, 未关机: " + (e && e.message ? e.message : e));
-                getElement("cx60reboot_off").disabled = false;
+                ["cx60reboot_openwrt","cx60reboot_android","cx60reboot_off"].forEach((id)=>{getElement(id).disabled=false;});
             }
         };
     })();
