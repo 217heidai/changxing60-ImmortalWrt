@@ -150,7 +150,7 @@ part_update_pending() {
     done
     if [ "$KIND" = part ]; then
         rm -f "$new/etc/e5/sd-root" "$new/etc/e5/sd-trial"
-        printf 'e5root /dev/%s\n' "$disk" > "$new/etc/e5/part-root"
+        printf 'e5root\n' > "$new/etc/e5/part-root"
         touch "$new/etc/e5/part-autoboot"
         echo 1 > "$new/etc/e5/part-trial"
     else
@@ -161,7 +161,7 @@ part_update_pending() {
     fi
     [ -x "$new/sbin/init" ] && [ -s "$new/lib/firmware/wcnmodem.bin" ] &&
         [ "$PROFILE" = "$(cat "$new/etc/e5/device-profile")" ] || { part_fail 'restored system verification'; return 1; }
-    (cd "$new" && find etc lib/firmware opt/e5 -type f -exec sha256sum '{}' ';') > "$ram/restored.sha256" || {
+    (cd "$new" && for d in etc lib/firmware opt/e5; do [ ! -d "$d" ] || find "$d" -type f -exec sha256sum '{}' ';'; done) > "$ram/restored.sha256" || {
         part_fail 'restored file manifest'; return 1;
     }
     sync

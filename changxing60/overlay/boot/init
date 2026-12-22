@@ -403,7 +403,7 @@ EOS
 # the anchored internal disk only; part_update_pending verifies the request
 # (device identity, geometry, hashes) before overwriting anything, and parks
 # via part_fail on any mismatch. No request -> returns 0 at once.
-if [ -n "$rootdisk" ]; then
+if [ -n "$rootdisk" ] && [ "$(boot_arg e5.part_update 2>/dev/null)" = 1 ]; then
     node=$(e5_storage_part e5root "$rootdisk" 2>/dev/null) && [ -b "/dev/$node" ] && {
         mkdir -p /tmp/part-update-probe
         if mount -t ext4 -o ro,noload "/dev/$node" /tmp/part-update-probe 2>/dev/null; then

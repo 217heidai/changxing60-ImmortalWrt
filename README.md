@@ -21,6 +21,9 @@ build runs. Following mu300 upstream is a version bump, not a merge.
   using the existing `changxing60` profile (`adapter=e5`, `profile=changxing60`,
   `kernel=e5-boot-v2`, `layout=e5root-ext4`). Management at `192.168.9.1`,
   default `root` / `root` (change the password after first login).
+  Menu-6 offline update keeps settings but has **no rollback**: power loss
+  while the rootfs is being replaced destroys the old root; recovery is a
+  menu-3 reinstall. Keep the device plugged in during an update.
 
 ## Build locally
 

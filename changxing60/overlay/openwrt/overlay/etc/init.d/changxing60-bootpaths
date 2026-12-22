@@ -58,6 +58,13 @@ if [ -d /run/changxing60 ]; then
 		[ ! -e "/run/changxing60/$f" ] || cp "/run/changxing60/$f" "/run/e5linux/$f"
 	done
 	rootdev=$(awk '$2=="/" {print $1}' /proc/mounts | tail -1)
+	rootdev=$(readlink -f "$rootdev" 2>/dev/null)
+	if [ ! -b "$rootdev" ] || ! grep -qx PARTNAME=e5root "/sys/class/block/${rootdev##*/}/uevent" 2>/dev/null; then
+		rootdev=
+		for ue in /sys/class/block/*/uevent; do
+			grep -qx PARTNAME=e5root "$ue" 2>/dev/null && rootdev=/dev/$(basename "$(dirname "$ue")") && break
+		done
+	fi
 	[ -b "$rootdev" ] && echo "$rootdev" > /run/e5linux/part-root-dev
 fi
 }

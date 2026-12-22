@@ -57,14 +57,15 @@ mount --bind / "$view"
 cd "$view"
 firmware=
 for name in lib/firmware/wcnmodem.bin lib/firmware/gnssmodem.bin lib/firmware/wifi_board_config*.ini \
-    lib/firmware/bt_configure_pskey.ini lib/firmware/bt_configure_rf.ini \
-    opt/changxing60/android; do
+    lib/firmware/bt_configure_pskey.ini lib/firmware/bt_configure_rf.ini; do
+    # opt/changxing60/android (52MiB vendor subset) is baked into every image;
+    # preserving it would only bloat the RAM payload.
     [ ! -e "$name" ] || firmware="$firmware $name"
 done
 [ -s lib/firmware/wcnmodem.bin ] && [ -x opt/changxing60/android/vendor/bin/modem_control ]
 tar -cf /.e5-update/firmware.tar $firmware
 settings=
-for name in etc/config etc/shadow etc/passwd etc/group etc/dropbear etc/e5 etc/e5linux \
+for name in etc/config etc/shadow etc/passwd etc/group etc/dropbear \
     etc/uhttpd.crt etc/uhttpd.key etc/bluetooth; do
     [ ! -e "$name" ] || settings="$settings $name"
 done

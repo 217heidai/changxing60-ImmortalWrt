@@ -13,12 +13,12 @@ boot_arg_value() {
 
 boot_arg() {
     local key=$1 value rc
-    case "$key" in e5.part_prepare|e5.root) ;; *) return 2 ;; esac
+    case "$key" in e5.part_prepare|e5.root|e5.part_update) ;; *) return 2 ;; esac
     # A verified installer-generated initramfs carries its own request. Some
     # bootloaders discard the boot header command line entirely. Never source
     # this file; it contains exactly one literal, allowlisted argument.
     if [ -e /etc/e5/boot-request ]; then
-        awk 'NF != 1 || $1 !~ /^e5[.](part_prepare|root)=[A-Za-z0-9:_-]+$/ {bad=1}
+        awk 'NF != 1 || $1 !~ /^e5[.](part_prepare|root|part_update)=[A-Za-z0-9:_-]+$/ {bad=1}
              END {exit(bad || NR != 1)}' /etc/e5/boot-request || return 2
         boot_arg_value "$key" < /etc/e5/boot-request
         return $?
