@@ -6,8 +6,10 @@
  * execs this: raw DRM dumb buffer like changxing60-screen, 8x16 font scaled
  * up, redrawn twice a second so the dots/spinner/bar visibly move. It only
  * reads /run/part-status; any failure exits quietly and the update proceeds
- * blind exactly as before. It never exits on its own: on success the update
- * reboots, on failure the FAILED frame stays up for the rescue console.
+ * blind exactly as before. On success the update reboots under it. On
+ * failure the FAILED frame is held ~30 s so it is seen, then the painter
+ * exits and releases DRM master instead of covering the panel (and any
+ * fbcon/rescue text) forever; the rescue console itself is on USB.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -198,6 +200,7 @@ int main(void)
 	if (big > 8) big = 8;
 	int small = big > 4 ? 3 : 2;
 	time_t start = time(NULL);
+	time_t failed_since = 0;
 
 	for (unsigned tick = 0;; tick++) {
 		char status[160] = "";
@@ -208,6 +211,8 @@ int main(void)
 			status[strcspn(status, "\n")] = 0;
 		}
 		int failed = strncmp(status, "FAILED", 6) == 0;
+		if (failed && !failed_since)
+			failed_since = time(NULL);
 		int stage = 0;
 		if (status[0] >= '1' && status[0] <= '5' && status[1] == '/')
 			stage = status[0] - '0';
@@ -227,7 +232,8 @@ int main(void)
 			snprintf(title, sizeof title, "Updating%.*s", (int)(tick % 4), "...");
 		draw_centered(y, big, failed ? BAD : TEXT, title);
 		y += 16 * big + 16;
-		draw_centered(y, small, DIM, "do not power off");
+		draw_centered(y, small, DIM,
+			      failed ? "rescue console on USB" : "do not power off");
 		y += 16 * small + 24;
 
 		/* spinner: 8 blocks in a ring, the lit one walks around */
@@ -266,6 +272,12 @@ int main(void)
 		snprintf(line, sizeof line, "elapsed %lds", (long)(time(NULL) - start));
 		draw_centered(y, small, DIM, line);
 
+		/* FAILED held long enough to read, then yield the panel:
+		 * exiting closes the DRM fd and drops master. */
+		if (failed && time(NULL) - failed_since >= 30) {
+			fprintf(stderr, "part-screen: FAILED shown 30s, releasing panel\n");
+			return 0;
+		}
 		usleep(500000);
 	}
 }

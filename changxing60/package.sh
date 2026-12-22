@@ -779,27 +779,41 @@ fi
 # (same vermagic-gated modules the rootfs ships) + the part-screen painter
 # compiled like logdw. Missing pieces only lose the panel page, never the
 # package: the update then runs blind as before.
-DISPLAY_ARGS=""
+# Pin the one vendor module directory the vermagic gate above proved
+# (release token of $VMAGIC): a lib/modules/* glob with a second kernel
+# directory present copies both sets into one dir, last writer wins, and
+# the panel set can silently be the wrong kernel's.
+KREL=${VMAGIC#vermagic=}; KREL=${KREL%% *}
+DISPLAY_MODDIR="$ROOT/lib/modules/$KREL"
+DISPLAY_OK=
 for ko in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd sprd-drm; do
-    set -- "$ROOT"/lib/modules/*/"$ko.ko"
-    [ -f "$1" ] || break
+    [ -f "$DISPLAY_MODDIR/$ko.ko" ] || break
+    [ "$ko" = sprd-drm ] && DISPLAY_OK=1
 done
-if [ -f "$1" ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 &&
-   [ -s "$MU300_TREE/boot/part-screen.c" ]; then
-    mkdir -p "$WORK/display-modules"
-    for ko in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd sprd-drm; do
-        cp "$ROOT"/lib/modules/*/"$ko.ko" "$WORK/display-modules/"
-    done
-    aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$WORK/part-screen" \
-        "$MU300_TREE/boot/part-screen.c"
-    chmod 755 "$WORK/part-screen"
-    check_arm64 "$WORK/part-screen"; check_static "$WORK/part-screen"
-    DISPLAY_ARGS="--display-modules $WORK/display-modules --part-screen $WORK/part-screen"
+# Compile/check failures degrade to the blind update too, never abort the
+# package (set -eu): the check_* helpers die(), so run them in a subshell
+# whose exit only fails this if. cp/mkdir failures land here as well.
+if [ -n "$DISPLAY_OK" ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 &&
+   [ -s "$MU300_TREE/boot/part-screen.c" ] &&
+   mkdir -p "$WORK/display-modules" &&
+   cp "$DISPLAY_MODDIR/unisoc-iommu.ko" "$DISPLAY_MODDIR/zte_lcdbl_vsp_vsn.ko" \
+      "$DISPLAY_MODDIR/sprd-vpu-pd.ko" "$DISPLAY_MODDIR/pwm-sprd.ko" \
+      "$DISPLAY_MODDIR/sprd-drm.ko" "$WORK/display-modules/" &&
+   aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$WORK/part-screen" \
+       "$MU300_TREE/boot/part-screen.c" &&
+   chmod 755 "$WORK/part-screen" &&
+   ( check_arm64 "$WORK/part-screen"; check_static "$WORK/part-screen" ); then
     echo "$PROG: offline-update panel page embedded"
 else
+    DISPLAY_OK=
     echo "$PROG: WARNING no display module set/painter; offline update will run blind" >&2
 fi
-python3 "$BOOT_BUILD" $DISPLAY_ARGS \
+# Quoted positional args, not an unquoted $DISPLAY_ARGS string: a $WORK
+# path with spaces must not split into bogus build-boot-image arguments.
+set --
+[ -z "$DISPLAY_OK" ] || set -- --display-modules "$WORK/display-modules" \
+    --part-screen "$WORK/part-screen"
+python3 "$BOOT_BUILD" "$@" \
     --stock-boot "$DUMPS/boot_a.img" --misc-head "$DUMPS/misc-head.bin" \
     --kernel "$KERNEL" --modules "$MODULES" \
     --module-order "$MU300_TREE/boot/module-order.txt" \
