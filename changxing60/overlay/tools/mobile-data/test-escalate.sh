@@ -66,6 +66,8 @@ probe_ok() { [ "$PROBE_OK" = 1 ]; }
 at_state() { return "$AT_STATE"; }          # 0 = answered, 1 = silence, 2 = must not be asked
 AT_REG=1
 at_registered() { [ "$AT_REG" = 1 ]; }
+AT_SIG=1
+at_signal_ok() { [ "$AT_SIG" = 1 ]; }
 ps()       { echo " 1234 root /vendor/bin/modem_control"; }
 sleep()    { :; }                            # cp_reset's 90 s wait must not slow the test down
 
@@ -76,7 +78,7 @@ ok()   { pass=$((pass+1)); printf '  PASS  %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; }
 want() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi; }
 
-reset() { rm -f "$CPLOG" "$REBOOTLOG" "$SELFHEAL" "$CP_MARK" "$REBOOT_MARK" "$CP_RESET_STAMP"; CP_EXIT=0; LINK_UP=1; PROBE_OK=1; AT_STATE=1; AT_REG=1; CHANGXING60_CP_RESET=1; unset CHANGXING60_CP_RESET_MIN_INTERVAL; CP_STATE=$CP_STATE_PATH; printf 'run_state: 1, remote_flag: 0\n' > "$CP_STATE_PATH"; }
+reset() { rm -f "$CPLOG" "$REBOOTLOG" "$SELFHEAL" "$CP_MARK" "$REBOOT_MARK" "$CP_RESET_STAMP"; CP_EXIT=0; LINK_UP=1; PROBE_OK=1; AT_STATE=1; AT_REG=1; AT_SIG=1; CHANGXING60_CP_RESET=1; unset CHANGXING60_CP_RESET_MIN_INTERVAL; CP_STATE=$CP_STATE_PATH; printf 'run_state: 1, remote_flag: 0\n' > "$CP_STATE_PATH"; }
 cps_called()   { [ -s "$CPLOG" ]; }
 rebooted()     { [ -s "$REBOOTLOG" ]; }
 noted()        { grep -c -- "$1" "$SELFHEAL" 2>/dev/null || true; }
@@ -206,13 +208,13 @@ want "CP reset disabled + AT silent -> reboot (old behaviour)" "$(rebooted && ec
 #    was refused must never look like one that was never attempted.
 reset
 ( CP_TOOL=$T/does-not-exist; cp_reset ) >/dev/null 2>&1
-want "missing CP tool -> refuse" "$?" "1"
+want "missing CP tool -> refuse" "$?" "2"
 want "missing CP tool -> the refusal is on the ext4" \
     "$(noted 'cp-reset refused: .* is not executable')" "1"
 reset
 ps() { echo " 1 root [kthreadd]"; }
 ( cp_reset ) >/dev/null 2>&1
-want "modem_control absent -> refuse" "$?" "1"
+want "modem_control absent -> refuse" "$?" "2"
 want "modem_control absent -> the refusal is on the ext4" \
     "$(noted 'cp-reset refused: modem_control is not running')" "1"
 ps() { echo " 1234 root /vendor/bin/modem_control"; }
@@ -299,6 +301,14 @@ want "no address (not the wedge signature) -> no CP restart" "$(cps_called && ec
 reset; CHANGXING60_CP_RESET=0
 wedge_cp_reset 1 >/dev/null 2>&1
 want "CP reset disabled -> no wedge CP restart" "$(cps_called && echo yes || echo no)" "no"
+reset; AT_SIG=0
+wedge_cp_reset 1 >/dev/null 2>&1
+want "weak CSQ -> no wedge CP restart" "$(cps_called && echo yes || echo no)" "no"
+reset; CP_TOOL=$T/no-such-tool
+wedge_cp_reset 1 >/dev/null 2>&1
+want "cp_reset refused -> stamp cleared" "$([ -e "$CP_RESET_STAMP" ] && echo yes || echo no)" "no"
+want "cp_reset refused -> CP_MARK cleared" "$([ -e "$CP_MARK" ] && echo yes || echo no)" "no"
+CP_TOOL=$T/modem-ioctl
 
 echo
 echo "== $pass passed, $fail failed"
