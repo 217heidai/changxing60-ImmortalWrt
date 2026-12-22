@@ -1012,6 +1012,7 @@ done
 ln -sf ../init.d/changxing60-shutdown $R/etc/rc.d/K01changxing60-shutdown
 [ "$(readlink $R/etc/rc.d/K01changxing60-shutdown)" = "../init.d/changxing60-shutdown" ] || { echo "build-rootfs: K01 shutdown hook link missing" >&2; exit 1; }
 grep -q "AT+SFUN=5" $R/opt/changxing60/bin/changxing60-off || { echo "build-rootfs: changxing60-off missing or lost CP shutdown" >&2; exit 1; }
+for k in "modem-ioctl stop" "shutting_down" "wakealarm"; do grep -q "$k" $R/opt/changxing60/bin/changxing60-off || { echo "build-rootfs: changxing60-off lost $k" >&2; exit 1; }; done
 grep -q "changxing60-off hook" $R/etc/init.d/changxing60-shutdown || { echo "build-rootfs: shutdown hook does not call changxing60-off" >&2; exit 1; }
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device.
 # Never the vendor release: on a 6.x vendor kernel the glob would delete

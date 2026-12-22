@@ -2,10 +2,13 @@
 # True power-off: plain `poweroff` only cuts the AP rail via the PMIC; the
 # modem CP / WCN can stay powered and drain ~10% overnight (measured
 # 2026-12-21: ramoops gone = AP/DDR off, yet 25-38 mA average drain).
-# Android's RIL shuts the protocol stack down before power-off; nobody did
-# that here. So: stop everything that can re-enable a radio, shut the CP
-# stack down the vendor way (AT+SFUN=5), drop WiFi/BT, blank panel/LEDs,
-# clear a stuck OTG boost, then let the PMIC cut power.
+# Android shutdown does the whole sequence: RIL stack down, WiFi/BT/GNSS
+# off, CP/WCN subsystems stopped via their loaders, vendor daemons
+# stopped, RTC alarm cleared, panel blanked, then PMIC cuts power.
+# SFUN=5 alone was measured insufficient 2026-12-22 (>=7% overnight,
+# CP run_state still 1, WCN rails vddwcn/vddwifipa/vddsim2 still on).
+# This mirrors the full sequence in userspace; every step logs its
+# readback and failure never blocks poweroff.
 #   changxing60-off        VBUS interlock + all-off + poweroff (UFI button)
 #   changxing60-off hook   all-off only (init.d stop() during shutdown;
 #                          procd is already powering off, do not recurse,
@@ -79,6 +82,38 @@ for s in changxing60-bluetooth bluetoothd; do
 done
 rfkill block wlan >/dev/null 2>&1
 rfkill block bluetooth >/dev/null 2>&1
+
+# Sensor hub + GNSS: stop sampling / power node if present (absent on
+# this board 2026-12-22, kept for the vendor sequence shape).
+[ -w /sys/class/sprd_sensorhub/sensor_hub/iio/buffer/enable ] && \
+  echo 0 >/sys/class/sprd_sensorhub/sensor_hub/iio/buffer/enable 2>/dev/null
+[ -w /sys/class/misc/gnss_common_ctl/gnss_power_enable ] && \
+  echo 0 >/sys/class/misc/gnss_common_ctl/gnss_power_enable 2>/dev/null
+
+# CP subsystem stop: modem loader power-down (modem_run(0)), the step
+# Android's kernel shutdown callbacks do and SFUN=5 does not.
+echo "cp run_state before=$(sed -n 's/^run_state: \([0-9]*\).*/\1/p' /sys/kernel/debug/modem/modem 2>/dev/null)" >>"$LOG"
+[ -x /opt/changxing60/bin/modem-ioctl ] && /opt/changxing60/bin/modem-ioctl stop >>"$LOG" 2>&1
+sleep 1
+echo "cp run_state after=$(sed -n 's/^run_state: \([0-9]*\).*/\1/p' /sys/kernel/debug/modem/modem 2>/dev/null)" >>"$LOG"
+
+# WCN subsystem shutdown node (Marlin3 wcn_bsp), then read back.
+[ -w /sys/devices/virtual/misc/wcn/devices/shutting_down ] && \
+  echo 1 >/sys/devices/virtual/misc/wcn/devices/shutting_down 2>/dev/null
+echo "wcn shutting_down=$(cat /sys/devices/virtual/misc/wcn/devices/shutting_down 2>/dev/null)" >>"$LOG"
+
+# Vendor daemons last, after CP stop, so modem_control cannot restart
+# the CP behind us; modemd first (it answers CP resets), then vendor
+# (modem_control/cp_diskserver/refnotify). PM watchdog cut at this
+# point is harmless: poweroff is seconds away.
+for s in changxing60-modemd changxing60-vendor; do
+  [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" stop >/dev/null 2>&1
+done
+killall modem_control cp_diskserver refnotify 2>/dev/null
+
+# RTC: clear any wake alarm so nothing wakes the PMIC overnight.
+[ -w /sys/class/rtc/rtc0/wakealarm ] && echo 0 >/sys/class/rtc/rtc0/wakealarm 2>/dev/null
+echo "rtc wakealarm=$(cat /sys/class/rtc/rtc0/wakealarm 2>/dev/null)" >>"$LOG"
 
 # Panel/LEDs: blank only, never touch the persisted brightness setting.
 for f in /sys/class/backlight/*/brightness /sys/class/leds/*/brightness; do
