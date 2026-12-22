@@ -105,6 +105,8 @@ def main():
     ap.add_argument('--openwrt-tarball', type=Path, help='OpenWrt rootfs tarball; path C ships it as /openwrt.tar.gz in the ramdisk (extract + switch_root)')
     ap.add_argument('--rootfs-tree', type=Path, help='extracted OpenWrt rootfs; ucode set for the part-prepare GPT tool is taken from it')
     ap.add_argument('--ufs-helper', type=Path, help='static e5-ufs-id binary; embedded at usr/libexec/e5-ufs-id for UFS identity')
+    ap.add_argument('--display-modules', type=Path, help='dir with the display .ko set (sprd-drm etc.); embedded for the offline-update panel page')
+    ap.add_argument('--part-screen', type=Path, help='static part-screen binary; embedded at bin/part-screen')
     ap.add_argument('--out', required=True, type=Path)
     a = ap.parse_args()
 
@@ -129,6 +131,18 @@ def main():
                  'part-update.sh', 'nv-preserve.sh', 'nv-persistence.py'):
         files['etc/' + name] = ((HERE / name).read_bytes(), stat.S_IFREG | 0o644)
     files['usr/share/e5-gpt'] = ((HERE / 'e5-gpt').read_bytes(), stat.S_IFREG | 0o755)
+    # Offline-update panel page: display modules + painter, loaded only on
+    # the part-update path (part-screen.sh). trusty-ipc is already in the
+    # boot module set, so it is not duplicated here.
+    if a.display_modules and a.part_screen:
+        for name in ('unisoc-iommu.ko', 'zte_lcdbl_vsp_vsn.ko', 'sprd-vpu-pd.ko',
+                     'pwm-sprd.ko', 'sprd-drm.ko'):
+            ko = a.display_modules / name
+            if not ko.is_file() or ko.stat().st_size == 0:
+                sys.exit(f'display module missing/empty: {ko}')
+            files['linux-modules/' + name] = (ko.read_bytes(), stat.S_IFREG | 0o644)
+        files['bin/part-screen'] = (a.part_screen.read_bytes(), stat.S_IFREG | 0o755)
+        files['bin/part-screen.sh'] = ((HERE / 'part-screen.sh').read_bytes(), stat.S_IFREG | 0o755)
     if a.ufs_helper:
         files['usr/libexec/e5-ufs-id'] = (a.ufs_helper.read_bytes(), stat.S_IFREG | 0o755)
     if a.rootfs_tree:

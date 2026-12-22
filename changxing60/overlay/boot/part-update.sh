@@ -19,6 +19,9 @@ part_update_pending() {
     [ -f "$mp/.e5-update/request" ] || { umount "$mp"; return 0; }
     . /etc/part-progress.sh
     part_progress_start
+    # Animated panel page (best-effort): without it the bootloader logo
+    # sits there for minutes and the update looks hung.
+    [ ! -x /bin/part-screen.sh ] || /bin/part-screen.sh >/run/part-screen.log 2>&1 &
     echo '1/5 checking offline update' > /run/part-status
     node=${dev##*/}; disk=$(e5_storage_root_disk "$node") || return 1
     for kv in $(cat "$mp/.e5-update/request"); do

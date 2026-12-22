@@ -775,7 +775,31 @@ if [ ! -f "$ROOT/usr/bin/flock" ] && [ -f "$ROOT/usr/bin/util-linux-flock" ]; th
 fi
 
 # --- boot.img (5.4 kernel + modules + ramdisk) ---
-python3 "$BOOT_BUILD" \
+# Offline-update panel page: display .ko set from the extracted rootfs
+# (same vermagic-gated modules the rootfs ships) + the part-screen painter
+# compiled like logdw. Missing pieces only lose the panel page, never the
+# package: the update then runs blind as before.
+DISPLAY_ARGS=""
+for ko in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd sprd-drm; do
+    set -- "$ROOT"/lib/modules/*/"$ko.ko"
+    [ -f "$1" ] || break
+done
+if [ -f "$1" ] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 &&
+   [ -s "$MU300_TREE/boot/part-screen.c" ]; then
+    mkdir -p "$WORK/display-modules"
+    for ko in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd sprd-drm; do
+        cp "$ROOT"/lib/modules/*/"$ko.ko" "$WORK/display-modules/"
+    done
+    aarch64-linux-gnu-gcc -static -Os -s -Wall -o "$WORK/part-screen" \
+        "$MU300_TREE/boot/part-screen.c"
+    chmod 755 "$WORK/part-screen"
+    check_arm64 "$WORK/part-screen"; check_static "$WORK/part-screen"
+    DISPLAY_ARGS="--display-modules $WORK/display-modules --part-screen $WORK/part-screen"
+    echo "$PROG: offline-update panel page embedded"
+else
+    echo "$PROG: WARNING no display module set/painter; offline update will run blind" >&2
+fi
+python3 "$BOOT_BUILD" $DISPLAY_ARGS \
     --stock-boot "$DUMPS/boot_a.img" --misc-head "$DUMPS/misc-head.bin" \
     --kernel "$KERNEL" --modules "$MODULES" \
     --module-order "$MU300_TREE/boot/module-order.txt" \
