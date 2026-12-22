@@ -18,9 +18,21 @@
 # lands in LK charger mode instead of off -- charging icon, AP alive,
 # CP never starts on the next boot (mode=charger, AT dead; 2026-12-21).
 # Verified on device 2026-12-21 as the v2 UFI plugin: VBUS-offline
-# confirmed, true off, power-key boot mode=normal/Pbint. Overnight
-# drain retest still pending.
+# confirmed, true off, power-key boot mode=normal/Pbint. Full Android
+# sequence (CP/WCN subsystem stop) added 2026-12-22 after SFUN-only
+# drained >=7% overnight; overnight retest pending on that build.
+export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 LOG=/root/cx60-off-all.log
+# Re-entry/reboot markers: manual mode sets done before poweroff so the
+# procd hook does not run all-off a second time; reboot entry points
+# (UFI/screen) set rebooting so the hook skips all-off on reboot
+# (procd stop() cannot tell poweroff from reboot).
+if [ "$1" = hook ]; then
+  [ -e /tmp/cx60-off-done ] && exit 0
+  [ -e /tmp/cx60-rebooting ] && exit 0
+fi
+# Keep last ~200 lines so the log cannot grow without bound.
+[ -f "$LOG" ] && tail -n 200 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 {
   echo "== shutdown $(date '+%F %T') mode=${1:-off} =="
   printf 'battery_cap=%s battery_uV=%s current_uA=%s fgu_permille=%s ocv_uV=%s\n' \
@@ -30,6 +42,18 @@ LOG=/root/cx60-off-all.log
     "$(cat /sys/class/power_supply/sc27xx-fgu/capacity 2>/dev/null)" \
     "$(cat /sys/class/power_supply/sc27xx-fgu/voltage_ocv 2>/dev/null)"
 } >>"$LOG" 2>/dev/null
+
+# Undo all-off after a late abort: CP/WCN/vendor/services back up so the
+# box stays a working hotspot instead of network-dead until reboot.
+restore() {
+  echo "$(date '+%F %T') ABORT restore: restarting CP/WCN/services" >>"$LOG"
+  [ -x /opt/changxing60/bin/modem-ioctl ] && timeout 5 /opt/changxing60/bin/modem-ioctl start >>"$LOG" 2>&1
+  rfkill unblock wlan >/dev/null 2>&1; rfkill unblock bluetooth >/dev/null 2>&1
+  wifi up >/dev/null 2>&1
+  for s in changxing60-vendor changxing60-modemd changxing60-smsd mobile-data changxing60-watch; do
+    [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" start >/dev/null 2>&1
+  done
+}
 
 vbus_online() {
   for f in /sys/class/power_supply/usb/online /sys/class/power_supply/ac/online /sys/class/power_supply/bq2560x_charger/online; do
@@ -87,19 +111,20 @@ rfkill block bluetooth >/dev/null 2>&1
 # this board 2026-12-22, kept for the vendor sequence shape).
 [ -w /sys/class/sprd_sensorhub/sensor_hub/iio/buffer/enable ] && \
   echo 0 >/sys/class/sprd_sensorhub/sensor_hub/iio/buffer/enable 2>/dev/null
+echo "sensorhub enable=$(cat /sys/class/sprd_sensorhub/sensor_hub/iio/buffer/enable 2>/dev/null)" >>"$LOG"
 [ -w /sys/class/misc/gnss_common_ctl/gnss_power_enable ] && \
   echo 0 >/sys/class/misc/gnss_common_ctl/gnss_power_enable 2>/dev/null
 
 # CP subsystem stop: modem loader power-down (modem_run(0)), the step
 # Android's kernel shutdown callbacks do and SFUN=5 does not.
 echo "cp run_state before=$(sed -n 's/^run_state: \([0-9]*\).*/\1/p' /sys/kernel/debug/modem/modem 2>/dev/null)" >>"$LOG"
-[ -x /opt/changxing60/bin/modem-ioctl ] && /opt/changxing60/bin/modem-ioctl stop >>"$LOG" 2>&1
+[ -x /opt/changxing60/bin/modem-ioctl ] && timeout 5 /opt/changxing60/bin/modem-ioctl stop >>"$LOG" 2>&1
 sleep 1
 echo "cp run_state after=$(sed -n 's/^run_state: \([0-9]*\).*/\1/p' /sys/kernel/debug/modem/modem 2>/dev/null)" >>"$LOG"
 
 # WCN subsystem shutdown node (Marlin3 wcn_bsp), then read back.
 [ -w /sys/devices/virtual/misc/wcn/devices/shutting_down ] && \
-  echo 1 >/sys/devices/virtual/misc/wcn/devices/shutting_down 2>/dev/null
+  timeout 5 sh -c 'echo 1 >/sys/devices/virtual/misc/wcn/devices/shutting_down' 2>/dev/null
 echo "wcn shutting_down=$(cat /sys/devices/virtual/misc/wcn/devices/shutting_down 2>/dev/null)" >>"$LOG"
 
 # Vendor daemons last, after CP stop, so modem_control cannot restart
@@ -110,6 +135,7 @@ for s in changxing60-modemd changxing60-vendor; do
   [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" stop >/dev/null 2>&1
 done
 killall modem_control cp_diskserver refnotify 2>/dev/null
+sleep 1
 
 # RTC: clear any wake alarm so nothing wakes the PMIC overnight.
 [ -w /sys/class/rtc/rtc0/wakealarm ] && echo 0 >/sys/class/rtc/rtc0/wakealarm 2>/dev/null
@@ -147,16 +173,17 @@ if [ "$1" != hook ]; then
     case $v in 0x[0-9a-f][0-9a-f])
       if [ $((v & 0x20)) -ne 0 ]; then
         echo "$(date '+%F %T') ABORT OTG bit stuck Reg01=$v, not powering off" >>"$LOG"
-        exit 1
+        restore; exit 1
       fi ;;
     esac
   fi
   if vbus_online; then
     echo "$(date '+%F %T') ABORT VBUS reappeared after all-off, not powering off" >>"$LOG"
-    exit 1
+    restore; exit 1
   fi
 fi
 sync
+touch /tmp/cx60-off-done
 [ "$1" = hook ] && exit 0
 echo "changxing60-off: VBUS offline + subsystems off, powering off now"
 poweroff

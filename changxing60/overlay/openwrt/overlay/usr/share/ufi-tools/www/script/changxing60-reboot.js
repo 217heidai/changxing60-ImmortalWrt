@@ -58,7 +58,7 @@
             set("cx60reboot_status", "正在重启回" + name + "...");
             // 延迟1秒后台重启, 让shell先返回、提示先显示; 切槽失败则不重启。
             const boot = target === "android" ? "android" : "linux";
-            const cmd = "if /opt/changxing60/bin/changxing60-next-boot " + boot + "; then sync; (sleep 1; reboot) >/dev/null 2>&1 & echo ok; else echo fail; fi";
+            const cmd = "if /opt/changxing60/bin/changxing60-next-boot " + boot + "; then sync; (sleep 1; touch /tmp/cx60-rebooting; reboot) >/dev/null 2>&1 & echo ok; else echo fail; fi";
             try {
                 const res = await runShellWithRoot(cmd);
                 const out = res && res.content ? res.content : "";

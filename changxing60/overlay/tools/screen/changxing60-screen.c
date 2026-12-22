@@ -735,9 +735,9 @@ static void menu_exec(void)
 		" /opt/changxing60/bin/changxing60-off;"
 		" elif [ -x /root/cx60-off-all ]; then /root/cx60-off-all; fi",
 		"sleep 1; if /opt/changxing60/bin/changxing60-next-boot linux;"
-		" then sync; reboot; fi",
+		" then touch /tmp/cx60-rebooting; sync; reboot; fi",
 		"sleep 1; if /opt/changxing60/bin/changxing60-next-boot android;"
-		" then sync; reboot; fi",
+		" then touch /tmp/cx60-rebooting; sync; reboot; fi",
 	};
 	fprintf(stderr, "changxing60-screen: power menu: %s\n", menu_items[menu_sel]);
 	if (menu_sel == 3) { menu_on = 0; menu_busy = 0; return; }  /* Cancel: just close */
