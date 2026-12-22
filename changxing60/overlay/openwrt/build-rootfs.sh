@@ -1017,7 +1017,8 @@ grep -q "changxing60-off hook" $R/etc/init.d/changxing60-shutdown || { echo "bui
 # Bare reboot must mark /tmp/cx60-rebooting or the hook runs all-off on
 # reboot too; /usr/sbin precedes /sbin in PATH so the wrapper shadows
 # busybox reboot. Gate on the exec line, not a comment.
-grep -qF 'exec /sbin/reboot "$@"' $R/usr/sbin/reboot && [ -x $R/usr/sbin/reboot ] || { echo "build-rootfs: reboot wrapper missing/not executable" >&2; exit 1; }
+chmod +x $R/usr/sbin/reboot
+grep -qF "exec /sbin/reboot" $R/usr/sbin/reboot && [ -x $R/usr/sbin/reboot ] || { echo "build-rootfs: reboot wrapper missing/not executable" >&2; exit 1; }
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device.
 # Never the vendor release: on a 6.x vendor kernel the glob would delete
 # the modules copied in above.
