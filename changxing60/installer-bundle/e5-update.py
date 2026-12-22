@@ -276,7 +276,8 @@ def main():
             nv_backup = save_nv_backup(client, stage, source_profile, compress=layout in ('part', 'sd'))
             nv_policy = json.loads((nv_backup.parent/'backup.json').read_text())['policy'] if nv_backup else 'preserve'
             command = ('umask 077; mkdir -p /run/e5-upgrade; '
-                '[ ! -L /run/e5-upgrade ] && [ "$(stat -c %u:%a /run/e5-upgrade)" = 0:700 ]; '
+                # OpenWrt rootfs has no stat(1); ls -ldn gives owner + mode.
+                '[ ! -L /run/e5-upgrade ] && [ "$(ls -ldn /run/e5-upgrade | awk \'{print $3":"$1}\')" = 0:drwx------ ]; '
                 '[ ! -L /run/e5-upgrade/lock ]; exec 8>>/run/e5-upgrade/lock; '
                 'flock -n 8 || { echo "another upgrade is running"; exit 1; }; '
                 'export E5_UPGRADE_LOCK_HELD=1; ' +
