@@ -348,8 +348,12 @@ check_views_runtime() {
 # it on a fake root. Covers the three official sources, no-trailing-
 # newline glue, image-owned excludes, space/symlink dedup.
 check_settings() {
-    local stage="$ROOT/../installer-bundle/device-stage-part-update.sh" tmp out
-    [ -f "$stage" ] || { fail=$((fail + 1)); echo "FAIL settings (stage script missing)"; return; }
+    local stage= cand tmp out
+    for cand in "$ROOT/../installer-bundle/device-stage-part-update.sh" \
+                "$ROOT/../changxing60/installer-bundle/device-stage-part-update.sh"; do
+        [ -f "$cand" ] && { stage=$cand; break; }
+    done
+    [ -n "$stage" ] || { fail=$((fail + 1)); echo "FAIL settings (stage script missing)"; return; }
     tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL settings (mktemp)"; return; }
     mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/changxing60" "$tmp/root/etc/passwall" \
         "$tmp/root/etc/smartdns" "$tmp/root/etc/nixio" "$tmp/root/lib/upgrade/keep.d" \
