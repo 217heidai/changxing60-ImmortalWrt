@@ -398,6 +398,28 @@ EOS
 # console (telnet/ttyGS0) instead of a blind wait.
 . /etc/boot-args.sh
 . /etc/storage.sh
+# Offline update (openwrt-tools menu 6): the PC side staged /.e5-update/request
+# on e5root and flashed this boot image with e5.part_update=1. Probe e5root on
+# the anchored internal disk only; part_update_pending verifies the request
+# (device identity, geometry, hashes) before overwriting anything, and parks
+# via part_fail on any mismatch. No request -> returns 0 at once.
+if [ -n "$rootdisk" ]; then
+    node=$(e5_storage_part e5root "$rootdisk" 2>/dev/null) && [ -b "/dev/$node" ] && {
+        mkdir -p /tmp/part-update-probe
+        if mount -t ext4 -o ro,noload "/dev/$node" /tmp/part-update-probe 2>/dev/null; then
+            [ -f /tmp/part-update-probe/.e5-update/request ] && echo "/dev/$node" > /run/part-update-pending
+            umount /tmp/part-update-probe
+        fi
+    }
+fi
+. /etc/part-update.sh
+if ! part_update_pending; then
+    . /etc/part-progress.sh
+    part_fail 'offline update stopped; logs and RAM payload retained'
+    rescue_console
+    persist
+    while :; do sleep 10; done
+fi
 . /etc/part-prepare.sh
 if ! part_prepare; then
     . /etc/part-progress.sh

@@ -339,7 +339,8 @@ for f in flash.py boot-slots.py part-two-stage.py storage-api.py boot-control.py
     storage-lib.sh boot-args.sh gpt-api.py e5-update.py collect-device-files.sh \
     part-write.sh userdata-image.sh android-loop.sh ext4-geometry.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
-    device-flash-boot.sh e5-ufs-id sprd-bt-config.py \
+    device-flash-boot.sh device-install-image.sh device-stage-part-update.sh e5-gpt \
+    e5-ufs-id sprd-bt-config.py \
     adb.exe AdbWinApi.dll AdbWinUsbApi.dll adb-macos adb-linux; do
     need_nonempty "$INSTALLER_BUNDLE/$f"
 done
@@ -1001,7 +1002,8 @@ cp "$INSTALLER_BUNDLE/e5-update.py" "$STAGE/scripts/tools/e5-update.py"
 chmod 755 "$STAGE/scripts/tools/e5-update.py"
 for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh \
     android-bootchain.sh nv-persistence.py android-tf.sh storage.sh \
-    device-flash-boot.sh e5-ufs-id; do
+    device-flash-boot.sh device-install-image.sh device-stage-part-update.sh e5-gpt \
+    e5-ufs-id; do
     cp "$INSTALLER_BUNDLE/$f" "$STAGE/files/$f"; chmod 755 "$STAGE/files/$f"
 done
 # Host adb for the GUI backend (transport.py looks in tools/, then PATH;
@@ -1160,6 +1162,8 @@ with zipfile.ZipFile(archive) as z:
                 'files/boot.img', 'files/openwrt.ext4.gz',
                 'files/ext4-tools.tar', 'files/install-lock-tools.tar',
                 'files/e5-ufs-id', 'files/android-bootchain.sh',
+                'files/device-install-image.sh', 'files/device-stage-part-update.sh',
+                'files/e5-gpt',
                 'files/nv-persistence.py', 'OpenWrt-Installer.py',
                 'tools/adb.exe', 'tools/AdbWinApi.dll', 'tools/AdbWinUsbApi.dll',
                 'tools/macos/adb', 'tools/adb'):

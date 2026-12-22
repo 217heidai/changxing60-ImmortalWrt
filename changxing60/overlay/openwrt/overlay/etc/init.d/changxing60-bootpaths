@@ -49,4 +49,15 @@ start() {
 			logger -t changxing60-bootpaths "could not move the disk area to /mnt/changxing60-disk; changxing60-os will not find it"
 		fi
 	fi
+
+# openwrt-tools offline update (menu 6) reads the e5 layout paths; publish
+# them from the changxing60 runtime paths the initramfs created.
+if [ -d /run/changxing60 ]; then
+	mkdir -p /run/e5linux
+	for f in misc-bc-slot-a.bin misc-bc-slot-b-trial.bin misc-dev disk-dev; do
+		[ ! -e "/run/changxing60/$f" ] || cp "/run/changxing60/$f" "/run/e5linux/$f"
+	done
+	rootdev=$(awk '$2=="/" {print $1}' /proc/mounts | tail -1)
+	[ -b "$rootdev" ] && echo "$rootdev" > /run/e5linux/part-root-dev
+fi
 }

@@ -125,7 +125,8 @@ def main():
     }
     # openwrt-tools two-stage install protocol (vendored from e5-linux boot/):
     # init sources these to execute an armed e5.part_prepare request.
-    for name in ('boot-args.sh', 'storage.sh', 'part-prepare.sh', 'part-progress.sh'):
+    for name in ('boot-args.sh', 'storage.sh', 'part-prepare.sh', 'part-progress.sh',
+                 'part-update.sh', 'nv-preserve.sh', 'nv-persistence.py'):
         files['etc/' + name] = ((HERE / name).read_bytes(), stat.S_IFREG | 0o644)
     files['usr/share/e5-gpt'] = ((HERE / 'e5-gpt').read_bytes(), stat.S_IFREG | 0o755)
     if a.ufs_helper:
@@ -210,6 +211,10 @@ def main():
         'modules': len(a.module_order.read_text().split()),
         'misc_slot_b_trial_hex': slot_b_bc.hex(),
         'misc_slot_a_hex': slot_a_bc.hex(),
+        'persist_log_offset': PERSIST_LOG_OFFSET,
+        'part_update': {'version': 1,
+                        'trigger': '/.e5-update/request on internal e5root; offline initramfs',
+                        'script_sha256': hashlib.sha256((HERE / 'part-update.sh').read_bytes()).hexdigest()},
     }
     a.out.with_suffix('.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(json.dumps(manifest, indent=2))
