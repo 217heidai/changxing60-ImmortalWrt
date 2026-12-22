@@ -405,6 +405,56 @@ $want
     rm -rf "$tmp"
 }
 
+# part_grow_ext4 must run resize2fs through the extracted ext4-tools
+# loader: the update ramdisk has no /usr/sbin/resize2fs (nor its musl
+# loader), so the bare path failed every menu-6 update at 3/5 and the
+# root filesystem stayed at the 2 GiB image size inside a 4 GiB
+# partition. Run the function against a stub loader and a fake
+# superblock, and assert the exact loader invocation; also assert the
+# caller passes the tools dir.
+check_grow() {
+    local prog=$ROOT/boot/part-progress.sh upd=$ROOT/boot/part-update.sh tmp out
+    if [ ! -f "$prog" ] || [ ! -f "$upd" ]; then
+        fail=$((fail + 1)); echo "FAIL grow (boot/part-progress.sh or boot/part-update.sh missing)"; return
+    fi
+    if grep -qE '^[[:space:]]*/usr/sbin/resize2fs' "$prog"; then
+        fail=$((fail + 1)); echo "FAIL grow (bare /usr/sbin/resize2fs in part-progress.sh; ramdisk has none)"
+    else
+        pass=$((pass + 1))
+    fi
+    if grep -qE 'part_grow_ext4 .*"\$ram/tools"' "$upd"; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL grow (part-update.sh does not pass \$ram/tools to part_grow_ext4)"
+    fi
+    tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL grow (mktemp)"; return; }
+    mkdir -p "$tmp/tools/lib" "$tmp/tools/usr/lib" "$tmp/tools/usr/sbin" "$tmp/run"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/loader-args"\n' "$tmp" > "$tmp/tools/lib/ld-musl-aarch64.so.1"
+    chmod +x "$tmp/tools/lib/ld-musl-aarch64.so.1"
+    # Fake device: only the superblock fields part_grow_ext4 reads back
+    # (blocks_lo @1028, log_block_size @1048, blocks_hi @1360), for a
+    # 4 GiB root: 8388608 sectors, 1048576 4-KiB blocks.
+    python3 - "$tmp/dev" <<'PYEOF'
+import struct, sys
+buf = bytearray(2048)
+struct.pack_into('<I', buf, 1028, 1048576)
+struct.pack_into('<I', buf, 1048, 2)
+struct.pack_into('<I', buf, 1360, 0)
+open(sys.argv[1], 'wb').write(buf)
+PYEOF
+    # /run is not writable in every check environment; the log path is
+    # the only /run reference in the function, point it at the tmp dir.
+    sed "s#/run/part-growfs.log#$tmp/run/part-growfs.log#" "$prog" > "$tmp/part-progress.sh"
+    out=$(sh -c '. "$1"; part_grow_ext4 "$2" 8388608 "$3"' _ "$tmp/part-progress.sh" "$tmp/dev" "$tmp/tools" 2>&1)
+    if [ $? -eq 0 ] && [ "$(cat "$tmp/loader-args" 2>/dev/null)" = \
+            "--library-path $tmp/tools/lib:$tmp/tools/usr/lib $tmp/tools/usr/sbin/resize2fs -f $tmp/dev 1048576" ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL grow (loader invocation: $(cat "$tmp/loader-args" 2>/dev/null) $out)"
+    fi
+    rm -rf "$tmp"
+}
+
 check_workflow() {
     local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
@@ -521,6 +571,7 @@ check_views
 check_views_runtime
 check_workflow
 check_settings
+check_grow
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"

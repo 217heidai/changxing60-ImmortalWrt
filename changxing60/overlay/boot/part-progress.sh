@@ -1,4 +1,8 @@
 # vendored 2026-12-12 from 217heidai/e5-linux boot/part-progress.sh (e5 HEAD b26162f when labelled); re-sync from upstream, do not edit locally.
+# Local divergence 2026-12-22: part_grow_ext4 runs resize2fs through the ext4-tools
+# loader -- the ramdisk has no /usr/sbin/resize2fs, so the bare path failed every
+# menu-6 update at 3/5 and the root stayed at the 2 GiB image size. Upstream
+# re-sync must carry it or the fix is lost.
 # Shared installation progress. No fabricated percentage for filesystem work.
 part_seconds() { cut -d. -f1 /proc/uptime; }
 part_progress_start() {
@@ -62,9 +66,13 @@ part_fail() {
 }
 part_grow_ext4() {
     # Resize offline: online resize can be unavailable in the installation kernel.
-    local dev=$1 sectors=$2 blocks low high shift actual
+    # $3 is the extracted ext4-tools dir: resize2fs ships only there, and the
+    # ramdisk has neither /usr/sbin/resize2fs nor its musl loader, so it runs
+    # through the tools loader exactly like e2fsck in part-update.sh.
+    local dev=$1 sectors=$2 tools=$3 blocks low high shift actual
     blocks=$((sectors / 8))
-    /usr/sbin/resize2fs -f "$dev" "$blocks" > /run/part-growfs.log 2>&1 || return 1
+    "$tools/lib/ld-musl-aarch64.so.1" --library-path "$tools/lib:$tools/usr/lib" \
+        "$tools/usr/sbin/resize2fs" -f "$dev" "$blocks" > /run/part-growfs.log 2>&1 || return 1
     low=$(od -An -tu4 -j 1028 -N 4 "$dev" | tr -d ' \n')
     high=$(od -An -tu4 -j 1360 -N 4 "$dev" | tr -d ' \n')
     shift=$(od -An -tu4 -j 1048 -N 4 "$dev" | tr -d ' \n')

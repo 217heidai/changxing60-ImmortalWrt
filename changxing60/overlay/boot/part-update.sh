@@ -121,7 +121,7 @@ part_update_pending() {
     "$ram/tools/lib/ld-musl-aarch64.so.1" --library-path "$ram/tools/lib:$ram/tools/usr/lib" \
         "$ram/tools/usr/sbin/e2fsck" -pf "$dev" >/run/part-fsck.log 2>&1
     rc1=$?; case "$rc1" in 0|1) ;; *) part_fail 'new root fsck'; return 1 ;; esac
-    part_grow_ext4 "$dev" "$((ROOT_BYTES / 512))" || { part_fail 'root capacity'; return 1; }
+    part_grow_ext4 "$dev" "$((ROOT_BYTES / 512))" "$ram/tools" || { part_fail 'root capacity'; return 1; }
     echo '4/5 restoring settings and device firmware' > /run/part-status
     log "stage=part-update 4/5 restoring settings and device firmware uptime=$(cut -d. -f1 /proc/uptime)"
     mkdir -p /part-update-new
