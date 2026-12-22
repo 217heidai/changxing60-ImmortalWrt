@@ -417,8 +417,12 @@ check_grow() {
     if [ ! -f "$prog" ] || [ ! -f "$upd" ]; then
         fail=$((fail + 1)); echo "FAIL grow (boot/part-progress.sh or boot/part-update.sh missing)"; return
     fi
-    if grep -qE '^[[:space:]]*/usr/sbin/resize2fs' "$prog"; then
-        fail=$((fail + 1)); echo "FAIL grow (bare /usr/sbin/resize2fs in part-progress.sh; ramdisk has none)"
+    # Any bare /usr/sbin/* call in a boot script hits a path the ramdisk
+    # does not have (tools run via $ram/tools + loader). Comments and
+    # $tools-prefixed paths are fine; a call after ; or | counts too.
+    if grep -nE '(^|[;&|[:space:]])/usr/sbin/' "$ROOT"/boot/*.sh "$ROOT"/boot/init |
+            grep -qvE ':[[:space:]]*#'; then
+        fail=$((fail + 1)); echo "FAIL grow (bare /usr/sbin/ call in boot script; ramdisk has none)"
     else
         pass=$((pass + 1))
     fi

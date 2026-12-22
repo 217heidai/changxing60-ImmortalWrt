@@ -103,7 +103,7 @@ def main():
     ap.add_argument('--ueventd-perms', required=True, type=Path)
     ap.add_argument('--android-subset', type=Path, help='directory produced by android-vendor/extract-subset.sh')
     ap.add_argument('--openwrt-tarball', type=Path, help='OpenWrt rootfs tarball; path C ships it as /openwrt.tar.gz in the ramdisk (extract + switch_root)')
-    ap.add_argument('--rootfs-tree', type=Path, help='extracted OpenWrt rootfs; ucode set for the part-prepare GPT tool is taken from it')
+    ap.add_argument('--rootfs-tree', required=True, type=Path, help='extracted OpenWrt rootfs; ucode set for the part-prepare GPT tool is taken from it')
     ap.add_argument('--ufs-helper', type=Path, help='static e5-ufs-id binary; embedded at usr/libexec/e5-ufs-id for UFS identity')
     ap.add_argument('--display-modules', type=Path, help='dir with the display .ko set (sprd-drm etc.); embedded for the offline-update panel page')
     ap.add_argument('--part-screen', type=Path, help='static part-screen binary; embedded at bin/part-screen')
@@ -145,7 +145,7 @@ def main():
         files['bin/part-screen.sh'] = ((HERE / 'part-screen.sh').read_bytes(), stat.S_IFREG | 0o755)
     if a.ufs_helper:
         files['usr/libexec/e5-ufs-id'] = (a.ufs_helper.read_bytes(), stat.S_IFREG | 0o755)
-    if a.rootfs_tree:
+    if True:  # rootfs-tree is required: e5-gpt needs its ucode set
         names = ['usr/bin/ucode', 'usr/lib/ucode/fs.so', 'lib/ld-musl-aarch64.so.1']
         names += sorted(str(p.relative_to(a.rootfs_tree)) for p in (a.rootfs_tree / 'lib').glob('libucode.so.*'))
         names += sorted(str(p.relative_to(a.rootfs_tree)) for p in (a.rootfs_tree / 'lib').glob('libjson-c.so.*'))

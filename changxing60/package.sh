@@ -1005,6 +1005,12 @@ for p in sorted(stage.rglob('*')):
 (stage / 'SHA256SUMS').write_text(''.join(v + '  ' + k + '\n' for k, v in sorted(hashes.items())))
 PYEOF
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" -cf "$STAGE/files/ext4-tools.tar" -C "$EXT" .
+# part-update runs these via the musl loader from the extracted tar; a
+# layout change here must fail the build, not the on-device update.
+for need in ./lib/ld-musl-aarch64.so.1 ./usr/sbin/e2fsck ./usr/sbin/resize2fs; do
+    tar -tf "$STAGE/files/ext4-tools.tar" | grep -qx "$need" ||
+        die "ext4-tools.tar missing $need (part-update loader path)"
+done
 
 # --- install-lock-tools.tar (flock addon, same format as e5's lock_addon) ---
 # part-write.sh extracts this over the ext4-tools stage and verifies

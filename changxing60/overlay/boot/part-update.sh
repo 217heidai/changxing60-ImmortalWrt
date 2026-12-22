@@ -91,8 +91,10 @@ part_update_pending() {
         tar -tf firmware.tar >/dev/null && tar -tf settings.tar >/dev/null && tar -tf ext4-tools.tar >/dev/null || {
         part_fail 'RAM payload checksums'; return 1;
     }
-    actual=$(set -o pipefail; gzip -dc openwrt.ext4.gz | wc -c) || { part_fail 'image size'; return 1; }
-    want=$(set -o pipefail; gzip -dc openwrt.ext4.gz | sha256sum | cut -d' ' -f1) || return 1
+    # No pipefail (busybox ash may lack it): gzip -t above plus the exact
+    # size/sha256 comparisons below catch a truncated producer anyway.
+    actual=$(gzip -dc openwrt.ext4.gz | wc -c) || { part_fail 'image size'; return 1; }
+    want=$(gzip -dc openwrt.ext4.gz | sha256sum | cut -d' ' -f1) || return 1
     [ "$actual" = "$RAW_BYTES" ] && [ "$want" = "$RAW_SHA256" ] || { part_fail 'image content'; return 1; }
     awk -v n="$(cat /sys/class/block/$node/dev)" '$3==n {found=1} END {exit !found}' /proc/self/mountinfo && {
         part_fail 'root partition still mounted'; return 1;
@@ -114,7 +116,7 @@ part_update_pending() {
     rm -f image.pipe /run/part-worker /run/part-disk
     [ "$rc1:$rc2" = 0:0 ] || { part_fail 'root write'; return 1; }
     echo '2/5 reading back and verifying written image (write and flush finished)' > /run/part-status
-    got=$(set -o pipefail; head -c "$RAW_BYTES" "$dev" | sha256sum | cut -d' ' -f1) || return 1
+    got=$(head -c "$RAW_BYTES" "$dev" | sha256sum | cut -d' ' -f1) || return 1
     [ "$got" = "$want" ] || { part_fail 'root readback'; return 1; }
     echo '3/5 checking and expanding filesystem' > /run/part-status
     log "stage=part-update 3/5 checking and expanding filesystem uptime=$(cut -d. -f1 /proc/uptime)"
