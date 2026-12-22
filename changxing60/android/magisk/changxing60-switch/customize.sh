@@ -18,10 +18,20 @@ magic=$(dd if="$by_name/misc" bs=1 skip=2048 count=8 2>/dev/null | od -An -tx1 -
 slot=$(getprop ro.boot.slot_suffix)
 case $slot in _b) target=a ;; _a) target=b ;; *) abort "! Unknown Android boot slot: $slot" ;; esac
 head_target=$(dd if="$by_name/boot_$target" bs=1 count=8 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
-if [ "$head_target" = "414e44524f494421" ]; then
-    ui_print "- boot_$target holds a boot image"
+cmdline_target=$(dd if="$by_name/boot_$target" bs=1 skip=44 count=64 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
+# Same Linux criterion as switch.sh: ANDROID! header plus loglevel=5 or e5.part in the
+# first 64 cmdline bytes. A short read only means unconfirmed, never "no Linux".
+if [ ${#head_target} -ne 16 ] || [ ${#cmdline_target} -ne 128 ]; then
+    ui_print "! Could not read boot_$target: cannot confirm Linux is installed."
+elif [ "$head_target" != "414e44524f494421" ]; then
+    ui_print "! boot_$target is not a boot image: install Linux first, then use this module."
 else
-    ui_print "! boot_$target is empty: install Linux first, then use this module."
+    case $cmdline_target in
+        *6c6f676c6576656c3d35*|*65352e70617274*)
+            ui_print "- boot_$target holds the Linux boot image" ;;
+        *)
+            ui_print "! boot_$target holds a boot image that is not Linux: install Linux first." ;;
+    esac
 fi
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
