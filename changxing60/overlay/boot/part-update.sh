@@ -173,6 +173,19 @@ part_update_pending() {
     }
     umount "$new" || { part_fail 'read-only root unmount'; return 1; }
     echo '5/5 update complete; restarting' > /run/part-status
+    # Restore the normal boot cmdline before rearming: drop the one-shot
+    # e5.part_update=1 trigger so the next boot does not re-probe for an
+    # update, and keep loglevel=5 for the Magisk switch's Linux check.
+    if [ -n "$bootb" ] && [ -b "$bootb" ]; then
+        pad=
+        [ "$(dd if="$bootb" bs=1 skip=44 count=9 2>/dev/null)" = 'e5.lkpad=' ] && pad='e5.lkpad=0000000000 '
+        { printf '%s' "${pad}loglevel=5 e5.part_v=2"; dd if=/dev/zero bs=1536 count=1 2>/dev/null; } |
+            dd of="$bootb" bs=1 seek=44 count=1536 conv=notrunc,fsync 2>/dev/null
+        case "$(dd if="$bootb" bs=1 skip=44 count=64 2>/dev/null)" in
+            *loglevel=5*e5.part_v=2*) log 'stage=part-update-cmdline-restored' ;;
+            *) log 'stage=part-update-cmdline-RESTORE-FAILED' ;;
+        esac
+    fi
     write_misc_bc /etc/misc-bc-slot-b-trial.bin part-update-rearm
     cmp -s /run/bc.bin /etc/misc-bc-slot-b-trial.bin || { part_fail 'boot control'; return 1; }
     part_stop

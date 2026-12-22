@@ -20,7 +20,8 @@ def partition_update_command(image):
     if image[:8] != b'ANDROID!' or len(image) < 1584 or struct.unpack_from('<I', image, 40)[0] != 4:
         raise ValueError('Partition update requires a verified boot-v4 image')
     pad = b'e5.lkpad=0000000000 ' if image[44:1580].startswith(b'e5.lkpad=') else b''
-    return pad + b'e5.part_v=2 e5.root=part e5.part_update=1'
+    # keep loglevel=5: the Magisk switch recognises Linux by it (and by e5.part)
+    return pad + b'loglevel=5 e5.part_v=2 e5.root=part e5.part_update=1'
 
 
 def bind_update_boot(image, manifest, fallback, linux_trial, helper):
