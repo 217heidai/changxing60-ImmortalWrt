@@ -47,6 +47,7 @@ CPLOG_PATH=$CPLOG; export CPLOG_PATH CP_EXIT=0 CP_STATE_PATH
 CP_TOOL=$T/modem-ioctl
 CP_DEV=/dev/null            # any character device will do; the preflight only checks that it exists
 CP_MARK=$T/cp-mark
+CP_RESET_STAMP=$T/cp-stamp
 CP_STATE=$CP_STATE_PATH      # cp_state() reads the loader's debugfs node out of this
 REBOOT_MARK=$T/reboot-mark
 SELFHEAL=$T/selfheal.log     # the durable note must not be written to the real /root from a test
@@ -63,6 +64,8 @@ LINK_UP=1; PROBE_OK=1; AT_STATE=1
 link_up()  { [ "$LINK_UP"  = 1 ]; }
 probe_ok() { [ "$PROBE_OK" = 1 ]; }
 at_state() { return "$AT_STATE"; }          # 0 = answered, 1 = silence, 2 = must not be asked
+AT_REG=1
+at_registered() { [ "$AT_REG" = 1 ]; }
 ps()       { echo " 1234 root /vendor/bin/modem_control"; }
 sleep()    { :; }                            # cp_reset's 90 s wait must not slow the test down
 
@@ -73,7 +76,7 @@ ok()   { pass=$((pass+1)); printf '  PASS  %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  FAIL  %s\n' "$1"; }
 want() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want $3, got $2)"; fi; }
 
-reset() { rm -f "$CPLOG" "$REBOOTLOG" "$SELFHEAL" "$CP_MARK" "$REBOOT_MARK"; CP_EXIT=0; LINK_UP=1; PROBE_OK=1; AT_STATE=1; CHANGXING60_CP_RESET=1; CP_STATE=$CP_STATE_PATH; printf 'run_state: 1, remote_flag: 0\n' > "$CP_STATE_PATH"; }
+reset() { rm -f "$CPLOG" "$REBOOTLOG" "$SELFHEAL" "$CP_MARK" "$REBOOT_MARK" "$CP_RESET_STAMP"; CP_EXIT=0; LINK_UP=1; PROBE_OK=1; AT_STATE=1; AT_REG=1; CHANGXING60_CP_RESET=1; unset CHANGXING60_CP_RESET_MIN_INTERVAL; CP_STATE=$CP_STATE_PATH; printf 'run_state: 1, remote_flag: 0\n' > "$CP_STATE_PATH"; }
 cps_called()   { [ -s "$CPLOG" ]; }
 rebooted()     { [ -s "$REBOOTLOG" ]; }
 noted()        { grep -c -- "$1" "$SELFHEAL" 2>/dev/null || true; }
@@ -263,6 +266,39 @@ radio_busy_fresh() { FRESH_CALLS=$((FRESH_CALLS + 1)); [ "$FRESH_CALLS" -ge 5 ];
 maybe_reboot $((U-400)) $((U-300)) >/dev/null 2>&1
 want "fresh holder arriving during at_state -> no reboot" \
     "$(rebooted && echo yes || echo no)" "no"
+
+# 12. Direct SIPA-wedge recovery (2026-12-22): address present, probes
+# dead, one redial spent, AT registered -> CP restart without waiting
+# out the 300 s ladder, rate-limited to one per 30 min by the stamp.
+echo "== wedge_cp_reset"
+# Section 11 stubbed the radio lock into permanent refusal; restore a
+# free lock so cp_reset can actually run here.
+radio_try_acquire() { RADIO_HELD=1; return 0; }
+radio_busy_fresh() { return 1; }
+radio_release() { RADIO_HELD=0; }
+reset; PROBE_OK=1
+wedge_cp_reset 1 >/dev/null 2>&1
+want "wedge + redial spent + AT ok -> CP stop+start" "$(cat "$CPLOG" 2>/dev/null | tr '\n' ',')" "stop,start,"
+want "wedge CP restart is on the durable log" "$(noted 'sipa wedge (address present, probes dead after redial, AT registered): restarting the CP')" "1"
+want "wedge CP restart stamps the rate limit" "$([ -s "$CP_RESET_STAMP" ] && echo yes || echo no)" "yes"
+rm -f "$CPLOG"
+wedge_cp_reset 1 >/dev/null 2>&1
+want "second wedge inside 30 min -> rate-limited, no CP restart" "$(cps_called && echo yes || echo no)" "no"
+printf '%s\n' $((U - 1801)) > "$CP_RESET_STAMP"
+wedge_cp_reset 1 >/dev/null 2>&1
+want "wedge after the rate-limit window -> CP restart again" "$(cat "$CPLOG" 2>/dev/null | tr '\n' ',')" "stop,start,"
+reset
+wedge_cp_reset 0 >/dev/null 2>&1
+want "no redial spent yet -> redial first, no CP restart" "$(cps_called && echo yes || echo no)" "no"
+reset; AT_REG=0
+wedge_cp_reset 1 >/dev/null 2>&1
+want "AT not registered/attached -> no wedge CP restart" "$(cps_called && echo yes || echo no)" "no"
+reset; LINK_UP=0
+wedge_cp_reset 1 >/dev/null 2>&1
+want "no address (not the wedge signature) -> no CP restart" "$(cps_called && echo yes || echo no)" "no"
+reset; CHANGXING60_CP_RESET=0
+wedge_cp_reset 1 >/dev/null 2>&1
+want "CP reset disabled -> no wedge CP restart" "$(cps_called && echo yes || echo no)" "no"
 
 echo
 echo "== $pass passed, $fail failed"

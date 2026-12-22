@@ -8,8 +8,10 @@
 # bluetoothd never saw an hci0.
 #
 # START=44: after changxing60-hw (S12, wifi-start loads the WCN platform
-# driver bluetooth-start shares) and just before bluetoothd (S45, enabled by
-# build-rootfs), mirroring the systemd unit's After=wifi / Before=bluetooth.
+# driver bluetooth-start shares) and just before bluetoothd (S45),
+# mirroring the systemd unit's After=wifi / Before=bluetooth. Ships
+# disabled by default (build-rootfs makes no rc.d link; Bluetooth paused
+# 2026-12-21) -- enable manually when that work reopens.
 # bluetoothd picks hci0 up whenever it appears, so this order is tidy rather
 # than load-bearing; what matters is respawn -- bluetooth-start exits
 # non-zero when /dev/ttyBT0 or the bt-init upload fails, and btattach dying

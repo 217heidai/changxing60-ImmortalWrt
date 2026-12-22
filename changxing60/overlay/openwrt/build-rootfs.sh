@@ -976,6 +976,10 @@ grep -qx changxing60 $R/etc/hostname || { echo "build-rootfs: etc/hostname defau
 # 2026-10-15, was absent from the old list and would have been dead on arrival.)
 for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
+    # Bluetooth ships but does not autostart: paused 2026-12-21 after the
+    # WCN SDIO crash on bt-init, stack retained for when it reopens. No
+    # rc.d link by default; enabling is manual (see the BlueZ gate below).
+    [ "$s" = changxing60-bluetooth ] && continue
     # Parse START the way the shell would read it: the LAST START=
     # assignment is the value rc.common sees, so validate that line and
     # only that line. Taking the last numeric line instead let a later
@@ -999,6 +1003,7 @@ done
 # regular file, or a link to some other script.
 for f in $R/etc/init.d/changxing60-*; do
     s=${f##*/}
+    [ "$s" = changxing60-bluetooth ] && continue   # ships disabled, see above
     set -- $R/etc/rc.d/S*$s
     if [ $# -ne 1 ] || [ ! -L "$1" ] || [ "$(readlink "$1")" != "../init.d/$s" ]; then
         echo "build-rootfs: $s must have exactly one rc.d link to ../init.d/$s (found: $*)" >&2
@@ -1128,8 +1133,7 @@ test ! -e $R/lib/libpreload-seccomp.so || { echo "build-rootfs: libpreload-secco
 test ! -e $R/sbin/ujail || { echo "build-rootfs: sbin/ujail still present" >&2; exit 1; }
 test -x $R/usr/bin/btattach
 # BlueZ stack hard gate (see the apk add above): daemon and bus must ship, PA must not.
-# dbus and bluetoothd are enabled at boot (bluetoothd picks up hci0 whenever btattach
-# creates it).
+# dbus is enabled at boot; bluetoothd is not (Bluetooth paused, see below).
 # OpenWrt bluez-daemon installs bluetoothd to /usr/bin (its init script PROG=/usr/bin/bluetoothd), not libexec/sbin
 test -x $R/usr/bin/bluetoothd || { echo "build-rootfs: bluetoothd missing" >&2; exit 1; }
 test -x $R/usr/bin/dbus-daemon || { echo "build-rootfs: dbus-daemon missing" >&2; exit 1; }
@@ -1139,14 +1143,15 @@ test -e $R/etc/init.d/bluetoothd || { echo "build-rootfs: bluetoothd init missin
 # The packages may already ship rc.d links at their own START numbers;
 # ln -sf at ours would then leave two links and start each daemon
 # twice. Drop every existing link first, so exactly one remains.
-rm -f $R/etc/rc.d/*dbus $R/etc/rc.d/*bluetoothd
+rm -f $R/etc/rc.d/*dbus $R/etc/rc.d/*bluetoothd $R/etc/rc.d/*changxing60-bluetooth
 ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus
-ln -sf ../init.d/bluetoothd $R/etc/rc.d/S45bluetoothd
-# changxing60-bluetooth (bt-init + btattach) is enabled by the changxing60-*
-# glob above from its START=; assert both the init script and its rc.d link
-# landed, so a renamed or START-less script cannot ship silently disabled.
+# Bluetooth stack retained, autostart off by default: paused 2026-12-21
+# after the WCN SDIO crash, and the 2026-12-22 acceptance still found
+# S44changxing60-bluetooth + S45bluetoothd enabled. Both init scripts
+# ship; enabling is manual when Bluetooth work reopens. Gate both ways:
+# scripts present, no autostart link.
 test -e $R/etc/init.d/changxing60-bluetooth || { echo "build-rootfs: changxing60-bluetooth init missing" >&2; exit 1; }
-ls $R/etc/rc.d/S*changxing60-bluetooth >/dev/null 2>&1 || { echo "build-rootfs: changxing60-bluetooth not enabled in rc.d" >&2; exit 1; }
+if ls $R/etc/rc.d/S*bluetooth* >/dev/null 2>&1; then echo "build-rootfs: bluetooth autostart link present, must ship disabled" >&2; exit 1; fi
 # PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
 # and the purged non-Xray cores must not.
 test -x $R/usr/bin/xray || { echo "build-rootfs: xray missing" >&2; exit 1; }
@@ -1346,6 +1351,9 @@ test -e $R/etc/mu300/model || { echo "build-rootfs: etc/mu300/model missing" >&2
 grep -q changxing60-at $R/usr/libexec/unisoc-modem/at || { echo "build-rootfs: unisoc-modem/at is not the changxing60 shim" >&2; exit 1; }
 grep -q "LTE_TABLE_F50=1,3,5,7,8,34,39,40,41" $R/usr/libexec/unisoc-modem/lock.real || { echo "build-rootfs: lock.real band table not patched" >&2; exit 1; }
 grep -q /opt/changxing60/bin/mobile-data $R/usr/share/unisoc-modem/lib.sh || { echo "build-rootfs: lib.sh radio lock path not patched" >&2; exit 1; }
+# SIPA wedge self-heal must ship in mobile-data watch (probe-dead plus
+# AT-registered after a failed redial restarts the CP, rate-limited).
+grep -q "wedge_cp_reset" $R/opt/changxing60/bin/mobile-data || { echo "build-rootfs: mobile-data lost wedge_cp_reset" >&2; exit 1; }
 test -e $R/usr/share/doc/ufi-tools/LICENSE || { echo "build-rootfs: ufi-tools LICENSE missing" >&2; exit 1; }
 # Dedup first, like dbus/bluetoothd above: the plugin may ship its
 # own rc.d link at another START, and ln -sf at S92 would then leave

@@ -359,6 +359,7 @@ REBOOT_MARK=/var/run/changxing60-wan-rebooted
 CP_TOOL=/opt/changxing60/bin/modem-ioctl
 CP_DEV=${CHANGXING60_MODEM_DEV:-/dev/modem}   # CHANGXING60_MODEM_DEV is a test seam (see tools/mobile-data/test-escalate.sh)
 CP_MARK=/var/run/changxing60-wan-cp-reset      # set while a CP restart has been spent on this outage
+CP_RESET_STAMP=/var/run/changxing60-wan-cp-reset-at   # uptime of the last wedge CP restart (rate limit)
 # The CP's AP-side run flag, out of the modem loader's debugfs (sprd_modem_loader.c:1213). This is the
 # only witness that the CP actually moved: `stop` is open-loop -- four regmap pokes and 200 ms of
 # msleeps (soc_modem_stop) -- so a rc of 0 means the ioctl was accepted, never that the CP stopped.
@@ -448,6 +449,50 @@ cp_reset_locked() {
     echo "cp-reset: CP restarted but the call did not return within ${i}s" >&2
     note "cp-reset: the call did not return within ${i}s"
     return 1
+}
+
+# Registered + PS-attached, asked through the AT daemon like every other
+# status reader (UFI cell page, smsd): the daemon serializes the channel,
+# so this is ordinary traffic, not the bare-AT reboot probe at_state()
+# guards. This is the SIPA-wedge signature's other half: control plane
+# healthy, data plane dead (2026-12-22: CEREG=1, CGATT=1, CSQ 40, address
+# present, sipa overflow in dmesg, ping/DNS dead; redial and an SFUN cycle
+# did not clear it, a CP stop/start did).
+at_registered() {
+    at 'AT+CEREG?' | grep -qE '\+CEREG: [0-9],(1|5)' || return 1
+    at 'AT+CGATT?' | grep -q '+CGATT: 1'
+}
+
+# Direct wedge recovery, ahead of maybe_reboot's 300 s ladder: the call
+# kept its address, probes failed twice running, one redial already
+# failed to clear it ($1 = wedge redials spent this outage), and AT says
+# registered+attached -- that is the data plane wedged under a healthy
+# control plane, and the CP restart is the known cure. Rate-limited to
+# one per CHANGXING60_CP_RESET_MIN_INTERVAL (default 1800 s) by an uptime
+# stamp, on top of CP_MARK's once-per-outage: a flapping call that keeps
+# briefly probing ok must not restart the CP in a loop. Returns 0 only
+# when a CP restart was actually spent.
+wedge_cp_reset() {  # $1 = wedge redials already spent this outage
+    [ "${CHANGXING60_CP_RESET:-1}" = 1 ] || return 1
+    [ "${1:-0}" -ge 1 ] || return 1
+    link_up || return 1
+    grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && return 1
+    local now last=0
+    read -r now _ < /proc/uptime 2>/dev/null || return 1
+    now=${now%.*}
+    read -r last _ < "$CP_RESET_STAMP" 2>/dev/null || last=0
+    case ${last:-} in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -ne 0 ] && [ $((now - last)) -lt "${CHANGXING60_CP_RESET_MIN_INTERVAL:-1800}" ]; then
+        echo "sipa wedge, but CP restart rate-limited (last ${last}s, now ${now}s)" >&2
+        return 1
+    fi
+    at_registered || { echo "sipa wedge suspected, but AT not registered/attached; not CP-restarting" >&2; return 1; }
+    printf '%s\n' "$now" > "$CP_RESET_STAMP" 2>/dev/null || true
+    touch "$CP_MARK"
+    note "sipa wedge (address present, probes dead after redial, AT registered): restarting the CP"
+    echo "sipa wedge (address present, probes dead after redial, AT registered): restarting the CP" >&2
+    cp_reset || true
+    return 0
 }
 
 # 0 = the modem answered, 1 = silence, 2 = not asked (and then do not reboot).
@@ -582,7 +627,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
 # gone -- where "gone" now means either the address is gone (link_up) or the call has stopped carrying
 # traffic while keeping the address (probe_ok).
 watch() {
-    local fails=0 ticks=0 unreach=0 last_try=0 now backoff=0 rx_now rx_last=0 bad_since=0
+    local fails=0 ticks=0 unreach=0 last_try=0 now backoff=0 rx_now rx_last=0 bad_since=0 wedge=0 wedge_redials=0
     modem_stack || { echo "no modem stack in this kernel ($(uname -r)), not watching" >&2; exit 0; }
     WAN_PROBES=$(wan_probes | tr '\n' ' ')
     while :; do
@@ -590,11 +635,12 @@ watch() {
         if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
             # cx60-netswitch: user off (UFI) is not a fault: clear counters,
             # health=off (screen alarms only on "dead"), never repair/escalate.
-            fails=0; unreach=0; backoff=0; bad_since=0
+            fails=0; unreach=0; backoff=0; bad_since=0; wedge_redials=0
             grep -q '^off ' /tmp/changxing60-wan-health 2>/dev/null || set_health off
             continue
         fi
         [ -c "$DEV" ] || continue
+        wedge=0
         if [ "${CHANGXING60_NETIFD:-0}" = 1 ] && wan_pending; then
             # netifd is midway through attaching: /dev/stty_nr1 is in use and an `ifup` now would
             # start a second attach that steals this one's AT responses. Both would then fail and
@@ -638,7 +684,7 @@ watch() {
             # (3 probes at 90 s cadence ~= 4.5 min before repairing).
             if [ "$unreach" -eq 0 ] && [ $((ticks % 3)) -ne 0 ]; then continue; fi
             if probe_ok; then
-                unreach=0; backoff=0; bad_since=0
+                unreach=0; backoff=0; bad_since=0; wedge_redials=0
                 set_health ok
                 continue
             fi
@@ -655,6 +701,7 @@ watch() {
             fi
             set_health dead
             unreach=0
+            wedge=1
             echo "mobile data wedged (address present but ${WAN_PROBES%% *} unreachable)" >&2
         else
             # Reachable only with the call already down, so the attach below cannot collide with a live
@@ -690,6 +737,17 @@ watch() {
         # 2026-12-18 -- could sit dead long after it was diagnosed.
         read -r now _ < /proc/uptime 2>/dev/null || now=0
         now=${now%.*}
+        # SIPA wedge: address present, probes dead, a redial already spent
+        # on it, AT registered -- restart the CP now instead of waiting
+        # out maybe_reboot's 300 s ladder (2026-12-22 boot wedge sat dead
+        # ~11 min until a manual modem-ioctl stop/start). wedge_cp_reset
+        # carries its own 30 min rate limit; a refusal falls through to
+        # the ordinary redial below.
+        if [ "$wedge" = 1 ] && wedge_cp_reset "$wedge_redials"; then
+            last_try=$now
+            fails=0; ticks=0; wedge_redials=0
+            continue
+        fi
         if [ "$last_try" -ne 0 ] && [ $((now - last_try)) -lt 180 ]; then
             # Rate-limited, so this tick is a chance to ask the last resort. $2 = bad_since when no
             # repair has run yet would read as "a repair began when the call went bad", which is not
@@ -700,10 +758,11 @@ watch() {
         # cx60-netswitch: re-check marker right before repairing (user may
         # have switched off while this tick was probing).
         if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
-            fails=0; unreach=0; backoff=0; bad_since=0
+            fails=0; unreach=0; backoff=0; bad_since=0; wedge_redials=0
             continue
         fi
         last_try=$now
+        [ "$wedge" = 1 ] && wedge_redials=$((wedge_redials + 1))
         [ -w /sys/class/leds/sc27xx:blue/brightness ] && echo 0 > /sys/class/leds/sc27xx:blue/brightness
         if [ "${CHANGXING60_NETIFD:-0}" = 1 ]; then
             # `ifup` alone is a no-op while netifd still believes the interface is up -- which is
