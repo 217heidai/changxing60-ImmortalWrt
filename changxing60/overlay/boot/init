@@ -396,6 +396,77 @@ EOS
 # as e5-linux's init does it. No request -> part_prepare returns 0 at once.
 # Runs after the USB gadget is bound so a failure parks with a live rescue
 # console (telnet/ttyGS0) instead of a blind wait.
+# Start modem_control once to ack the PMIC watchdog (~290 s cut) and bring
+# the CP up. MUST run before the offline update: part_update_pending can
+# take minutes (hash/write/fsck/resize/restore), and without this ack the
+# watchdog cuts power mid-update -- root already overwritten, settings
+# restore never reached, trial tries exhausted back to Android (2026-12-22
+# menu-6 #115: shadow/passwall stayed at image build time).
+modem_control_early() {
+    [ -n "$modem_control_done" ] && return 0
+    modem_control_done=1
+    A=/android
+    if [ -x "$A/vendor/bin/modem_control" ]; then
+        # cp -a, not bind: the property area must be regular files on the same devtmpfs
+        # (the 5.4 boot that worked copied it; the 6.18 rootfs bind variant reads empty).
+        cp -a "$A/dev/__properties__" /dev/__properties__ 2>/dev/null || true
+        mkdir -p /dev/block/by-name /dev/socket
+        for u in /sys/class/block/*/uevent; do
+            d=$(basename "$(dirname "$u")"); n=$(sed -n 's/^PARTNAME=//p' "$u")
+            ln -sf "/dev/$d" "/dev/block/$d"
+            [ -n "$n" ] && ln -sf "/dev/$d" "/dev/block/by-name/$n"
+        done
+        mkdir -p "$A/dev" "$A/proc" "$A/sys" "$A/data/vendor" "$A/mnt" "$A/tmp"
+        mount --bind /dev "$A/dev"
+        mount -t proc proc "$A/proc"
+        mount -t sysfs sysfs "$A/sys"
+        sh /etc/ueventd-perms.sh
+        src=/proc/cmdline
+        grep -q androidboot.slot_suffix /proc/cmdline || [ ! -r /proc/device-tree/chosen/bootargs ] || src=/proc/device-tree/chosen/bootargs
+        tr -d '\000' < "$src" | sed 's/androidboot.slot_suffix=_b/androidboot.slot_suffix=_a/' > /run/cmdline.android
+        mount --bind /run/cmdline.android "$A/proc/cmdline"
+        /bin/logdw /dev/socket/logdw > /run/logcat.txt 2>&1 &
+        LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64 \
+            chroot "$A" /vendor/bin/modem_control > /run/modem_control.log 2>&1 &
+        mcpid=$!
+        log "stage=ext4-modem_control-started pid=$mcpid"
+        persist
+        rstoff_ready=0; alive=0
+        # deadline: at most 120 s inside this block, so a slow boot still hands over before
+        # the PMIC watchdog cut (~290 s); on the proven 5.4 boot "Modem Alive" came at +7 s.
+        deadline=$(( $(cut -d. -f1 /proc/uptime) + 120 ))
+        n=0
+        while [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ]; do
+            n=$((n + 1))
+            if [ "$alive" = 0 ] && grep -aq "Modem Alive" /run/modem_control.log 2>/dev/null; then
+                log "stage=ext4-modem-alive t=$n"
+                alive=1
+            fi
+            if [ "$rstoff_ready" = 0 ] && dmesg | grep -q "sbuf ready for pmic wdt init"; then
+                log "stage=ext4-pmic-wdt-rstoff-ready t=$n"
+                rstoff_ready=1
+            fi
+            [ "$alive" = 1 ] && [ "$rstoff_ready" = 1 ] && break
+            sleep 2
+        done
+        [ "$alive" = 0 ] && log "stage=ext4-modem-NOT-alive (CP may be down; WAN will fail)"
+        [ "$rstoff_ready" = 0 ] && log "stage=ext4-pmic-wdt-NOT-ready (will cut ~290s)"
+        persist
+        # kill + teardown exactly like the proven 5.4 flow: the CP, once started, runs on
+        # its own; the switch_root below requires /dev free of bind children, and this
+        # init's process reaper would kill the daemon anyway. The rootfs-side S11 start
+        # fails at property reads on BOTH kernels (harmless: modem_has_been_boot would
+        # only make it listen, and the CP is already up).
+        kill "$mcpid" 2>/dev/null
+        umount "$A/proc/cmdline" 2>/dev/null
+        umount "$A/proc" 2>/dev/null
+        umount "$A/sys" 2>/dev/null
+        umount "$A/dev" 2>/dev/null
+        log "stage=ext4-chroot-torn-down alive=$alive rstoff=$rstoff_ready"
+    else
+        log "stage=ext4-no-modem_control (PMIC watchdog NOT disabled)"
+    fi
+}
 . /etc/boot-args.sh
 . /etc/storage.sh
 # Offline update (openwrt-tools menu 6): the PC side staged /.e5-update/request
@@ -413,6 +484,7 @@ if [ -n "$rootdisk" ] && [ "$(boot_arg e5.part_update 2>/dev/null)" = 1 ]; then
     }
 fi
 . /etc/part-update.sh
+[ -s /run/part-update-pending ] && modem_control_early
 if ! part_update_pending; then
     . /etc/part-progress.sh
     part_fail 'offline update stopped; logs and RAM payload retained'
@@ -522,67 +594,7 @@ if [ -n "$rootdir" ] || { [ -z "$e5root_seen" ] && [ -n "$rootdisk" ] && [ -n "$
     # and the CP itself (Modem Alive), but ONLY within a fixed slice of uptime — the block
     # must return well before the ~290 s watchdog cut, so the wait is deadline-bounded, not
     # a flat 240 s (a flat cap could overrun on a boot that was already slow).
-    A=/android
-    if [ -x "$A/vendor/bin/modem_control" ]; then
-        # cp -a, not bind: the property area must be regular files on the same devtmpfs
-        # (the 5.4 boot that worked copied it; the 6.18 rootfs bind variant reads empty).
-        cp -a "$A/dev/__properties__" /dev/__properties__ 2>/dev/null || true
-        mkdir -p /dev/block/by-name /dev/socket
-        for u in /sys/class/block/*/uevent; do
-            d=$(basename "$(dirname "$u")"); n=$(sed -n 's/^PARTNAME=//p' "$u")
-            ln -sf "/dev/$d" "/dev/block/$d"
-            [ -n "$n" ] && ln -sf "/dev/$d" "/dev/block/by-name/$n"
-        done
-        mkdir -p "$A/dev" "$A/proc" "$A/sys" "$A/data/vendor" "$A/mnt" "$A/tmp"
-        mount --bind /dev "$A/dev"
-        mount -t proc proc "$A/proc"
-        mount -t sysfs sysfs "$A/sys"
-        sh /etc/ueventd-perms.sh
-        src=/proc/cmdline
-        grep -q androidboot.slot_suffix /proc/cmdline || [ ! -r /proc/device-tree/chosen/bootargs ] || src=/proc/device-tree/chosen/bootargs
-        tr -d '\000' < "$src" | sed 's/androidboot.slot_suffix=_b/androidboot.slot_suffix=_a/' > /run/cmdline.android
-        mount --bind /run/cmdline.android "$A/proc/cmdline"
-        /bin/logdw /dev/socket/logdw > /run/logcat.txt 2>&1 &
-        LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64 \
-            chroot "$A" /vendor/bin/modem_control > /run/modem_control.log 2>&1 &
-        mcpid=$!
-        log "stage=ext4-modem_control-started pid=$mcpid"
-        persist
-        rstoff_ready=0; alive=0
-        # deadline: at most 120 s inside this block, so a slow boot still hands over before
-        # the PMIC watchdog cut (~290 s); on the proven 5.4 boot "Modem Alive" came at +7 s.
-        deadline=$(( $(cut -d. -f1 /proc/uptime) + 120 ))
-        n=0
-        while [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ]; do
-            n=$((n + 1))
-            if [ "$alive" = 0 ] && grep -aq "Modem Alive" /run/modem_control.log 2>/dev/null; then
-                log "stage=ext4-modem-alive t=$n"
-                alive=1
-            fi
-            if [ "$rstoff_ready" = 0 ] && dmesg | grep -q "sbuf ready for pmic wdt init"; then
-                log "stage=ext4-pmic-wdt-rstoff-ready t=$n"
-                rstoff_ready=1
-            fi
-            [ "$alive" = 1 ] && [ "$rstoff_ready" = 1 ] && break
-            sleep 2
-        done
-        [ "$alive" = 0 ] && log "stage=ext4-modem-NOT-alive (CP may be down; WAN will fail)"
-        [ "$rstoff_ready" = 0 ] && log "stage=ext4-pmic-wdt-NOT-ready (will cut ~290s)"
-        persist
-        # kill + teardown exactly like the proven 5.4 flow: the CP, once started, runs on
-        # its own; the switch_root below requires /dev free of bind children, and this
-        # init's process reaper would kill the daemon anyway. The rootfs-side S11 start
-        # fails at property reads on BOTH kernels (harmless: modem_has_been_boot would
-        # only make it listen, and the CP is already up).
-        kill "$mcpid" 2>/dev/null
-        umount "$A/proc/cmdline" 2>/dev/null
-        umount "$A/proc" 2>/dev/null
-        umount "$A/sys" 2>/dev/null
-        umount "$A/dev" 2>/dev/null
-        log "stage=ext4-chroot-torn-down alive=$alive rstoff=$rstoff_ready"
-    else
-        log "stage=ext4-no-modem_control (PMIC watchdog NOT disabled)"
-    fi
+    modem_control_early
     init=/sbin/init
     [ -x /newroot/lib/systemd/systemd ] && init=/lib/systemd/systemd
     log "stage=switch-root root=$rootdir init=$init os=$(sed -n 's/^PRETTY_NAME=//p' /newroot/etc/os-release)"

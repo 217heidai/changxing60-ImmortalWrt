@@ -100,6 +100,7 @@ part_update_pending() {
     mkdir tools
     tar -xf ext4-tools.tar -C tools || { part_fail 'ext4 tools'; return 1; }
     echo '2/5 writing verified image (all payloads are in RAM)' > /run/part-status
+    log "stage=part-update 2/5 writing verified image (all payloads are in RAM) uptime=$(cut -d. -f1 /proc/uptime)"
     mkfifo image.pipe
     # The Y60 kernel need not enable TASK_IO_ACCOUNTING. Use the exact target
     # partition's sector counter in the shared heartbeat in that case.
@@ -116,11 +117,13 @@ part_update_pending() {
     got=$(set -o pipefail; head -c "$RAW_BYTES" "$dev" | sha256sum | cut -d' ' -f1) || return 1
     [ "$got" = "$want" ] || { part_fail 'root readback'; return 1; }
     echo '3/5 checking and expanding filesystem' > /run/part-status
+    log "stage=part-update 3/5 checking and expanding filesystem uptime=$(cut -d. -f1 /proc/uptime)"
     "$ram/tools/lib/ld-musl-aarch64.so.1" --library-path "$ram/tools/lib:$ram/tools/usr/lib" \
         "$ram/tools/usr/sbin/e2fsck" -pf "$dev" >/run/part-fsck.log 2>&1
     rc1=$?; case "$rc1" in 0|1) ;; *) part_fail 'new root fsck'; return 1 ;; esac
     part_grow_ext4 "$dev" "$((ROOT_BYTES / 512))" || { part_fail 'root capacity'; return 1; }
     echo '4/5 restoring settings and device firmware' > /run/part-status
+    log "stage=part-update 4/5 restoring settings and device firmware uptime=$(cut -d. -f1 /proc/uptime)"
     mkdir -p /part-update-new
     mount -t ext4 "$dev" /part-update-new || { part_fail 'new root mount'; return 1; }
     local new=/part-update-new name app
@@ -176,6 +179,7 @@ part_update_pending() {
     }
     umount "$new" || { part_fail 'read-only root unmount'; return 1; }
     echo '5/5 update complete; restarting' > /run/part-status
+    log "stage=part-update 5/5 update complete; restarting uptime=$(cut -d. -f1 /proc/uptime)"
     # Restore the normal boot cmdline before rearming: drop the one-shot
     # e5.part_update=1 trigger so the next boot does not re-probe for an
     # update, and keep loglevel=5 for the Magisk switch's Linux check.
