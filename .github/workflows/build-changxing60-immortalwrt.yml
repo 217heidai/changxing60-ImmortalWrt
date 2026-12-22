@@ -906,6 +906,9 @@ jobs:
             changxing60/installer-bundle/device-flash-boot.sh \
             changxing60/installer-bundle/nv-persistence.py \
             changxing60/installer-bundle/storage.sh \
+            changxing60/installer-bundle/device-install-image.sh \
+            changxing60/installer-bundle/device-stage-part-update.sh \
+            changxing60/installer-bundle/e5-gpt \
             changxing60/installer-bundle/e5-ufs-id installer-bundle/
           chmod 755 installer-bundle/e5-ufs-id
           # Compile-check every staged bundle .py, not just flash.py: the
