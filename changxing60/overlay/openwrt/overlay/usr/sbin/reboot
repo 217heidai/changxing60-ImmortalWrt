@@ -1,0 +1,9 @@
+#!/bin/sh
+# Bare `reboot` wrapper: procd stop() cannot tell reboot from poweroff,
+# so mark it for the shutdown hook (changxing60-off hook skips all-off
+# when /tmp/cx60-rebooting exists -- CP/WCN stop + modem_control kill on
+# a reboot can cut power instead). /usr/sbin precedes /sbin in the
+# default PATH (/etc/profile), so this shadows busybox /sbin/reboot;
+# poweroff is untouched and still gets the full all-off via the hook.
+touch /tmp/cx60-rebooting 2>/dev/null
+exec /sbin/reboot "$@"

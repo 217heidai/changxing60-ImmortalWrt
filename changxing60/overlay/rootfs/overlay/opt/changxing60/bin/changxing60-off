@@ -25,7 +25,7 @@ export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 LOG=/root/cx60-off-all.log
 # Re-entry/reboot markers: manual mode sets done before poweroff so the
 # procd hook does not run all-off a second time; reboot entry points
-# (UFI/screen) set rebooting so the hook skips all-off on reboot
+# (UFI/screen//usr/sbin/reboot wrapper) set rebooting so the hook skips all-off on reboot
 # (procd stop() cannot tell poweroff from reboot).
 if [ "$1" = hook ]; then
   [ -e /tmp/cx60-off-done ] && exit 0

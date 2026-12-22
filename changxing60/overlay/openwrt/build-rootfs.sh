@@ -1014,6 +1014,10 @@ ln -sf ../init.d/changxing60-shutdown $R/etc/rc.d/K01changxing60-shutdown
 grep -q "AT+SFUN=5" $R/opt/changxing60/bin/changxing60-off || { echo "build-rootfs: changxing60-off missing or lost CP shutdown" >&2; exit 1; }
 for k in "timeout 5 /opt/changxing60/bin/modem-ioctl stop" "echo 1 >/sys/devices/virtual/misc/wcn/devices/shutting_down" "echo 0 >/sys/class/rtc/rtc0/wakealarm"; do grep -qF "$k" $R/opt/changxing60/bin/changxing60-off || { echo "build-rootfs: changxing60-off lost $k" >&2; exit 1; }; done
 grep -q "changxing60-off hook" $R/etc/init.d/changxing60-shutdown || { echo "build-rootfs: shutdown hook does not call changxing60-off" >&2; exit 1; }
+# Bare reboot must mark /tmp/cx60-rebooting or the hook runs all-off on
+# reboot too; /usr/sbin precedes /sbin in PATH so the wrapper shadows
+# busybox reboot. Gate on the exec line, not a comment.
+grep -qF 'exec /sbin/reboot "$@"' $R/usr/sbin/reboot && [ -x $R/usr/sbin/reboot ] || { echo "build-rootfs: reboot wrapper missing/not executable" >&2; exit 1; }
 # no kernel of its own: OpenWrt kmods (6.12) and grub are unused on this device.
 # Never the vendor release: on a 6.x vendor kernel the glob would delete
 # the modules copied in above.
