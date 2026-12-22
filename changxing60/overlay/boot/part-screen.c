@@ -217,30 +217,32 @@ int main(void)
 			for (int i = 0; i < fb_w; i++) row[i] = BG;
 		}
 
-		int y = fb_h / 4;
+		/* start high enough that the elapsed line fits: at 854x480
+		 * (big=4, small=2) the stack ends at y=422 of 480 */
+		int y = fb_h / 5;
 		char title[32];
 		if (failed)
 			snprintf(title, sizeof title, "Update failed");
 		else
 			snprintf(title, sizeof title, "Updating%.*s", (int)(tick % 4), "...");
 		draw_centered(y, big, failed ? BAD : TEXT, title);
-		y += 16 * big + 24;
+		y += 16 * big + 16;
 		draw_centered(y, small, DIM, "do not power off");
-		y += 16 * small + 40;
+		y += 16 * small + 24;
 
 		/* spinner: 8 blocks in a ring, the lit one walks around */
 		if (!failed) {
 			static const int ring[8][2] = {
 				{0,-2},{1,-1},{2,0},{1,1},{0,2},{-1,1},{-2,0},{-1,-1}
 			};
-			int cx = fb_w / 2, cy = y + 32, cell = 14;
+			int cx = fb_w / 2, cy = y + 28, cell = 14;
 			for (int i = 0; i < 8; i++) {
 				int age = (tick - i) & 7;
 				u32 col = age == 0 ? ACCENT : age < 3 ? DIM : BAR_BG;
 				fill_rect(cx + ring[i][0] * cell - 5, cy + ring[i][1] * cell - 5,
 					  10, 10, col);
 			}
-			y = cy + 56;
+			y = cy + 48;
 		}
 
 		/* progress bar: stage n/5, plus a moving sheen so a long stage
@@ -253,14 +255,14 @@ int main(void)
 			int sheen = bar_x + fill + (int)((tick * 24) % (unsigned)(bar_w - fill > 48 ? bar_w - fill - 48 : 1));
 			fill_rect(sheen, y, 48, bar_h, DIM);
 		}
-		y += bar_h + 28;
+		y += bar_h + 20;
 
 		char line[192];
 		snprintf(line, sizeof line, "%s", status[0] ? status : "preparing");
 		if ((int)strlen(line) * 8 * small > fb_w - 16)
 			line[(fb_w - 16) / (8 * small)] = 0;
 		draw_centered(y, small, DIM, line);
-		y += 16 * small + 16;
+		y += 16 * small + 12;
 		snprintf(line, sizeof line, "elapsed %lds", (long)(time(NULL) - start));
 		draw_centered(y, small, DIM, line);
 
