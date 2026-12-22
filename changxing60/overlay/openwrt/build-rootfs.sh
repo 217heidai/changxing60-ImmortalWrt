@@ -1330,12 +1330,18 @@ echo "modules: $ko_count ARM64 ET_REL, vermagic $VMAGIC"
 [ -n "${OVERLAY_SHA:-}" ] || { echo "build-rootfs: OVERLAY_SHA not passed into the container" >&2; exit 1; }
 echo "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER $OVERLAY_SHA" > $R/etc/changxing60/overlay-marker
 grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER $OVERLAY_SHA" $R/etc/changxing60/overlay-marker || { echo "build-rootfs: overlay marker rev stamp failed" >&2; exit 1; }
-# sysupgrade.conf keeps the Bluetooth identity across upgrades; the
-# overlay copy is the only source, and nothing else gated it landing
-# in the image. Content, not just presence: both identity paths.
+# sysupgrade.conf is the single source for private state kept across
+# upgrades/menu-6; the overlay copy is the only source, and nothing
+# else gated it landing in the image. Gate every entry line.
 { test -f $R/etc/sysupgrade.conf && test ! -L $R/etc/sysupgrade.conf && test -s $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/sysupgrade.conf" $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/changxing60/" $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/unisoc-modem/" $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/crontabs/" $R/etc/sysupgrade.conf &&
+  grep -qx "/opt/changxing60/charge-cap" $R/etc/sysupgrade.conf &&
+  grep -qx "/opt/changxing60/charge-floor" $R/etc/sysupgrade.conf &&
   grep -qx "/etc/changxing60/bdaddr" $R/etc/sysupgrade.conf &&
-  grep -qx "/etc/changxing60/bluetooth.conf" $R/etc/sysupgrade.conf; } 2>/dev/null || { echo "build-rootfs: etc/sysupgrade.conf missing or does not keep the Bluetooth identity" >&2; exit 1; }
+  grep -qx "/etc/changxing60/bluetooth.conf" $R/etc/sysupgrade.conf; } 2>/dev/null || { echo "build-rootfs: etc/sysupgrade.conf missing or incomplete" >&2; exit 1; }
 # ufi-tools hard gate: runtime, console, init and the backend shims must ship.
 test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
 test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }

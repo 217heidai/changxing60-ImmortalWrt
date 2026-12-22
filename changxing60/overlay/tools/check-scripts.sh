@@ -344,6 +344,63 @@ check_views_runtime() {
 # this repo), or named outright by CHANGXING60_WORKFLOW, in which case a
 # missing file is a failure. Needs PyYAML; absent, this fails loudly
 # rather than passing unchecked (CI installs python3-yaml first).
+# Settings manifest regression: extract the stage script block and run
+# it on a fake root. Covers the three official sources, no-trailing-
+# newline glue, image-owned excludes, space/symlink dedup.
+check_settings() {
+    local stage="$ROOT/../installer-bundle/device-stage-part-update.sh" tmp out
+    [ -f "$stage" ] || { fail=$((fail + 1)); echo "FAIL settings (stage script missing)"; return; }
+    tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL settings (mktemp)"; return; }
+    mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/changxing60" "$tmp/root/etc/passwall" \
+        "$tmp/root/etc/smartdns" "$tmp/root/etc/nixio" "$tmp/root/lib/upgrade/keep.d" \
+        "$tmp/root/lib/apk/packages" "$tmp/root/opt/changxing60" "$tmp/root/etc/foo bar" \
+        "$tmp/root/realdir"
+    echo wifi > "$tmp/root/etc/config/wireless"
+    echo sms > "$tmp/root/etc/changxing60/sms.txt"
+    echo stamp > "$tmp/root/etc/changxing60/overlay-marker"
+    echo node > "$tmp/root/etc/passwall/nodes"
+    echo changed > "$tmp/root/etc/smartdns/custom.conf"
+    echo same > "$tmp/root/etc/smartdns/other.conf"
+    echo cert > "$tmp/root/etc/nixio/cert.pem"
+    echo 800 > "$tmp/root/opt/changxing60/charge-cap"
+    echo x > "$tmp/root/etc/foo bar/baz"
+    echo y > "$tmp/root/realdir/inner"
+    ln -s ../realdir "$tmp/root/etc/linkdir"
+    printf '/etc/changxing60/\n/etc/foo bar/' > "$tmp/root/etc/sysupgrade.conf"
+    printf '/etc/config/\n/etc/passwall/\n/etc/linkdir\n/etc/linkdir/inner' > "$tmp/root/lib/upgrade/keep.d/base"
+    printf '/etc/smartdns/custom.conf %s\n/etc/smartdns/other.conf %s\n' \
+        0000000000000000000000000000000000000000000000000000000000000000 \
+        "$(sha256sum "$tmp/root/etc/smartdns/other.conf" | cut -d' ' -f1)" \
+        > "$tmp/root/lib/apk/packages/smartdns.conffiles_static"
+    sed -n '/# BEGIN image-owned-settings-filter/,/# END image-owned-settings-filter/p' "$stage" \
+        | sed "s#/.e5-update/settings.tar#$tmp/settings.tar#g" > "$tmp/block.sh"
+    out=$(cd "$tmp/root" && view="$tmp" E5_NV_POLICY=preserve sh -eu "$tmp/block.sh" 2>&1) || {
+        fail=$((fail + 1)); echo "FAIL settings manifest run: $out"; rm -rf "$tmp"; return; }
+    local members; members=$(tar -tf "$tmp/settings.tar")
+    local want
+    for want in etc/config/wireless etc/changxing60/sms.txt etc/passwall/nodes \
+            etc/smartdns/custom.conf etc/nixio/cert.pem opt/changxing60/charge-cap \
+            "etc/foo bar/baz" etc/linkdir/inner; do
+        case "
+$members
+" in *"
+$want
+"*) pass=$((pass + 1)) ;;
+            *) fail=$((fail + 1)); echo "FAIL settings manifest missing: $want" ;;
+        esac
+    done
+    for want in etc/changxing60/overlay-marker etc/smartdns/other.conf; do
+        case "
+$members
+" in *"
+$want
+"*) fail=$((fail + 1)); echo "FAIL settings manifest should exclude: $want" ;;
+            *) pass=$((pass + 1)) ;;
+        esac
+    done
+    rm -rf "$tmp"
+}
+
 check_workflow() {
     local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
@@ -459,6 +516,7 @@ check_embedded
 check_views
 check_views_runtime
 check_workflow
+check_settings
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"

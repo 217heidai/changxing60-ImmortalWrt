@@ -76,60 +76,83 @@ tar -cf /.e5-update/firmware.tar $firmware
 # so updating from an old boot cannot overwrite the incoming image's eSIM UI.
 # BEGIN image-owned-settings-filter
 exclude=$(mktemp "${TMPDIR:-/tmp}/e5-settings-exclude.XXXXXX")
+settings_list=$(mktemp "${TMPDIR:-/tmp}/e5-settings-list.XXXXXX")
+settings_raw=$(mktemp "${TMPDIR:-/tmp}/e5-settings-raw.XXXXXX")
+settings_dirs=$(mktemp "${TMPDIR:-/tmp}/e5-settings-dirs.XXXXXX")
+trap 'rm -f "$exclude" "$settings_list" "$settings_raw" "$settings_dirs" "$settings_list.raw" "$settings_raw.raw" "$exclude.raw"; umount "$view" 2>/dev/null || :; rmdir "$view" 2>/dev/null || :' EXIT
+# Image-owned files must not ride settings.tar over the incoming image:
+# e5 version stamps, infoscreen plugins, and the changxing60 build
+# stamps inside the otherwise-preserved /etc/changxing60/.
 printf '%s\n' etc/e5-infoscreen/plugins/phone etc/e5-infoscreen/plugins/esim \
     etc/e5/image-version etc/e5/image-form etc/e5/build-time etc/e5/release.json \
-    etc/e5/build.json etc/e5/feature-port.json etc/e5/device-profile > "$exclude"
-settings_list=$(mktemp "${TMPDIR:-/tmp}/e5-settings-list.XXXXXX")
+    etc/e5/build.json etc/e5/feature-port.json etc/e5/device-profile \
+    etc/changxing60/overlay-marker etc/changxing60/apk-packages.txt \
+    etc/changxing60/vendor-candidates > "$exclude.raw"
+# tar -X gets exact + /* variants: BusyBox tar subtree exclusion is
+# unverified, cover both semantics.
+while IFS= read -r ex; do printf '%s\n%s/*\n' "$ex" "$ex"; done < "$exclude.raw" > "$exclude"
+rm -f "$exclude.raw"
+# Raw manifest to a file first (no pipeline): ash has no pipefail, and a
+# silently truncated list is exactly the lost-settings failure mode.
+# awk 1 per file so a missing trailing newline cannot glue two entries.
 {
-    [ ! -f etc/sysupgrade.conf ] || cat etc/sysupgrade.conf
+    [ ! -f etc/sysupgrade.conf ] || awk 1 etc/sysupgrade.conf
     for keep in lib/upgrade/keep.d/*; do
-        [ ! -f "$keep" ] || cat "$keep"
+        [ ! -f "$keep" ] || awk 1 "$keep"
     done
+    # Official third source: apk changed conffiles. conffiles_static
+    # lines are "<path> <sha256>"; keep only files whose hash moved.
+    for static in lib/apk/packages/*.conffiles_static; do
+        [ -f "$static" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            hash=${line##* }; name=${line% *}; rel=${name#/}
+            case "$rel" in ''|/*|..|../*|*/..|*/../*) continue ;; esac
+            [ -f "$rel" ] && [ ! -L "$rel" ] || continue
+            cur=$(sha256sum "$rel"); cur=${cur%% *}
+            [ "$cur" = "$hash" ] || echo "$name"
+        done < "$static"
+    done
+    # luci-add-conffiles dynamically adds nixio certs; mirror it.
+    echo /etc/nixio/
     printf '%s\n' /etc/changxing60/ /etc/unisoc-modem/ /etc/crontabs/ \
         /opt/changxing60/charge-cap /opt/changxing60/charge-floor
-    # Preserve policy's NV archive already includes this entire history.
-    # Original recovery builds a fresh NV archive, so retain the old
-    # history in settings.
     if [ "${E5_NV_POLICY:-preserve}" = original ] || [ ! -d opt/e5/nv ]; then
         echo /etc/e5-nv
     fi
-} | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-        -e 's#^/##' -e 's#/\*$##' -e 's#/$##' | sort -u |
+} > "$settings_raw.raw"
+sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    -e 's#^/##' -e 's#/\*$##' -e 's#/$##' "$settings_raw.raw" > "$settings_raw"
+sort -u "$settings_raw" > "$settings_list.raw"
+rm -f "$settings_raw" "$settings_raw.raw"
 while IFS= read -r name; do
     case "$name" in ''|/*|..|../*|*/..|*/../*|*\**) continue ;; esac
     [ -e "$name" ] || [ -L "$name" ] || continue
-    # Exact/prefix match against the image-owned exclude list; tar -X
-    # below still guards nested hits (e.g. a user listing all of /etc).
     skip=
     while IFS= read -r ex; do
+        case "$ex" in */'*') continue ;; esac
         case "$name" in "$ex"|"$ex"/*) skip=1; break ;; esac
     done < "$exclude"
     [ -z "$skip" ] || continue
     echo "$name"
-done > "$settings_list.raw"
-# Drop entries already covered by a kept parent directory (sorted order
-# puts parents first), so tar members are unique and non-overlapping.
-: > "$settings_list"
-kept_dirs=
+done < "$settings_list.raw" > "$settings_raw"
+# Drop entries covered by a kept parent directory. Line-based dir list
+# (space paths survive); symlinked dirs do not cover children, tar
+# stores only the link itself for them.
+: > "$settings_list"; : > "$settings_dirs"
 while IFS= read -r name; do
-    case " $kept_dirs " in *" $name "*) continue ;; esac
     covered=
-    for dir in $kept_dirs; do
-        case "$name" in "$dir"/*) covered=1; break ;; esac
-    done
+    while IFS= read -r dir; do
+        case "$name" in "$dir"|"$dir"/*) covered=1; break ;; esac
+    done < "$settings_dirs"
     [ -z "$covered" ] || continue
     echo "$name" >> "$settings_list"
-    [ ! -d "$name" ] || kept_dirs="$kept_dirs $name"
-done < "$settings_list.raw"
-rm -f "$settings_list.raw"
-[ -s "$settings_list" ]
-# OpenWrt BusyBox tar supports -X and -T, but need not support --exclude.
-if tar -cf /.e5-update/settings.tar -X "$exclude" -T "$settings_list"; then
-    rm -f "$exclude" "$settings_list"
-else
-    rm -f "$exclude" "$settings_list"
-    exit 1
-fi
+    if [ -d "$name" ] && [ ! -L "$name" ]; then echo "$name" >> "$settings_dirs"; fi
+done < "$settings_raw"
+rm -f "$settings_list.raw" "$settings_raw" "$settings_dirs"
+[ -s "$settings_list" ] || { echo 'settings manifest is empty; refusing to stage update' >&2; exit 1; }
+tar -cf /.e5-update/settings.tar -X "$exclude" -T "$settings_list"
+echo "settings.tar: $(du -k /.e5-update/settings.tar | awk '{print $1}') KiB, $(wc -l < "$settings_list") manifest entries"
+rm -f "$exclude" "$settings_list"
 # END image-owned-settings-filter
 cd /
 umount "$view"; rmdir "$view"; trap - EXIT
