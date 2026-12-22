@@ -64,18 +64,13 @@ for name in lib/firmware/wcnmodem.bin lib/firmware/gnssmodem.bin lib/firmware/wi
 done
 [ -s lib/firmware/wcnmodem.bin ] && [ -x opt/changxing60/android/vendor/bin/modem_control ]
 tar -cf /.e5-update/firmware.tar $firmware
-settings=
-for name in etc/config etc/shadow etc/passwd etc/group etc/dropbear \
-    etc/uhttpd.crt etc/uhttpd.key etc/bluetooth \
-    etc/changxing60 etc/unisoc-modem etc/crontabs etc/rc.local \
-    opt/changxing60/charge-cap opt/changxing60/charge-floor; do
-    [ ! -e "$name" ] || settings="$settings $name"
-done
-# Preserve policy's NV archive already includes this entire history. Original
-# recovery builds a fresh NV archive, so retain the old history in settings.
-if { [ "${E5_NV_POLICY:-preserve}" = original ] || [ ! -d opt/e5/nv ]; } && [ -e etc/e5-nv ]; then
-    settings="$settings etc/e5-nv"
-fi
+# Settings manifest = OpenWrt's official backup list: /etc/sysupgrade.conf
+# (user + changxing60 private state) union /lib/upgrade/keep.d/* (each
+# package's declared conffiles, e.g. etc/config, etc/shadow, etc/passwall).
+# No hardcoded copy to drift: a package that ships keep.d is preserved
+# automatically. The private paths are repeated here only as a transition
+# fallback -- this script runs on the OLD root, whose sysupgrade.conf may
+# predate them; dedup below collapses the overlap on newer roots.
 # Older initramfs updaters do not protect every integrated screen app/version
 # file after restoring /etc. Exclude image-owned files at the source as well,
 # so updating from an old boot cannot overwrite the incoming image's eSIM UI.
@@ -84,11 +79,55 @@ exclude=$(mktemp "${TMPDIR:-/tmp}/e5-settings-exclude.XXXXXX")
 printf '%s\n' etc/e5-infoscreen/plugins/phone etc/e5-infoscreen/plugins/esim \
     etc/e5/image-version etc/e5/image-form etc/e5/build-time etc/e5/release.json \
     etc/e5/build.json etc/e5/feature-port.json etc/e5/device-profile > "$exclude"
-# OpenWrt BusyBox tar supports -X, but need not support --exclude.
-if tar -cf /.e5-update/settings.tar -X "$exclude" $settings; then
-    rm -f "$exclude"
+settings_list=$(mktemp "${TMPDIR:-/tmp}/e5-settings-list.XXXXXX")
+{
+    [ ! -f etc/sysupgrade.conf ] || cat etc/sysupgrade.conf
+    for keep in lib/upgrade/keep.d/*; do
+        [ ! -f "$keep" ] || cat "$keep"
+    done
+    printf '%s\n' /etc/changxing60/ /etc/unisoc-modem/ /etc/crontabs/ \
+        /opt/changxing60/charge-cap /opt/changxing60/charge-floor
+    # Preserve policy's NV archive already includes this entire history.
+    # Original recovery builds a fresh NV archive, so retain the old
+    # history in settings.
+    if [ "${E5_NV_POLICY:-preserve}" = original ] || [ ! -d opt/e5/nv ]; then
+        echo /etc/e5-nv
+    fi
+} | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e 's#^/##' -e 's#/\*$##' -e 's#/$##' | sort -u |
+while IFS= read -r name; do
+    case "$name" in ''|/*|..|../*|*/..|*/../*|*\**) continue ;; esac
+    [ -e "$name" ] || [ -L "$name" ] || continue
+    # Exact/prefix match against the image-owned exclude list; tar -X
+    # below still guards nested hits (e.g. a user listing all of /etc).
+    skip=
+    while IFS= read -r ex; do
+        case "$name" in "$ex"|"$ex"/*) skip=1; break ;; esac
+    done < "$exclude"
+    [ -z "$skip" ] || continue
+    echo "$name"
+done > "$settings_list.raw"
+# Drop entries already covered by a kept parent directory (sorted order
+# puts parents first), so tar members are unique and non-overlapping.
+: > "$settings_list"
+kept_dirs=
+while IFS= read -r name; do
+    case " $kept_dirs " in *" $name "*) continue ;; esac
+    covered=
+    for dir in $kept_dirs; do
+        case "$name" in "$dir"/*) covered=1; break ;; esac
+    done
+    [ -z "$covered" ] || continue
+    echo "$name" >> "$settings_list"
+    [ ! -d "$name" ] || kept_dirs="$kept_dirs $name"
+done < "$settings_list.raw"
+rm -f "$settings_list.raw"
+[ -s "$settings_list" ]
+# OpenWrt BusyBox tar supports -X and -T, but need not support --exclude.
+if tar -cf /.e5-update/settings.tar -X "$exclude" -T "$settings_list"; then
+    rm -f "$exclude" "$settings_list"
 else
-    rm -f "$exclude"
+    rm -f "$exclude" "$settings_list"
     exit 1
 fi
 # END image-owned-settings-filter
