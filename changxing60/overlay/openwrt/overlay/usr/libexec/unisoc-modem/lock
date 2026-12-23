@@ -19,6 +19,14 @@
 # Without a bound, a hung net-status / lock.real hangs the plugin call (and
 # the apply lock it may hold) forever. Missing timeout must not skip work.
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
+# lock.real's apply/replay SFUN=5->4 stack restart is internal, not the
+# UFI network switch: without this, changxing60-at's netswitch intercept
+# reads SFUN=5 as user-off (down marker + ifdown wan) and its SFUN=4
+# helper can skip the redial while the radio is still coming up, leaving
+# sipa_eth0 down with the marker blocking watch/mobile-data recovery
+# (measured 2026-12-23 switching to 4G). A real user-off marker still
+# blocks the dial itself in mobile-data up().
+export CX60_AT_INTERNAL=1
 # 45 s, not 30: net-status has its own 30 s round deadline and needs
 # the margin to print its error JSON; killing it at 30 turned that
 # error into a bare "no serving cell".

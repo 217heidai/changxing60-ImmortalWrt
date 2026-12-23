@@ -544,6 +544,20 @@ check_ufi_wifi() {
     else
         fail=$((fail + 1)); echo "FAIL ufi-wifi (wifi-mac must run before openwrt-wifi-config)"
     fi
+    # Default network mode is 4G (user 2026-12-23): the lock-state seed
+    # replays at boot; a retained user choice overwrites it on upgrade.
+    if [ "$(cat "$ROOT/openwrt/overlay/etc/unisoc-modem/lock-state.d/mode" 2>/dev/null)" = 4g ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL ufi-wifi (default network mode seed must be 4g)"
+    fi
+    # lock applies/replays must bypass the netswitch SFUN intercept or
+    # switching mode/band/cell leaves sipa_eth0 down (2026-12-23).
+    if grep -q '^export CX60_AT_INTERNAL=1$' "$ROOT/openwrt/overlay/usr/libexec/unisoc-modem/lock" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL ufi-wifi (lock wrapper must export CX60_AT_INTERNAL=1)"
+    fi
 }
 
 check_workflow() {
