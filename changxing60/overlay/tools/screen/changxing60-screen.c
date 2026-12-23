@@ -604,9 +604,10 @@ static void backlight_apply(void)
  * repaints stop; any key brings the page back at exactly the step it was left on. The step itself is
  * never changed by the blank, so /etc/changxing60/backlight (and therefore the next boot) is unaffected.
  *
- * Off by default: the saving has not been measured on the device yet, and a screen that goes dark
- * on its own reads as a hang. Enable with `echo 300 > /etc/changxing60/panel-idle` (seconds; 0 = never),
- * or per-run with CHANGXING60_PANEL_IDLE. */
+ * Default 60 s since 2026-12-23 (seeded /etc/changxing60/panel-idle, user-approved; the
+ * saving is direction-only, current A/B noise swamps it). Retune with
+ * `echo 300 > /etc/changxing60/panel-idle` (seconds; 0 = never), or per-run with
+ * CHANGXING60_PANEL_IDLE. */
 static int bl_idle_s = 0;         /* seconds without a key before darkening; 0 = never */
 static int bl_idle_dark = 0;      /* backlight currently darkened by the idle timer */
 static long bl_idle_seen = 0;   /* monotonic seconds, not wall clock */   /* when a key was last pressed */

@@ -159,7 +159,15 @@ static int drm_setup(void)
 		cr.count_connectors = 1;
 		cr.mode = mode;
 		cr.mode_valid = 1;
-		if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) { close(fd); continue; }
+		if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
+			/* Retry loop: closing fd frees the dumb buffer but not
+			 * this mapping, and 31 leaked framebuffers is real RAM
+			 * in the update ramdisk. */
+			munmap(m, cd.size);
+			fb = NULL;
+			close(fd);
+			continue;
+		}
 		fprintf(stderr, "part-screen: %dx%d on card%d\n", fb_w, fb_h, n);
 		return 0;	/* fd stays open: closing it frees the fb */
 	}

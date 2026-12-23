@@ -186,12 +186,6 @@ part_update_pending() {
     printf '%s\n' "$db" > "$new/etc/e5linux/default-boot" || return 1
     log "stage=part-update default-boot=$db (both locations)"
     # END default-boot-ensure
-    # Painter evidence into the new root: /run dies at reboot and the
-    # persist window is overwritten every 15 s by the next boot, so a
-    # blind update left no part-screen log to diagnose (2026-12-23).
-    # Best-effort snapshot at 4/5 (insmod + painter start/failure are
-    # already logged by then); never fail the update over diagnostics.
-    mkdir -p "$new/root" && cp /run/part-screen.log "$new/root/part-screen.log" 2>/dev/null || true
     [ -x "$new/sbin/init" ] && [ -s "$new/lib/firmware/wcnmodem.bin" ] &&
         { dbv=$(cat "$new/etc/changxing60/default-boot" 2>/dev/null) || dbv=; [ "$dbv" = linux ] || [ "$dbv" = android ]; } &&
         [ "$(cat "$new/etc/e5linux/default-boot" 2>/dev/null)" = "$dbv" ] &&
@@ -199,6 +193,14 @@ part_update_pending() {
     (cd "$new" && for d in etc lib/firmware opt/e5; do [ ! -d "$d" ] || find "$d" -type f -exec sha256sum '{}' ';'; done) > "$ram/restored.sha256" || {
         part_fail 'restored file manifest'; return 1;
     }
+    # Painter evidence into the new root: /run dies at reboot and the
+    # persist window is overwritten every 15 s by the next boot, so a
+    # blind update left no part-screen log to diagnose (2026-12-23).
+    # Snapshot as late as the mount allows (the painter may still be in
+    # its 30 s DRM retry at 4/5; copying then would miss the outcome),
+    # after the manifest so /root is not part of the readback check.
+    # Best-effort: never fail the update over diagnostics.
+    mkdir -p "$new/root" && cp /run/part-screen.log "$new/root/part-screen.log" 2>/dev/null || true
     sync
     umount "$new" || { part_fail 'new root unmount'; return 1; }
     blockdev --flushbufs "$dev" || { part_fail 'root flush'; return 1; }

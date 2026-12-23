@@ -786,12 +786,26 @@ sed -i "s/bands: \[${q}2${q}\]/bands: [${q}1${q}]/" $hs
 sed -i "s/if (s == ${q}wpa3-transition${q}) return ${q}sae-mixed${q};/if (s == ${q}wpa3-transition${q}) return null;/" $hs
 sed -i "s/if (s == ${q}wpa3${q}) return ${q}sae${q};/if (s == ${q}wpa3${q}) return null;/" $hs
 sed -i "s/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return ${q}owe${q};/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return null;/" $hs
-sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) return ctx.error(${q}6GHz unsupported${q}, 400);/" $hs
-sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
+sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(${q}6GHz unsupported${q}, 400); }/" $hs
+sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw == ${q}160${q}) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(${q}160MHz unsupported${q}, 400); } if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
 sed -i "s/maxBandwidth.value = ${q}80${q}/maxBandwidth.value = maxBandwidth.value/" $R/usr/share/ufi-tools/www/script/main.js
+# Every config-handler reject after the first c.set must revert the staged
+# UCI delta: libuci writes /tmp/.uci on set, so a bare return left the
+# rejected submit (new SSID, hidden, ...) staged for the next wireless
+# commit by anyone to apply. try/catch so a cursor without revert still
+# answers 400 instead of throwing. The passphrase anchor is its 8~63 text.
+sed -i "s/if (!enc) return ctx.error(\(.*\), 400);/if (!enc) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
+sed -i "s/return ctx.error(\(.*8~63.*\), 400);/{ try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
+sed -i "s/if (mc < 1 || mc > 128) return ctx.error(\(.*\), 400);/if (mc < 1 || mc > 128) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
+sed -i "s/else return ctx.error(\(.*\), 400);/else { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
 grep -q "band_raw == ${q}6g${q} ? ${q}4${q} : ${q}1${q}" $hs || { echo "build-rootfs: ufi hotspot band code patch did not apply" >&2; exit 1; }
+grep -q "bands: \[${q}1${q}\]" $hs || { echo "build-rootfs: ufi hotspot default band patch did not apply" >&2; exit 1; }
 grep -q "wpa3-transition${q}) return null" $hs || { echo "build-rootfs: ufi hotspot sae reject patch did not apply" >&2; exit 1; }
+grep -q "wpa3${q}) return null" $hs || { echo "build-rootfs: ufi hotspot wpa3 reject patch did not apply" >&2; exit 1; }
+grep -q "owe-transition${q}) return null" $hs || { echo "build-rootfs: ufi hotspot owe reject patch did not apply" >&2; exit 1; }
 grep -q "6GHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 6g reject patch did not apply" >&2; exit 1; }
+grep -q "160MHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 160mhz reject patch did not apply" >&2; exit 1; }
+[ "$(grep -c "c.revert" $hs)" = 6 ] || { echo "build-rootfs: ufi hotspot revert patches did not all apply" >&2; exit 1; }
 grep -q "maxBandwidth.value = maxBandwidth.value" $R/usr/share/ufi-tools/www/script/main.js || { echo "build-rootfs: ufi bandwidth keep patch did not apply" >&2; exit 1; }
 # Preset charge-control panel (overlay script, defaults 80% stop / 70%
 # resume matching charge-cap/charge-floor): load it from index.html so

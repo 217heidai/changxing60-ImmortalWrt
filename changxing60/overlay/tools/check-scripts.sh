@@ -531,6 +531,8 @@ check_ufi_wifi() {
     local b=$ROOT/openwrt/build-rootfs.sh hw=$ROOT/openwrt/overlay/etc/init.d/changxing60-hw
     if grep -q 'ufi hotspot band code patch' "$b" 2>/dev/null &&
        grep -q 'ufi hotspot sae reject patch' "$b" &&
+       grep -q 'ufi hotspot 160mhz reject patch' "$b" &&
+       grep -q 'ufi hotspot revert patches' "$b" &&
        grep -q 'ufi bandwidth keep patch' "$b"; then
         pass=$((pass + 1))
     else
@@ -557,6 +559,17 @@ check_ufi_wifi() {
         pass=$((pass + 1))
     else
         fail=$((fail + 1)); echo "FAIL ufi-wifi (lock wrapper must export CX60_AT_INTERNAL=1)"
+    fi
+    # Panel idle default 60s (user 2026-12-23): the seed must live in
+    # openwrt/overlay, the only etc/ tree build-rootfs copies in. It was
+    # first seeded under rootfs/overlay/etc, which is inert (only
+    # rootfs/overlay/opt/changxing60 ships), so no package ever carried
+    # it and the screen never auto-darkened by default.
+    if [ "$(cat "$ROOT/openwrt/overlay/etc/changxing60/panel-idle" 2>/dev/null)" = 60 ] &&
+       [ ! -e "$ROOT/rootfs/overlay/etc/changxing60/panel-idle" ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL panel-idle (seed must be 60 in openwrt/overlay, not rootfs/overlay)"
     fi
 }
 
