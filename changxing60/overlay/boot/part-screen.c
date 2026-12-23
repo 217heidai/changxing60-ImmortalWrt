@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include "../tools/screen/drm_min.h"
 #include "../tools/screen/font8x16.h"
 #include "../tools/screen/ux_cn.h"
@@ -47,6 +48,16 @@
 
 static u32 *fb;
 static int fb_w, fb_h, fb_pitch;
+/* Double buffer + page flip, same as changxing60-screen. The painter
+ * used to draw into the single scanned buffer after SETCRTC and never
+ * present: on this DPU only the frame latched by SETCRTC (the BG fill)
+ * ever reached the panel -- #118/#120/#122 menu-6 updates showed a
+ * changed background / black screen and no Updating page, while the
+ * log proved SETCRTC itself succeeded (480x854 on card0). */
+static int drm_fd = -1, scan_buf, flip_mode = 1, present_logged;
+static u32 *fb_buf[2], fb_id_buf[2];
+static u32 crtc_saved, con_saved;
+static struct drm_mode_modeinfo mode_saved;
 static int dump_mode;
 static int disp10;		/* displayed percent x10, only ever rises */
 
@@ -475,46 +486,135 @@ static int drm_setup(void)
 
 		fb_w = mode.hdisplay;
 		fb_h = mode.vdisplay;
-		struct drm_mode_create_dumb cd;
-		memset(&cd, 0, sizeof cd);
-		cd.width = fb_w; cd.height = fb_h; cd.bpp = 32;
-		if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) { close(fd); continue; }
-		fb_pitch = cd.pitch;
-		struct drm_mode_fb_cmd fc;
-		memset(&fc, 0, sizeof fc);
-		fc.width = fb_w; fc.height = fb_h; fc.pitch = fb_pitch;
-		fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
-		if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fc) < 0) { close(fd); continue; }
-		struct drm_mode_map_dumb md;
-		memset(&md, 0, sizeof md);
-		md.handle = cd.handle;
-		if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) { close(fd); continue; }
-		void *m = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset);
-		if (m == MAP_FAILED) { close(fd); continue; }
-		fb = m;
-		for (size_t i = 0; i < cd.size / 4; i++) fb[i] = BG;
+		size_t fb_size = 0;
+		int ok = 1;
+		for (int i = 0; i < 2 && ok; i++) {
+			struct drm_mode_create_dumb cd;
+			memset(&cd, 0, sizeof cd);
+			cd.width = fb_w; cd.height = fb_h; cd.bpp = 32;
+			if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) { ok = 0; break; }
+			fb_pitch = cd.pitch;
+			fb_size = cd.size;
+			struct drm_mode_fb_cmd fc;
+			memset(&fc, 0, sizeof fc);
+			fc.width = fb_w; fc.height = fb_h; fc.pitch = fb_pitch;
+			fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
+			if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fc) < 0) { ok = 0; break; }
+			fb_id_buf[i] = fc.fb_id;
+			struct drm_mode_map_dumb md;
+			memset(&md, 0, sizeof md);
+			md.handle = cd.handle;
+			if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) { ok = 0; break; }
+			void *m = mmap(NULL, cd.size, PROT_READ | PROT_WRITE,
+				       MAP_SHARED, fd, md.offset);
+			if (m == MAP_FAILED) { ok = 0; break; }
+			fb_buf[i] = m;
+			for (size_t k = 0; k < cd.size / 4; k++) fb_buf[i][k] = BG;
+		}
+		if (!ok) {
+			/* Retry loop: closing fd frees the dumb buffers but
+			 * not these mappings, and leaked framebuffers are
+			 * real RAM in the update ramdisk. */
+			for (int i = 0; i < 2; i++)
+				if (fb_buf[i]) { munmap(fb_buf[i], fb_size); fb_buf[i] = NULL; }
+			close(fd);
+			continue;
+		}
 
 		struct drm_mode_crtc cr;
 		memset(&cr, 0, sizeof cr);
 		cr.crtc_id = crtc_id;
-		cr.fb_id = fc.fb_id;
+		cr.fb_id = fb_id_buf[0];
 		cr.set_connectors_ptr = (u64)(uintptr_t)&con_id;
 		cr.count_connectors = 1;
 		cr.mode = mode;
 		cr.mode_valid = 1;
 		if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
-			/* Retry loop: closing fd frees the dumb buffer but not
-			 * this mapping, and 31 leaked framebuffers is real RAM
-			 * in the update ramdisk. */
-			munmap(m, cd.size);
-			fb = NULL;
+			for (int i = 0; i < 2; i++)
+				{ munmap(fb_buf[i], fb_size); fb_buf[i] = NULL; }
 			close(fd);
 			continue;
 		}
+		drm_fd = fd;
+		crtc_saved = crtc_id;
+		con_saved = con_id;
+		mode_saved = mode;
+		scan_buf = 0;
+		fb = fb_buf[1];	/* draw off-screen, present() flips it in */
 		fprintf(stderr, "part-screen: %dx%d on card%d\n", fb_w, fb_h, n);
 		return 0;	/* fd stays open: closing it frees the fb */
 	}
 	return -1;
+}
+
+/* Present the finished frame (in fb_buf[scan_buf ^ 1]). Page flip is
+ * the path changxing60-screen uses on this panel; if the flip ioctl
+ * fails or never completes, re-issue SETCRTC on the drawn buffer --
+ * a modeset is the one transfer already proven to reach the panel
+ * (the BG fill showed on #118-#122). Log the path once so the next
+ * update's part-screen.log says which one carried the page. */
+static void present(void)
+{
+	if (drm_fd < 0) return;
+	if (flip_mode) {
+		struct drm_mode_crtc_page_flip pf;
+		memset(&pf, 0, sizeof pf);
+		pf.crtc_id = crtc_saved;
+		pf.fb_id = fb_id_buf[scan_buf ^ 1];
+		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+			/* Wait for completion before drawing into the
+			 * other buffer again (500 ms >> one vblank). */
+			fd_set rfds;
+			struct timeval tv = { 0, 500000 };
+			FD_ZERO(&rfds);
+			FD_SET(drm_fd, &rfds);
+			if (select(drm_fd + 1, &rfds, NULL, NULL, &tv) > 0) {
+				char buf[256];
+				ssize_t n = read(drm_fd, buf, sizeof buf);
+				for (ssize_t off = 0;
+				     n > 0 && off + (ssize_t)sizeof(struct drm_event) <= n; ) {
+					struct drm_event *e = (struct drm_event *)(buf + off);
+					if (e->type == DRM_EVENT_FLIP_COMPLETE) {
+						scan_buf ^= 1;
+						fb = fb_buf[scan_buf ^ 1];
+						if (!present_logged) {
+							present_logged = 1;
+							fprintf(stderr, "part-screen: presenting via page flip\n");
+						}
+						return;
+					}
+					if (e->length < sizeof(struct drm_event)) break;
+					off += e->length;
+				}
+			}
+			fprintf(stderr, "part-screen: page flip never completed, switching to SETCRTC present\n");
+		} else {
+			fprintf(stderr, "part-screen: page flip unavailable (%s), switching to SETCRTC present\n",
+				strerror(errno));
+		}
+		flip_mode = 0;
+	}
+	struct drm_mode_crtc cr;
+	memset(&cr, 0, sizeof cr);
+	cr.crtc_id = crtc_saved;
+	cr.fb_id = fb_id_buf[scan_buf ^ 1];
+	cr.set_connectors_ptr = (u64)(uintptr_t)&con_saved;
+	cr.count_connectors = 1;
+	cr.mode = mode_saved;
+	cr.mode_valid = 1;
+	if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr) == 0) {
+		scan_buf ^= 1;
+		fb = fb_buf[scan_buf ^ 1];
+		if (!present_logged) {
+			present_logged = 1;
+			fprintf(stderr, "part-screen: presenting via SETCRTC\n");
+		}
+	} else if (!present_logged) {
+		present_logged = 1;
+		fprintf(stderr, "part-screen: present SETCRTC failed (%s), page may stay blind\n",
+			strerror(errno));
+	}
 }
 
 static int backlight_max(void)
@@ -686,6 +786,7 @@ int main(int argc, char **argv)
 
 		render(stage, failed, last_stage ? last_stage : 1,
 		       elapsed_shown, tick, status);
+		present();
 
 		/* FAILED held long enough to read, then yield the panel:
 		 * exiting closes the DRM fd and drops master. */
