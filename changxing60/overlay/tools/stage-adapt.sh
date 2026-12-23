@@ -50,16 +50,9 @@ crypto	sha1-ce.ko
 crypto	twofish_common.ko
 crypto	twofish_generic.ko
 misc	apsys-dvfs.ko
-misc	ion_cma_heap.ko
-misc	ion_ipc_trusty.ko
-misc	ledtrig-pattern.ko
-misc	misc_sprd_uid.ko
-misc	sensorhub.ko
 misc	sprd-dma.ko
-misc	sprd_map.ko
 misc	virt-dma.ko
 misc	zte_bootreason.ko
-misc	zte_stats_info.ko
 EOF
 }
 
@@ -82,7 +75,7 @@ build() {
 	[ -s "$BUILD/.tree-ko" ] || die "out-linux holds no .ko -- build the kernel first"
 	: > "$BUILD/opt/manifest.tsv"
 	# The loaders themselves say what to stage and in what order (group_misc's order is load-bearing:
-	# virt-dma before sprd-dma, ion_ipc_trusty before ion_cma_heap), so the manifest is read off them
+	# virt-dma before sprd-dma), so the manifest is read off them
 	# rather than kept as a second list that can drift.  modules_list() below is the expected set, and
 	# cross_check() compares the two -- which is how a module added to a loader without being staged
 	# (or staged without a loader that would ever load it) gets caught here instead of on the device.

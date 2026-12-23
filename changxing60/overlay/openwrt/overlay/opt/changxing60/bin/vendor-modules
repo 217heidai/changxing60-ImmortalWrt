@@ -9,8 +9,7 @@
 # Groups (the Android-vs-OpenWrt table behind this list is docs/changxing60/drivers.md):
 #   crypto   CPU crypto offload (AES/PMULL/GHASH/SHA1/ARC4/Twofish). No probe and no device node: it
 #            only makes the kernel's crypto API faster, which is what WPA, OpenVPN and Clash pay for.
-#   misc     Vendor glue Android loads at boot: sensor hub, ION heaps, DMA engine, AP/DPU/GSP DVFS,
-#            uid/stats/bootreason and the status-LED pattern trigger.
+#   misc     Vendor glue Android loads at boot: DMA engine, AP/DPU/GSP DVFS, bootreason.
 #
 # ONLY crypto is in GROUPS, because one of the misc modules arms a timer with a NULL
 # callback and takes the kernel down with `CFI failure (target: 0x0)` about three seconds after it
@@ -104,11 +103,11 @@ group_crypto() {
 
 group_misc() {
 	# Order matters where one module registers a provider another probes against: virt-dma
-	# before sprd-dma, ion_ipc_trusty before ion_cma_heap. zlog (bootreason, sensorhub) and
-	# kfifo_buf/sipc-core/soc_id/systimer are already up from the boot set.
+	# before sprd-dma. zlog (bootreason) and kfifo_buf/sipc-core/soc_id/systimer are
+	# already up from the boot set. sensorhub/ion/ledtrig/zte_stats/sprd_uid/sprd_map
+	# killed 2026-12-23: never loaded on this hotspot, .ko slimmed in build-rootfs.sh.
 	rc=0
-	for m in virt-dma sprd-dma apsys-dvfs sprd_map misc_sprd_uid ion_ipc_trusty ion_cma_heap \
-	         zte_bootreason zte_stats_info ledtrig-pattern sensorhub; do
+	for m in virt-dma sprd-dma apsys-dvfs zte_bootreason; do
 		load $m.ko || rc=1
 	done
 	return $rc

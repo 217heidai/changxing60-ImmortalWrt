@@ -1050,7 +1050,8 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sprd-dmaengine-pcm audio-dsp-dump audio-pipe sprd-compr-2stage-dma \
          sprd_audcp_boot sprd_audcp_dvfs snd-soc-sprd-vbc-fe snd-soc-sprd-pa-ucp1301 \
          snd-soc-aw883xx zte_tpd lcd_state_notify sc27xx-vibra \
-         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd; do
+         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd \
+         sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map; do
     rm -f $M/$m.ko
 done
 # ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only
