@@ -1,0 +1,74 @@
+--- a/kernel/patches/logspam-quiet.patch
++++ b/kernel/patches/logspam-quiet.patch
+@@ -200,4 +200,71 @@
+ +			pr_debug("sprd_wdt:alarm_cancel end\n");
+  		}
+  	}
+  }
++changxing60: extend logspam-quiet to the modules this device actually loads.
++Upstream patch quiets charger-manager.c, but CONFIG_CHARGER_MANAGER is off here;
++sprd-charger-manager.ko builds from charger-manager-sqc-v8.c, whose work_cycle/
++new_uisoc/capacity-orig lines print at info every 15s (measured 10/min), plus
++charger_policy dc-psy failures (12/min) and a second FGU test.. site (4/min).
++Level-only changes to dev_dbg/pr_debug; dynamic_debug brings them back.
++
++--- a/drivers/power/supply/charger-manager-sqc-v8.c
+++++ b/drivers/power/supply/charger-manager-sqc-v8.c
++@@ -4932,7 +4932,7 @@ static void cm_get_uisoc(struct charger_manager *cm, int *uisoc)
++ 		/* Raise cap a bit, default by *101/96 + 0.5, the affect is real 94.6% raised to 100%*/
++ 		cap_new  = cm->desc->cap;
++ 		cap_new = DIV_ROUND_CLOSEST(cap_new * 101, cm->desc->fullbatt_advance_level);
++-		dev_info(cm->dev, "capacity orig: %d, new: %d\n", cm->desc->cap, cap_new);
+++		dev_dbg(cm->dev, "capacity orig: %d, new: %d\n", cm->desc->cap, cap_new);
++ 
++ 		if (cap_new > 100)
++ 			cap_new = 100;
++@@ -7682,7 +7682,7 @@ static void cm_batt_works(struct work_struct *work)
++ 		uvlo_check_cnt = 0;
++ 	}
++ 
++-	dev_info(cm->dev, "work_cycle = %ds, cap_one_time = %ds\n",
+++	dev_dbg(cm->dev, "work_cycle = %ds, cap_one_time = %ds\n",
++ 		 work_cycle, cm->desc->cap_one_time);
++ 
++ 	if (batt_uV < CM_UVLO_CALIBRATION_VOLTAGE_THRESHOLD) {
++@@ -7690,7 +7690,7 @@ static void cm_batt_works(struct work_struct *work)
++ 		schedule_delayed_work(&cm->uvlo_work, msecs_to_jiffies(100));
++ 	}
++ 
++-	dev_info(cm->dev, "new_uisoc = %d, old_uisoc = %d\n", fuel_cap, cm->desc->cap);
+++	dev_dbg(cm->dev, "new_uisoc = %d, old_uisoc = %d\n", fuel_cap, cm->desc->cap);
++ 
++ 	if (fuel_cap != cm->desc->cap) {
++ 		/*power_supply_changed use ui_cap update strategy*/
++--- a/drivers/power/supply/sc27xx_fuel_gauge.c
+++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
++@@ -3229,7 +3229,7 @@ static void sc27xx_fgu_capacity_calibration(struct sc27xx_fgu_data *data, bool i
++ 	     data->chg_sts == POWER_SUPPLY_STATUS_CHARGING) ||
++ 	    data->bat_temp <= SC27XX_FGU_LOW_TEMP_REGION) {
++ 		sc27xx_fgu_adjust_uusoc_vbat(data);
++-		dev_info(data->dev, "%s,%d test..\n", __func__, __LINE__);
+++		dev_dbg(data->dev, "%s,%d test..\n", __func__, __LINE__);
++ 		return;
++ 	}
++ 
++--- a/drivers/vendor/common/power/charger_policy_service.c
+++++ b/drivers/vendor/common/power/charger_policy_service.c
++@@ -347,7 +347,7 @@ static int charger_policy_get_prop_by_name(const char *name, enum power_supply_p
++ 
++ 	psy = power_supply_get_by_name(name);
++ 	if (!psy) {
++-		pr_policy("get %s psy failed!!\n", name);
+++		pr_debug("policy: %s(): get %s psy failed!!\n", __func__, name);
++ 		goto failed_loop;
++ 	}
++ 
++@@ -545,7 +545,7 @@ static bool charger_policy_check_usb_present(struct charger_policy_info *policy_
++ 	rc = charger_policy_get_prop_by_name("dc",
++ 						POWER_SUPPLY_PROP_PRESENT, &dc_present);
++ 	if (rc < 0) {
++-		pr_policy("Get dc present failed\n");
+++		pr_debug("policy: %s(): Get dc present failed\n", __func__);
++ 	}
++ 
++ 	return (usb_present || dc_present) ? true : false;
