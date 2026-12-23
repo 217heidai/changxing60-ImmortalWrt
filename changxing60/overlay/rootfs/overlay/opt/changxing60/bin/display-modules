@@ -65,11 +65,11 @@ done
 if [ -n "$drm_loaded" ] || [ -d /sys/bus/platform/drivers/sprd-drm ]; then
     # Wait for the sprd card, not card0: card0 may be the GPU while
     # sprd-drm is still probing into card1.
-    for n in $(seq 1 10); do
+    for n in $(seq 1 50); do
         for c in /sys/class/drm/card[0-9]*; do
             case $(readlink "$c/device/driver" 2>/dev/null) in *sprd*) break 2 ;; esac
         done
-        sleep 1
+        sleep 0.2 2>/dev/null || sleep 1
     done
 fi
 # card0 alone is not proof: another DRM device (GPU) can own card0 while

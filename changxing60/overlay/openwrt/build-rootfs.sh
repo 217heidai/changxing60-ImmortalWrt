@@ -904,7 +904,7 @@ fi
 [ -d /in/android-gpu-subset ] && cp -a /in/android-gpu-subset/. $R/opt/changxing60/android/
 # Internal-panel display stack: six external modules built by kernel/build-internal-display.sh
 # (sprd-drm, sprd-vpu-pd, pwm-sprd, unisoc-iommu, zte_lcdbl_vsp_vsn, trusty-ipc) that are NOT part
-# of the 109-module boot set, plus the status-page binary. They load at S95 from
+# of the 109-module boot set, plus the status-page binary. They load at S19 from
 # /opt/changxing60/bin/display-modules, not at boot, so a broken panel cannot stop the device booting.
 if [ -d /in/display ]; then
     # Copy exactly the four external modules, by name: copying the
@@ -1239,7 +1239,7 @@ if [ -n "$keys" ]; then
     exit 1
 fi
 # Display module hard gate, after the slimming pass: display-modules
-# loads exactly these six at S95 and only logs MISSING per module, so
+# loads exactly these six at S19 and only logs MISSING per module, so
 # an absent /in/display (or a short set, or a slimming entry naming
 # one) shipped a dark panel with every job green. Four come from
 # build-internal-display.sh via /in/display; unisoc-iommu and
