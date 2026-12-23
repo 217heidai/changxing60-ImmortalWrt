@@ -91,7 +91,7 @@ See the upstream repositories for their license files.
 
 ## Screenshots
 
-![changxing60 screen](docs/screenshots/changxing60-screen.png)
+![changxing60 UX: home, no internet, network closed, power menu, updating, update failed](docs/screenshots/changxing60-ux.png)
 
 ![LuCI status](docs/screenshots/luci-status.png)
 
