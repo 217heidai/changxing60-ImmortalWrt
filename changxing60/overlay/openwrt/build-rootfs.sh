@@ -1057,15 +1057,19 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sprd-dmaengine-pcm audio-dsp-dump audio-pipe sprd-compr-2stage-dma \
          sprd_audcp_boot sprd_audcp_dvfs snd-soc-sprd-vbc-fe snd-soc-sprd-pa-ucp1301 \
          snd-soc-aw883xx zte_tpd lcd_state_notify sc27xx-vibra \
-         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd \
-         sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map \
+         leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd; do
+    # Old list: some names (audio_mem et al.) are already absent from the
+    # shipped module set, so rm -f; absence is not an error here.
+    rm -f $M/$m.ko
+done
+# 2026-12-23 additions (7+17+3): gated, a typo/renamed module must fail
+# the build here, not silently ship. Exact $M/<name>.ko path, so generic
+# names (core/gpio/pinctrl) can only match their own file.
+for m in sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map \
          sc2355_sdio_wlan sprd_wlan ims_bridge ims_bridge_t sprd_apdu_r3p0 trusty-tui \
          sprd_disp_pm_domain_sharkl3 sprd-top-dvfs sprd_pmic_smpl sprd_net_helper pwm_bl \
          i2c-sprd-hw core gpio pinctrl lzo lzo-rle \
          gnss_common_ctl_all gnss_dbg gnss_pmnotify_ctl; do
-    # Gate, not rm -f: a typo/renamed module must fail the build here,
-    # not silently ship. Exact $M/<name>.ko path, so generic names
-    # (core/gpio/pinctrl) can only match their own file.
     [ -f $M/$m.ko ] || { echo "slim: $m.ko not found in $M (typo or kernel rename?)" >&2; exit 1; }
     rm $M/$m.ko
 done
