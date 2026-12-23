@@ -1,0 +1,464 @@
+#!/bin/sh
+# changxing60-net-toggle close|open|status|reconcile -- extreme power saving
+# from the panel: hotspot off, modem radio off, CPU governors at powersave;
+# and back.
+#
+#   close      save state, wifi off, AT+SFUN=5, governors powersave, set flag
+#   open       restore governors (best-effort), wifi back as it was,
+#              AT+SFUN=4 unless the modem was user-off before close, clear flag
+#   status     print closed|open; exit 0 = closed, 1 = open, 2 = usage error
+#   reconcile  boot only (changxing60-hw S12, before netifd): a state file
+#              with no /run flag means the box rebooted (or was upgraded)
+#              while closed -- put the wifi UCI back so this boot comes up
+#              open, and drop the state. Modem/governor need nothing: both
+#              follow their normal boot paths.
+#
+# The flag /run/changxing60-net-closed is the state the panel reads: present
+# = closed. /run is tmpfs, so a reboot always comes up open. The pre-close
+# values therefore live in /etc/changxing60/net-toggle.state, which survives
+# the reboot (and menu-6 updates: /etc/changxing60/ is in sysupgrade.conf)
+# precisely so reconcile can undo the one persistent change close makes --
+# wireless.ap0.disabled=1 is committed UCI, and without the saved value a
+# reboot while closed left wifi off for good, with the next close saving
+# disabled=1 as the "original" and self-recovery gone.
+#
+# A state file with no flag outside boot is an interrupted close (killed
+# between save_state and the flag, or a rollback that could not finish):
+# close/open recover from it first instead of overwriting the only copy of
+# the original values.
+#
+# Nothing here invents a second mechanism; each step reuses the one the UFI
+# page / boot already uses, so the watchers stay consistent:
+#   * WiFi: wireless.ap0.disabled=1 + commit + `wifi down`, under the same
+#     /var/run/changxing60-wifi.lock hotspot-watch/wifi-fix repair under
+#     (they re-check wifi_disabled() after taking it, so a repair that was
+#     queued behind a close cannot bring the AP back up). Success is judged
+#     by the AP's state (wlan0 gone / hostapd answering), not the wifi
+#     script's exit code, and the script runs under a timeout so a wedged
+#     netifd cannot hold the locks for ever. ap0 is the only AP iface
+#     (openwrt-wifi-config).
+#   * Modem: AT+SFUN=5/4 through changxing60-at WITHOUT CX60_AT_INTERNAL, the
+#     exact path the UFI network switch takes: the intercept writes the
+#     `user` down-marker synchronously (mobile-data watch will not redial)
+#     and its background helper ifdowns wan once CFUN reads off. On open the
+#     on-helper ifdowns, clears the marker, ifups and verifies bearer+data
+#     with one retry. That helper is async (6 s delay, up to ~2 min of
+#     verify), so `open` returning 0 means "radio on, redial in flight",
+#     not "data back". Same for close: wan ifdown lands ~6 s after return.
+#     If the modem was already user-off before close (UFI switch), open
+#     leaves it off: restoring means back to how it was, not forcing it on.
+#   * CPU: scaling_governor=powersave per policy. scaling_max_freq is
+#     thermal-guard's alone and is not touched; it keeps stepping the cap
+#     while closed and whatever it settles on is correct when we reopen.
+#     On open the governor restore is best-effort: a policy that refuses
+#     must not block wifi/modem recovery, the only way back.
+#   * USB management (NCM/ssh) is not touched at all.
+#
+# Failure handling: close rolls back whatever it already did, in reverse,
+# and only then reports failure. If the rollback itself cannot complete the
+# flag and state are KEPT (the box is closer to closed than open, and `open`
+# is the recovery path that knows the saved values); a clean rollback
+# removes both. open never rolls back toward closed: on failure the flag
+# and state stay, and re-running open redoes each step harmlessly.
+#
+# Paths/commands are overridable for fake-tree tests, like power-policy's:
+# CHANGXING60_NET_TOGGLE_{FLAG,STATE,LOG,LOCK,WIFI_LOCK,MOBILE_MARKER,
+# AT_BIN,POWER_POLICY,CPUFREQ,SYS_NET,WIFI_TIMEOUT};
+# uci/wifi/ubus/flock/timeout come from PATH. Defaults are the device truth.
+
+set -u
+
+FLAG=${CHANGXING60_NET_TOGGLE_FLAG:-/run/changxing60-net-closed}
+STATE=${CHANGXING60_NET_TOGGLE_STATE:-/etc/changxing60/net-toggle.state}
+LOG=${CHANGXING60_NET_TOGGLE_LOG:-/tmp/cx60-net-toggle.log}
+LOCK=${CHANGXING60_NET_TOGGLE_LOCK:-/run/changxing60-net-toggle.lock}
+WIFI_LOCK=${CHANGXING60_NET_TOGGLE_WIFI_LOCK:-/var/run/changxing60-wifi.lock}
+MOBILE_MARKER=${CHANGXING60_NET_TOGGLE_MOBILE_MARKER:-/run/changxing60-mobile-data-down}
+AT_BIN=${CHANGXING60_NET_TOGGLE_AT_BIN:-/opt/changxing60/bin/changxing60-at}
+POWER_POLICY=${CHANGXING60_NET_TOGGLE_POWER_POLICY:-/opt/changxing60/bin/power-policy}
+CPUFREQ=${CHANGXING60_NET_TOGGLE_CPUFREQ:-/sys/devices/system/cpu/cpufreq}
+SYS_NET=${CHANGXING60_NET_TOGGLE_SYS_NET:-/sys/class/net}
+WIFI_TIMEOUT=${CHANGXING60_NET_TOGGLE_WIFI_TIMEOUT:-30}
+
+log() {
+	printf '%s net-toggle: %s\n' "$(date '+%F %T' 2>/dev/null)" "$*" >> "$LOG" 2>/dev/null
+	printf '%s\n' "$*"
+}
+
+# One toggle at a time (panel double-tap, or close racing open). fd 9 is
+# closed for every child below (9<&-): changxing60-at's intercept spawns a
+# background helper that would otherwise inherit the lock and hold it for
+# the whole redial verify, stalling the next toggle. hotspot-watch does
+# the same for its wifi lock. Bounded wait: a wedged holder must surface
+# as an error, not a panel action that never returns.
+take_lock() {
+	exec 9>>"$LOCK" || return 1
+	flock -w 120 9 || return 1
+}
+
+# The shared wifi repair lock (fd 8), held only around the wifi step so a
+# hotspot-watch repair and a toggle cannot interleave down/up sequences.
+# A directory here is the pre-flock lock left by an older version, same
+# handling as hotspot-watch: a live owner wins, a dead one is cleared.
+wifi_lock() {
+	if [ -d "$WIFI_LOCK" ]; then
+		_lp=$(cat "$WIFI_LOCK/pid" 2>/dev/null) || _lp=
+		if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
+			log "wifi repair already running (pid $_lp)"
+			return 1
+		fi
+		rm -rf "$WIFI_LOCK"
+	fi
+	exec 8>>"$WIFI_LOCK" || return 1
+	flock -w 60 8 || { exec 8>&-; return 1; }
+}
+wifi_unlock() {
+	flock -u 8 2>/dev/null
+	exec 8>&-
+}
+
+# --- saved state -----------------------------------------------------------
+# STATE lines: wifi_disabled_present=0|1, wifi_disabled=<value>,
+# mobile_user_off=0|1, gov <policy-name>=<governor> (one per policy).
+
+save_state() {
+	# ap0 must exist as a section: `uci set wireless.ap0.disabled=1` on a
+	# missing section would create a typeless one and corrupt the config.
+	uci -q get wireless.ap0 >/dev/null 2>&1 8<&- 9<&- || {
+		log "close: wireless.ap0 section missing, refusing"
+		return 1
+	}
+	_wd=$(uci -q get wireless.ap0.disabled 2>/dev/null 8<&- 9<&-)
+	if [ $? -eq 0 ]; then _wdp=1; else _wdp=0; _wd=; fi
+	# Modem already user-off (UFI switch) before close: open must not
+	# turn it back on. The intercept writes `user` for that, empty for
+	# teardown; only `user` is a choice to preserve.
+	_muo=0
+	_m=$(cat "$MOBILE_MARKER" 2>/dev/null) || _m=
+	case $_m in user*) _muo=1 ;; esac
+	mkdir -p "${STATE%/*}" 2>/dev/null || {
+		log "close: cannot create ${STATE%/*}"
+		return 1
+	}
+	_tmp=$STATE.tmp.$$
+	{
+		printf 'wifi_disabled_present=%s\n' "$_wdp"
+		printf 'wifi_disabled=%s\n' "$_wd"
+		printf 'mobile_user_off=%s\n' "$_muo"
+		for _p in "$CPUFREQ"/policy*; do
+			[ -d "$_p" ] || continue
+			_g=$(cat "$_p/scaling_governor" 2>/dev/null)
+			[ -n "$_g" ] || { log "close: ${_p##*/} governor unreadable, skipping it"; continue; }
+			printf 'gov %s=%s\n' "${_p##*/}" "$_g"
+		done
+	} > "$_tmp" 2>/dev/null && mv "$_tmp" "$STATE" 2>/dev/null || {
+		rm -f "$_tmp"
+		log "close: cannot write $STATE"
+		return 1
+	}
+	sync
+}
+
+# Sets SW_P (0/1) and SW_V from the saved wifi disabled; 0/empty when unknown.
+saved_wifi() {
+	SW_P=0; SW_V=
+	[ -r "$STATE" ] || return 0
+	while IFS='=' read -r _k _val || [ -n "${_k:-}" ]; do
+		case $_k in
+		wifi_disabled_present) SW_P=$_val ;;
+		wifi_disabled) SW_V=$_val ;;
+		esac
+	done < "$STATE"
+}
+
+saved_mobile_user_off() {
+	[ -r "$STATE" ] && grep -qx 'mobile_user_off=1' "$STATE" 2>/dev/null
+}
+
+# Restore every saved governor. Returns 1 if any write failed, 2 if the
+# state file held no governor lines at all (caller decides the fallback).
+restore_governors() {
+	_n=0; _bad=0
+	[ -r "$STATE" ] || return 2
+	while read -r _k _rest || [ -n "${_k:-}" ]; do
+		[ "$_k" = gov ] || continue
+		_pol=${_rest%%=*}; _gov=${_rest#*=}
+		case $_pol in policy*[!0-9]*|'') continue ;; esac
+		case $_gov in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+		_n=$((_n + 1))
+		[ -d "$CPUFREQ/$_pol" ] || { log "open: $_pol gone, skipping governor restore"; continue; }
+		echo "$_gov" > "$CPUFREQ/$_pol/scaling_governor" 2>/dev/null ||
+			{ log "open: cannot restore $_pol governor=$_gov"; _bad=1; }
+	done < "$STATE"
+	[ "$_n" -gt 0 ] || return 2
+	[ "$_bad" -eq 0 ]
+}
+
+# Governor restore that never blocks recovery: log and move on.
+restore_governors_best_effort() {
+	restore_governors
+	case $? in
+	0) ;;
+	2)
+		log "open: no saved governors, power-policy apply"
+		"$POWER_POLICY" apply >>"$LOG" 2>&1 8<&- 9<&- ||
+			log "open: power-policy apply failed (continuing)"
+		;;
+	*) log "open: governor restore incomplete (continuing)" ;;
+	esac
+	return 0
+}
+
+# --- steps -----------------------------------------------------------------
+
+# AP really up: interface exists and hostapd answers for it. The hostapd
+# process itself is global and stays resident with no BSS (measured
+# 2026-12-23), so pidof is not a test; wlan0's existence is the down test.
+ap_up() {
+	[ -e "$SYS_NET/wlan0" ] &&
+		ubus call hostapd.wlan0 get_status >/dev/null 2>&1 8<&- 9<&-
+}
+ap_down() {
+	[ ! -e "$SYS_NET/wlan0" ]
+}
+
+# $1 = up|down, $2 = seconds to wait for that state.
+wait_ap() {
+	_i=0
+	while [ "$_i" -lt "$2" ]; do
+		if [ "$1" = up ]; then ap_up && return 0; else ap_down && return 0; fi
+		sleep 1
+		_i=$((_i + 1))
+	done
+	if [ "$1" = up ]; then ap_up; else ap_down; fi
+}
+
+wifi_cmd() { # $1 = up|down; bounded, rc is advisory (state is the verdict)
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$WIFI_TIMEOUT" wifi "$1" >>"$LOG" 2>&1 8<&- 9<&-
+	else
+		wifi "$1" >>"$LOG" 2>&1 8<&- 9<&-
+	fi
+	_rc=$?
+	[ "$_rc" -eq 0 ] || log "wifi $1 rc=$_rc (judging by AP state)"
+	return 0
+}
+
+# Put wireless.ap0.disabled back to the saved value in UCI only.
+wifi_uci_restore() {
+	saved_wifi
+	if [ "$SW_P" = 1 ]; then
+		uci -q set "wireless.ap0.disabled=$SW_V" 8<&- 9<&- || return 1
+	else
+		# delete of an absent option exits 1 on this uci (see
+		# changxing60-usb-mode); absent is exactly what we want here.
+		uci -q delete wireless.ap0.disabled 8<&- 9<&- || true
+	fi
+	uci -q commit wireless 8<&- 9<&-
+}
+
+wifi_off() {
+	wifi_lock || { log "close: cannot take wifi lock"; return 1; }
+	uci -q set wireless.ap0.disabled=1 8<&- 9<&- &&
+		uci -q commit wireless 8<&- 9<&- || { wifi_unlock; return 1; }
+	if ap_down; then
+		wifi_unlock
+		return 0
+	fi
+	_wifi_down_attempted=1
+	wifi_cmd down
+	wait_ap down 10
+	_rc=$?
+	wifi_unlock
+	[ "$_rc" -eq 0 ] || log "close: AP still up after wifi down"
+	return "$_rc"
+}
+
+# Restore ap0.disabled to the saved value and bring the AP back -- unless it
+# was disabled before close, in which case "back" means staying off.
+wifi_restore() {
+	wifi_lock || { log "open: cannot take wifi lock"; return 1; }
+	wifi_uci_restore || { wifi_unlock; return 1; }
+	saved_wifi
+	if [ "$SW_P" = 1 ] && [ "$SW_V" = 1 ]; then
+		log "wifi was disabled before close, leaving it off"
+		wifi_unlock
+		return 0
+	fi
+	if ap_up; then
+		wifi_unlock
+		return 0
+	fi
+	wifi_cmd up
+	wait_ap up 30
+	_rc=$?
+	wifi_unlock
+	[ "$_rc" -eq 0 ] || log "open: AP not up after wifi up"
+	return "$_rc"
+}
+
+# No CX60_AT_INTERNAL: deliberately the UFI switch path (see header).
+mobile() { # $1 = 5 (off) | 4 (on)
+	_out=$( ( unset CX60_AT_INTERNAL; exec "$AT_BIN" -t 20 "AT+SFUN=$1" ) 2>&1 8<&- 9<&- )
+	_rc=$?
+	log "AT+SFUN=$1 rc=$_rc ${_out:+[$_out]}"
+	[ "$_rc" -eq 0 ]
+}
+
+# Modem back on, unless it was user-off before close.
+mobile_restore() {
+	if saved_mobile_user_off; then
+		log "modem was user-off before close, leaving it off"
+		return 0
+	fi
+	mobile 4
+}
+
+governors_powersave() {
+	_n=0
+	for _p in "$CPUFREQ"/policy*; do
+		[ -d "$_p" ] || continue
+		if [ -r "$_p/scaling_available_governors" ] &&
+			! tr ' ' '\n' < "$_p/scaling_available_governors" | grep -qx powersave; then
+			log "close: ${_p##*/} has no powersave governor"
+			return 1
+		fi
+		echo powersave > "$_p/scaling_governor" 2>/dev/null ||
+			{ log "close: cannot set ${_p##*/} governor=powersave"; return 1; }
+		_n=$((_n + 1))
+	done
+	[ "$_n" -gt 0 ] || log "close: no cpufreq policies, governor step vacuous"
+	return 0
+}
+
+# --- close / open ----------------------------------------------------------
+
+# State with no flag: an interrupted close left the box somewhere between
+# open and closed, with the original values only in STATE. Put everything
+# back and clear it; on failure keep STATE so the next attempt still can.
+recover_residue() {
+	log "recovering interrupted close from $STATE"
+	restore_governors_best_effort
+	wifi_restore || { log "residue: wifi restore failed, state kept"; return 1; }
+	mobile_restore || { log "residue: AT+SFUN=4 failed, state kept"; return 1; }
+	rm -f "$FLAG" "$STATE"
+	log "residue recovered"
+	return 0
+}
+
+close() {
+	if [ -e "$FLAG" ]; then
+		log "close: already closed"
+		return 0
+	fi
+	if [ -e "$STATE" ]; then
+		recover_residue || return 1
+	fi
+	save_state || return 1
+
+	_wifi_uci=0; _wifi_down_attempted=0; _mobile=0; _cpu=0
+	_fail=
+	_wifi_uci=1
+	wifi_off || _fail="wifi off"
+	if [ -z "$_fail" ]; then
+		# Marked attempted before the call: the intercept writes the
+		# user down-marker even if the AT itself then fails, so
+		# rollback owes an SFUN=4 either way (unless it was user-off
+		# already, which mobile_restore preserves).
+		_mobile=1
+		mobile 5 || _fail="AT+SFUN=5"
+	fi
+	if [ -z "$_fail" ]; then
+		_cpu=1
+		governors_powersave || _fail="governors powersave"
+	fi
+	if [ -z "$_fail" ]; then
+		: > "$FLAG" 2>/dev/null || _fail="write $FLAG"
+	fi
+	if [ -z "$_fail" ]; then
+		log "close: done (wan ifdown follows via at helper)"
+		return 0
+	fi
+
+	log "close: $_fail failed, rolling back"
+	_bad=0
+	if [ "$_cpu" = 1 ]; then
+		restore_governors || [ $? -eq 2 ] || _bad=1
+	fi
+	if [ "$_mobile" = 1 ]; then
+		mobile_restore || _bad=1
+	fi
+	if [ "$_wifi_uci" = 1 ]; then
+		if [ "$_wifi_down_attempted" = 1 ]; then
+			wifi_restore || _bad=1
+		else
+			# AP never went down; putting UCI back is enough,
+			# a wifi up would only bounce a running AP.
+			wifi_lock && { wifi_uci_restore || _bad=1; wifi_unlock; } || _bad=1
+		fi
+	fi
+	if [ "$_bad" = 1 ]; then
+		# Keep flag+state: open is the recovery path (see header).
+		: > "$FLAG" 2>/dev/null
+		log "close: rollback incomplete, flag kept -- run open to recover"
+	else
+		rm -f "$FLAG" "$STATE"
+		log "close: rolled back clean"
+	fi
+	return 1
+}
+
+open() {
+	if [ ! -e "$FLAG" ]; then
+		if [ -e "$STATE" ]; then
+			recover_residue
+			return $?
+		fi
+		log "open: not closed"
+		return 0
+	fi
+	restore_governors_best_effort
+	wifi_restore || { log "open: wifi restore failed, flag kept for retry"; return 1; }
+	mobile_restore || { log "open: AT+SFUN=4 failed, flag kept for retry"; return 1; }
+	rm -f "$FLAG" "$STATE"
+	log "open: done (redial continues in at on-helper)"
+	return 0
+}
+
+# Boot only, before netifd (changxing60-hw S12): the box rebooted or was
+# upgraded while closed, so /run is fresh and open, but the committed
+# wireless.ap0.disabled=1 and the saved state survived. Restore the UCI
+# value so netifd brings the AP up as it was; modem and governors follow
+# their normal boot paths. Not a mid-boot recovery -- that is `open`.
+reconcile() {
+	if [ -e "$FLAG" ]; then
+		log "reconcile: closed this boot, nothing to do"
+		return 0
+	fi
+	[ -e "$STATE" ] || return 0
+	log "reconcile: rebooted while closed, restoring wifi UCI from $STATE"
+	wifi_lock || { log "reconcile: cannot take wifi lock, state kept"; return 1; }
+	wifi_uci_restore
+	_rc=$?
+	wifi_unlock
+	[ "$_rc" -eq 0 ] || { log "reconcile: wifi UCI restore failed, state kept"; return 1; }
+	rm -f "$STATE"
+	sync
+	log "reconcile: done, this boot comes up open"
+	return 0
+}
+
+case "${1:-}" in
+status)
+	if [ -e "$FLAG" ]; then echo closed; exit 0; else echo open; exit 1; fi
+	;;
+close|open|reconcile)
+	[ $# -eq 1 ] || { echo "usage: changxing60-net-toggle close|open|status|reconcile" >&2; exit 2; }
+	take_lock || { log "$1: cannot take $LOCK"; exit 1; }
+	"$1"
+	;;
+*)
+	echo "usage: changxing60-net-toggle close|open|status|reconcile" >&2
+	exit 2
+	;;
+esac

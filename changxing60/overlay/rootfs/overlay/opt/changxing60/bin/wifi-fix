@@ -61,6 +61,10 @@ case "$bssid" in
         exec 9>>"$WIFI_LOCK"
         flock -n 9 || exit 0
         echo $$ > "$WIFI_LOCK"
+        # Re-check under the lock, as hotspot-watch does: the check at the
+        # top ran before it, and a net-toggle close in between turned the
+        # AP off on purpose.
+        wifi_disabled && exit 0
         logger -t changxing60-post "wifi: AP not beaconing (bssid=${bssid:-missing}), restarting"
         wifi down
         wifi up

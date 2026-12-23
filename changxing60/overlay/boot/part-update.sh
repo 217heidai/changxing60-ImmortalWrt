@@ -21,6 +21,22 @@ part_update_pending() {
     part_update_run
     rc=$?
     [ "$rc" = 0 ] && return 0
+    # Central failure verdict: several paths in part_update_run return 1
+    # bare (geometry, payload copy, restore loops) without part_fail, and
+    # the painter then held the Updating page -- DRM master, full
+    # backlight -- for ever over a parked failure. If an update actually
+    # started (status file exists) and no verdict was written, write it
+    # here: the painter shows FAILED ~30 s and releases the panel. A 5/5
+    # status means the update completed and only the reboot failed; that
+    # is not a FAILED update, leave it.
+    if [ -s /run/part-status ] &&
+       ! grep -q '^FAILED' /run/part-status 2>/dev/null &&
+       ! grep -q '^5/5' /run/part-status 2>/dev/null; then
+        echo "FAILED: update aborted rc=$rc (logs retained; do not retry blindly)" > /run/part-status
+        touch /run/stay
+        command -v part_stop >/dev/null 2>&1 && part_stop
+        log "stage=part-update FAILED verdict written by wrapper rc=$rc"
+    fi
     if [ -s /run/part-screen.log ]; then
         saved=
         if grep -q ' /part-update-new ' /proc/mounts 2>/dev/null; then

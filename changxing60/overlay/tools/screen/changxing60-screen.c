@@ -37,6 +37,7 @@
 #include "drm_min.h"
 #include "font8x16.h"
 #include "qr.h"
+#include "ux_cn.h"
 
 #define FB_BG      0x00101418u
 #define FB_PANEL   0x001c2430u
@@ -46,6 +47,18 @@
 #define FB_WARN    0x00e0a020u
 #define FB_BAD     0x00e05050u
 #define FB_ACCENT  0x0040a0ffu
+/* Portrait UX v26 palette (landscape keeps the colours above). */
+#define UX_BG      0x000b0e13u
+#define UX_CARD    0x00151a21u
+#define UX_TEXT    0x00ffffffu
+#define UX_DIM     0x009aa3adu
+#define UX_GREEN   0x002fd35fu
+#define UX_RED     0x00e5484du
+#define UX_AMBER   0x00e8a33du
+#define UX_PILL_BG 0x00123524u
+#define UX_PILL_GR 0x00232830u
+#define UX_DIV     0x00232a33u
+#define UX_BAR_OFF 0x002a313au
 
 static volatile sig_atomic_t stop_flag = 0;
 static void on_signal(int sig) { (void)sig; stop_flag = 1; }
@@ -118,6 +131,22 @@ static long long read_file_ll(const char *path)
 	char b[64];
 	if (read_file_str(path, b, sizeof b) < 0) return -1;
 	return atoll(b);
+}
+
+/* OpenWrt keeps the zone in /etc/TZ (a runtime symlink); this static glibc
+ * binary's localtime() never sees it and showed UTC (08:20 at 16:20 CST,
+ * 2026-12-23). Same fix as screen-ui: load /etc/TZ into TZ once it exists
+ * (it may land after this service starts, so retry until it reads). */
+static void ensure_tz(void)
+{
+	static int done;
+	if (done) return;
+	char z[64];
+	if (read_file_str("/etc/TZ", z, sizeof z) == 0 && z[0]) {
+		setenv("TZ", z, 1);
+		tzset();
+		done = 1;
+	}
 }
 
 /* Monotonic milliseconds: debounce/throttle must not follow wall-clock steps. */
@@ -544,6 +573,7 @@ static int screen_on = 1;
 #define MENU_HOLD_MS 800
 #define MENU_TIMEOUT_MS 15000
 static int menu_on = 0, menu_sel = 0, menu_busy = 0, pwr_long_fired = 0;
+static int menu_was_dark = 0, menu_was_screen_on = 1;  /* menu opened from dark: timeout/Cancel go back dark */
 static long menu_until_ms = 0, pwr_down_ms = 0;
 
 /* The step is remembered across reboots: asking for a dim page is asking for it to stay dim, and
@@ -591,8 +621,11 @@ static void backlight_write_pct(int pct)
 
 static void backlight_apply(void)
 {
-	int pct = bl_levels[bl_index];
-	screen_on = pct > 0;
+	/* screen_on is the input, not derived from the step: closing the
+	 * network blanks through here (screen_on = 0 first) while keeping
+	 * the remembered brightness step for the next wake. Callers that
+	 * mean "light the panel" set screen_on = 1 before calling. */
+	int pct = screen_on ? bl_levels[bl_index] : 0;
 	backlight_write_pct(pct);
 	fprintf(stderr, "changxing60-screen: backlight %d%%\n", pct);
 }
@@ -642,6 +675,23 @@ static void idle_config(void)
 	bl_idle_seen = mono_ms() / 1000;
 }
 
+static int panel_dark(void)
+{
+	return !screen_on || bl_idle_dark;
+}
+
+/* A menu opened from a dark panel (long hold) lights it only to be read:
+ * timing out or cancelling restores the dark state it came from instead
+ * of leaving the panel lit until the idle timer fires again. */
+static void menu_restore_dark(void)
+{
+	if (!menu_was_dark) return;
+	menu_was_dark = 0;
+	screen_on = menu_was_screen_on;
+	bl_idle_dark = 1;
+	backlight_write_pct(0);   /* not backlight_apply(): it ignores bl_idle_dark */
+}
+
 /* Called on the refresh tick; darkens the panel once the idle timeout has passed. */
 static void idle_tick(void)
 {
@@ -669,6 +719,31 @@ static int mem_total_kb = 0, mem_avail_kb = 0, zram_kb = 0;
 static int temp_max = 0, batt_cap = -1, batt_volt = 0;
 static char batt_status[24] = "-";
 static int tz = 1;   /* refresh cadence counter */
+/* Portrait UX v26 data. */
+static char wifi_band[8] = "", wifi_width[12] = "";  /* "5GHz" / "40MHz", "" when iw did not say */
+static int rate_down_mbps = 0, rate_up_mbps = 0;
+static int rate_have_prev = 0;      /* counters baseline armed (update_rates) */
+
+/* Dark/menu time must not leak into the rate: without a reset the first
+ * lit sample averages all traffic since the panel went dark. */
+static void rates_reset(void)
+{
+	rate_have_prev = 0;
+	rate_down_mbps = 0;
+	rate_up_mbps = 0;
+}
+static double traffic_today_gb = 0, traffic_month_gb = 0;
+static char sig_rat[4] = "";        /* "4G" / "5G" / "" unknown */
+static double sig_rsrp = 0;
+static int sig_valid = 0;           /* sig_rsrp holds a real reading */
+static int ux_force_closed = 0;     /* --dump closed preview only */
+static int mock_hh = -1, mock_mm = 0;  /* --dump clock, -1 = real localtime */
+
+/* The network-closed marker net-toggle maintains; its presence is the state. */
+static int net_closed(void)
+{
+	return ux_force_closed || access("/run/changxing60-net-closed", F_OK) == 0;
+}
 
 /* The whole file, not the first line: read_file_str() stops at a newline and the state is eight
  * key=value lines. Returns the length, or -1. */
@@ -696,7 +771,16 @@ static int fit_scale(const char *s, int want)
 }
 
 /* ---------- power menu page ---------- */
-static const char *menu_items[4] = { "Power off", "Reboot OpenWrt", "Reboot Android", "Cancel" };
+/* Five items; the first toggles the network (close = extreme power save,
+ * open = restore), so its label follows the closed marker. */
+#define MENU_N 5
+static const char *menu_item_label(int i)
+{
+	static const char *items[MENU_N] = { NULL, "Power off", "Reboot OpenWrt", "Reboot Android", "Cancel" };
+	if (i == 0) return net_closed() ? "Open network" : "Close network";
+	return items[i];
+}
+static void menu_page_portrait(void);   /* v26 menu, defined with the portrait renderer */
 
 static void menu_page(int sc, int portrait)
 {
@@ -708,10 +792,10 @@ static void menu_page(int sc, int portrait)
 	if (y < 30 * sc) y = 30 * sc;
 	draw_centred(y, tsc, FB_TEXT, "POWER MENU");
 	y += 16 * tsc + (portrait ? 24 : 8) * sc;
-	for (int i = 0; i < 4; i++) {
-		int isc = fit_scale(menu_items[i], sc + 1);
+	for (int i = 0; i < MENU_N; i++) {
+		int isc = fit_scale(menu_item_label(i), sc + 1);
 		char line[40];
-		snprintf(line, sizeof line, "%s %s", i == menu_sel ? ">" : " ", menu_items[i]);
+		snprintf(line, sizeof line, "%s %s", i == menu_sel ? ">" : " ", menu_item_label(i));
 		if (i == menu_sel)
 			fill_rect(fb_w / 8, y - 4 * sc, fb_w * 3 / 4, 16 * isc + 8 * sc, FB_PANEL);
 		draw_centred(y, isc, i == menu_sel ? FB_ACCENT : FB_DIM, line);
@@ -731,7 +815,8 @@ static void menu_page(int sc, int portrait)
  * program must not block on a shutdown sequence that waits for the cable to be unplugged. */
 static void menu_exec(void)
 {
-	static const char *cmds[3] = {  /* Cancel (index 3) runs no command */
+	static const char *cmds[MENU_N] = {  /* index 0 is dynamic, Cancel (4) runs no command */
+		NULL,
 		/* Thorough off only, same as UFI 高级关机: changxing60-off (VBUS interlock +
 		 * CP/WCN off) or the identical cx60-off-all the installer puts in /root.
 		 * Never a bare poweroff: that can land in LK charger mode and drain. */
@@ -742,9 +827,40 @@ static void menu_exec(void)
 		" then touch /tmp/cx60-rebooting; sync; reboot; fi",
 		"sleep 1; if /opt/changxing60/bin/changxing60-next-boot android;"
 		" then touch /tmp/cx60-rebooting; sync; reboot; fi",
+		NULL,
 	};
-	fprintf(stderr, "changxing60-screen: power menu: %s\n", menu_items[menu_sel]);
-	if (menu_sel == 3) { menu_on = 0; menu_busy = 0; return; }  /* Cancel: just close */
+	fprintf(stderr, "changxing60-screen: power menu: %s\n", menu_item_label(menu_sel));
+	if (menu_sel == MENU_N - 1) { menu_on = 0; menu_busy = 0; menu_restore_dark(); return; }  /* Cancel */
+	if (menu_sel == 0) {
+		/* Network toggle: net-toggle owns the radio/WiFi/CPU work and the
+		 * /run/changxing60-net-closed marker. Closing blanks the panel at
+		 * once (that is the point of the mode); opening stays lit and
+		 * falls back to the main page, which picks the marker up on its
+		 * next repaint. Detached like the other actions: the toggle can
+		 * take seconds and must not freeze the key path. */
+		int closing = !net_closed();
+		const char *cmd = closing ? "/opt/changxing60/bin/changxing60-net-toggle close"
+					  : "/opt/changxing60/bin/changxing60-net-toggle open";
+		menu_on = 0;
+		menu_busy = 0;
+		menu_was_dark = 0;      /* the toggle sets the panel state itself */
+		if (closing) {
+			screen_on = 0;
+			bl_idle_dark = 1;
+			backlight_apply();
+		} else {
+			screen_on = 1;
+			bl_idle_dark = 0;
+			backlight_apply();
+		}
+		if (fork() != 0) return;
+		if (fork() != 0) _exit(0);
+		setsid();
+		int fd = open("/dev/null", O_RDWR);
+		if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
 	menu_busy = 1;
 	menu_until_ms = mono_ms() + 10000;  /* if it failed, the menu closes itself again */
 	if (fork() != 0) return;
@@ -763,15 +879,21 @@ static void menu_tick(void)
 	long now = mono_ms();
 	if (pwr_down_ms && !pwr_long_fired && now - pwr_down_ms >= MENU_HOLD_MS) {
 		pwr_long_fired = 1;
-		if (!menu_on) { menu_on = 1; menu_sel = 0; menu_busy = 0; }
+		if (!menu_on) {
+			menu_on = 1; menu_sel = 0; menu_busy = 0;
+			menu_was_dark = panel_dark();
+			menu_was_screen_on = screen_on;
+		}
 		menu_until_ms = now + MENU_TIMEOUT_MS;
 		bl_idle_dark = 0;
+		screen_on = 1;
 		backlight_apply();
 		fprintf(stderr, "changxing60-screen: power menu open\n");
 	}
 	if (menu_on && now > menu_until_ms) {
 		menu_on = 0;
 		menu_busy = 0;
+		menu_restore_dark();
 		fprintf(stderr, "changxing60-screen: power menu closed (timeout)\n");
 	}
 }
@@ -783,18 +905,6 @@ static void human_bytes(unsigned long long b, char *out, size_t n)
 	else if (v >= 1024.0 * 1024) snprintf(out, n, "%.1f MiB", v / (1024.0 * 1024));
 	else if (v >= 1024.0) snprintf(out, n, "%.0f KiB", v / 1024.0);
 	else snprintf(out, n, "%.0f B", v);
-}
-
-/* Same magnitudes, no space before a single-letter unit. The rx/tx row shares one line with two
- * values: the portrait panel gives that row 19 columns and "rx 145 KiB  tx 53 KiB" is 21, so the
- * readable form gets its tail clipped ("tx 53 K"). "rx 145K  tx 53K" is 15. */
-static void human_bytes_short(unsigned long long b, char *out, size_t n)
-{
-	double v = (double)b;
-	if (v >= 1024.0 * 1024 * 1024) snprintf(out, n, "%.2fG", v / (1024.0 * 1024 * 1024));
-	else if (v >= 1024.0 * 1024) snprintf(out, n, "%.1fM", v / (1024.0 * 1024));
-	else if (v >= 1024.0) snprintf(out, n, "%.0fK", v / 1024.0);
-	else snprintf(out, n, "%.0fB", v);
 }
 
 static void read_cmdline_wan(void)
@@ -1164,8 +1274,152 @@ static void read_wifi(void)
 			q += 4;
 		}
 	}
-	if (run_cmd("iw dev wlan0 info 2>/dev/null | sed -n 's/.*channel \\([0-9]*\\).*/\\1/p'", b, sizeof b))
-		snprintf(wifi_ch, sizeof wifi_ch, "%.15s", b);
+	/* Live channel/band/width from iw: "channel 36 (5180 MHz), width: 40 MHz,
+	 * center1: ...". Anything iw does not say stays empty and the portrait
+	 * channel row degrades to just the channel; a failed iw keeps the
+	 * previous reading rather than blanking the row. */
+	if (run_cmd_all("iw dev wlan0 info 2>/dev/null", b, sizeof b)) {
+		char *cp = strstr(b, "channel ");
+		int ch = 0, freq = 0, width = 0;
+		if (cp && sscanf(cp, "channel %d (%d MHz), width: %d MHz", &ch, &freq, &width) >= 1 && ch > 0) {
+			snprintf(wifi_ch, sizeof wifi_ch, "%d", ch);
+			if (freq >= 4900) snprintf(wifi_band, sizeof wifi_band, "5GHz");
+			else if (freq >= 2400 && freq < 2500) snprintf(wifi_band, sizeof wifi_band, "2.4GHz");
+			else wifi_band[0] = 0;
+			if (width > 0 && width <= 999) snprintf(wifi_width, sizeof wifi_width, "%dMHz", width);
+			else wifi_width[0] = 0;
+		}
+	}
+}
+
+/* Down/up rate from the WAN counters read_counters() just sampled: integer
+ * Mbps over the interval since the previous sample. First frame is 0, and a
+ * counter going backwards (interface re-created, wrap) reads as 0 for that
+ * interval instead of a huge spike. */
+static void update_rates(void)
+{
+	static unsigned long long prev_rx = 0, prev_tx = 0;
+	static long prev_ms = 0;
+	long now = mono_ms();
+	if (rate_have_prev && now - prev_ms >= 200) {
+		long dt = now - prev_ms;
+		rate_down_mbps = wan_rx >= prev_rx
+			? (int)(((wan_rx - prev_rx) * 8000ull / (unsigned long long)dt + 500000ull) / 1000000ull) : 0;
+		rate_up_mbps = wan_tx >= prev_tx
+			? (int)(((wan_tx - prev_tx) * 8000ull / (unsigned long long)dt + 500000ull) / 1000000ull) : 0;
+	}
+	prev_rx = wan_rx;
+	prev_tx = wan_tx;
+	prev_ms = now;
+	rate_have_prev = 1;
+}
+
+/* Today/month cellular traffic from the unisoc-traffic ledger (read-only;
+ * the rpcd object owns sampling). days/months are objects keyed by
+ * "YYYY-MM-DD" / "YYYY-MM" with {rx,tx} byte counts. Missing file or key
+ * shows 0.00 -- the ledger lags at most a minute and starts empty on a
+ * fresh boot until its first round. GB is 1e9 bytes. */
+static unsigned long long traffic_bucket(const char *json, const char *key)
+{
+	char pat[24];
+	snprintf(pat, sizeof pat, "\"%s\"", key);
+	const char *p = strstr(json, pat);
+	if (!p) return 0;
+	p += strlen(pat);
+	const char *end = strchr(p, '}');
+	if (!end || end - p > 160) return 0;
+	unsigned long long total = 0;
+	const char *keys[2] = { "\"rx\"", "\"tx\"" };
+	for (int i = 0; i < 2; i++) {
+		/* bounded search inside this bucket object only; the ledger is
+		 * ucode %J output, whose spacing after ':' is not ours to assume
+		 * (a strict "\"rx\":" match read 0.00 on device, 2026-12-23) */
+		const char *q = p;
+		size_t kl = strlen(keys[i]);
+		while (q + kl <= end && memcmp(q, keys[i], kl) != 0) q++;
+		if (q + kl > end) continue;
+		q += kl;
+		while (q < end && (*q == ':' || *q == ' ' || *q == '\t')) q++;
+		total += strtoull(q, NULL, 10);
+	}
+	return total;
+}
+
+static void read_traffic(void)
+{
+	static char buf[65536];
+	traffic_today_gb = 0;
+	traffic_month_gb = 0;
+	/* /run only exists once the console daemon has polled the rpcd object
+	 * this boot; the /etc copy is the same ledger synced every 10 min. */
+	if (read_file_all("/run/unisoc-traffic.json", buf, sizeof buf) <= 0 &&
+	    read_file_all("/etc/unisoc-modem/traffic/state.json", buf, sizeof buf) <= 0)
+		return;
+	ensure_tz();
+	time_t t = time(NULL);
+	struct tm tmv;
+	localtime_r(&t, &tmv);
+	char day[16], month[16];
+	strftime(day, sizeof day, "%Y-%m-%d", &tmv);
+	strftime(month, sizeof month, "%Y-%m", &tmv);
+	traffic_today_gb = (double)traffic_bucket(buf, day) / 1e9;
+	traffic_month_gb = (double)traffic_bucket(buf, month) / 1e9;
+}
+
+/* Signal bars + 4G/5G from changxing60-net-status --json (the same snapshot
+ * the UFI cell page reads; field names checked against its source: there is
+ * no top-level rat -- serving.lte/serving.nr carry {"rat":"lte"|"nr",...}
+ * or null, and sig is {source,rsrp,rsrq,sinr,rssi} with rsrp a number or
+ * null). Called at most every 15 s and only while lit; a failed round
+ * (nonzero exit, timeout) keeps the cached reading. */
+static void read_net_status(void)
+{
+	static char buf[32768];
+	if (!run_cmd_t("/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null",
+		       buf, sizeof buf, 1))
+		return;
+	const char *sig = strstr(buf, "\"sig\":{");
+	if (!sig) return;   /* not the snapshot shape: keep the cache */
+	char rat[4] = "";
+	if (strstr(buf, "\"nr\":{\"rat\"")) snprintf(rat, sizeof rat, "5G");
+	else if (strstr(buf, "\"lte\":{\"rat\"")) snprintf(rat, sizeof rat, "4G");
+	else if (strstr(sig, "\"source\":\"nr\"")) snprintf(rat, sizeof rat, "5G");
+	else if (strstr(sig, "\"source\":\"lte\"")) snprintf(rat, sizeof rat, "4G");
+	snprintf(sig_rat, sizeof sig_rat, "%s", rat);
+	const char *rp = strstr(sig, "\"rsrp\":");
+	if (rp) {
+		rp += 7;
+		if (*rp == 'n') { sig_valid = 0; }        /* "rsrp":null */
+		else { sig_rsrp = strtod(rp, NULL); sig_valid = 1; }
+	}
+}
+
+/* Bars matched to this device's Android (MyOS13 + China Unicom carrier
+ * config, dumped on-device 2026-12-23), not AOSP defaults: the AOSP
+ * -85/-95/-105/-115 cut read 2 bars indoors where Android showed full.
+ * LTE: lte_rsrp_thresholds_int_array = [-128,-118,-108,-98] verbatim
+ * (RSRP -96.3 before the switch = 4 bars). NR: the carrier
+ * 5g_nr_ssrsrp_thresholds [-110,-90,-80,-65] would read 0 bars at the
+ * observed NR SA n1 ssRsrp -112/-113, but Android reported
+ * operatorLevel=3 there -- the vendor RIL level, not the carrier array,
+ * drives its status bar. The NR cut below is the domestic 4-bar mapping
+ * consistent with that single observation (-112 -> 3 bars); inference,
+ * not a measured threshold table. */
+static int sig_bars(void)
+{
+	if (!sig_valid) return 0;
+	if (sig_rat[0] == '5') {
+		if (sig_rsrp >= -103) return 4;
+		if (sig_rsrp >= -113) return 3;
+		if (sig_rsrp >= -123) return 2;
+		if (sig_rsrp >= -133) return 1;
+		return 0;
+	}
+	if (sig_rsrp >= -98) return 4;
+	if (sig_rsrp >= -108) return 3;
+	if (sig_rsrp >= -118) return 2;
+	if (sig_rsrp >= -128) return 1;
+	return 0;
 }
 
 /* ---------- page ---------- */
@@ -1279,6 +1533,396 @@ static void draw_batt_bar(int y, int sc, int limit, int pct, const char *text)
 	fill_rect(x + w, y + 6 * sc + h / 3, 3, h / 3, FB_DIM);     /* terminal nub */
 }
 
+/* ---------- portrait UX v26 (480x854) ----------
+ * One structure for the three states (normal / no internet / network
+ * closed): only the eyebrow, top-bar icons, pill and QR caption change.
+ * Chinese comes from ux_cn.h (fixed labels, 1bpp); ASCII is the 8x16
+ * console font resampled to the pixel height asked for, so digits can sit
+ * on the same line as a 20 px label or stand 40 px tall as the SSID. */
+enum ux_state { UX_NORMAL, UX_NONET, UX_CLOSED };
+
+static enum ux_state ux_current_state(void)
+{
+	if (net_closed()) return UX_CLOSED;
+	/* "unknown" operstate is how this netdev reports a live call on some
+	 * boots (the landscape page has always counted it as up). */
+	if (strcmp(wan_state, "up") == 0 || strcmp(wan_state, "unknown") == 0)
+		return UX_NORMAL;
+	return UX_NONET;
+}
+
+static int isqrt_int(int v)
+{
+	int r = 0;
+	while ((r + 1) * (r + 1) <= v) r++;
+	return r;
+}
+
+/* Rounded rect, integer-only (no sqrt/-lm in the static binary). */
+static void fill_rrect(int x, int y, int w, int h, int r, u32 color)
+{
+	if (r > w / 2) r = w / 2;
+	if (r > h / 2) r = h / 2;
+	for (int j = 0; j < h; j++) {
+		int inset = 0;
+		if (j < r) {
+			int d = r - 1 - j;
+			inset = r - isqrt_int(r * r - d * d);
+		} else if (j >= h - r) {
+			int d = j - (h - r);
+			inset = r - isqrt_int(r * r - d * d);
+		}
+		fill_rect(x + inset, y + j, w - 2 * inset, 1, color);
+	}
+}
+
+static void fill_disc(int cx, int cy, int r, u32 color)
+{
+	for (int j = -r; j <= r; j++) {
+		int half = isqrt_int(r * r - j * j);
+		fill_rect(cx - half, cy + j, 2 * half + 1, 1, color);
+	}
+}
+
+static void draw_line(int x0, int y0, int x1, int y1, int t, u32 color)
+{
+	int dx = x1 - x0, dy = y1 - y0;
+	int steps = (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy) ? (dx < 0 ? -dx : dx) : (dy < 0 ? -dy : dy);
+	if (steps == 0) steps = 1;
+	for (int i = 0; i <= steps; i++)
+		fill_rect(x0 + dx * i / steps - t / 2, y0 + dy * i / steps - t / 2, t, t, color);
+}
+
+/* 8x16 glyph resampled to h px tall (char width h/2); bold draws a second
+ * pass 1 px right. Returns the x advance. */
+static int ascii_w_h(int h, const char *s) { return (int)strlen(s) * (h / 2); }
+
+static int draw_ascii_h(int x, int y, int h, u32 color, const char *s, int bold)
+{
+	int cw = h / 2;
+	for (; *s; s++) {
+		unsigned char ch = (unsigned char)*s;
+		const unsigned char *g = font8x16 + (ch < 0x20 ? 0 : ch) * 16;
+		for (int pass = 0; pass <= (bold ? 1 : 0); pass++)
+			for (int dy = 0; dy < h; dy++) {
+				unsigned char bits = g[dy * 16 / h];
+				int run = -1;
+				for (int dx = 0; dx <= cw; dx++) {
+					int ink = dx < cw && (bits & (0x80 >> (dx * 8 / cw)));
+					if (ink && run < 0) run = dx;
+					if (!ink && run >= 0) {
+						fill_rect(x + pass + run, y + dy, dx - run, 1, color);
+						run = -1;
+					}
+				}
+			}
+		x += cw;
+	}
+	return x;
+}
+
+static int cn_w(int size, const char *txt)
+{
+	const struct ux_glyph *g = ux_cn_find(txt, size);
+	return g ? g->w : 0;
+}
+
+static int draw_cn(int x, int y, int size, u32 color, const char *txt)
+{
+	const struct ux_glyph *g = ux_cn_find(txt, size);
+	if (!g) return x;
+	int stride = (g->w + 7) / 8;
+	for (int j = 0; j < g->h; j++) {
+		int run = -1;
+		for (int i = 0; i <= g->w; i++) {
+			int ink = i < g->w && (g->bits[j * stride + i / 8] & (0x80 >> (i % 8)));
+			if (ink && run < 0) run = i;
+			if (!ink && run >= 0) {
+				fill_rect(x + run, y + j, i - run, 1, color);
+				run = -1;
+			}
+		}
+	}
+	return x + g->w;
+}
+
+/* " · " separator at label height: a centred dot with air around it. */
+static int draw_sep(int x, int y, int size, u32 color)
+{
+	fill_disc(x + 8, y + size / 2, 2, color);
+	return x + 16;
+}
+
+static void draw_arrow(int x, int y, int down, u32 color)
+{
+	/* 14x25 arrow; the shaft and head positions are fixed so the digits
+	 * after it never move when the rate gains a digit. */
+	if (down) {
+		fill_rect(x + 5, y, 4, 17, color);
+		draw_line(x + 1, y + 14, x + 7, y + 23, 4, color);
+		draw_line(x + 13, y + 14, x + 7, y + 23, 4, color);
+	} else {
+		fill_rect(x + 5, y + 8, 4, 17, color);
+		draw_line(x + 1, y + 10, x + 7, y + 1, 4, color);
+		draw_line(x + 13, y + 10, x + 7, y + 1, 4, color);
+	}
+}
+
+static void draw_wifi_icon(int cx, int bottom, u32 color)
+{
+	/* Three arcs over a dot, 35 px wide, bottom-aligned with the bars. */
+	int cy = bottom - 3;
+	for (int dy = -18; dy <= 0; dy++)
+		for (int dx = -18; dx <= 18; dx++) {
+			if (dx * dx > 3 * dy * dy) continue;   /* ~120 degree fan */
+			int d2 = dx * dx + dy * dy;
+			for (int r = 7; r <= 17; r += 5)
+				if (d2 <= r * r && d2 > (r - 3) * (r - 3))
+					fill_rect(cx + dx, cy + dy, 1, 1, color);
+		}
+	fill_disc(cx, cy, 3, color);
+}
+
+static void draw_signal_bars(int x, int bottom, int bars, int slashed)
+{
+	static const int heights[4] = { 7, 12, 17, 22 };
+	for (int i = 0; i < 4; i++)
+		fill_rrect(x + i * 9, bottom - heights[i], 6, heights[i], 2,
+			   (!slashed && i < bars) ? UX_TEXT : UX_BAR_OFF);
+	if (slashed)
+		draw_line(x - 2, bottom - 24, x + 35, bottom + 2, 3, UX_RED);
+}
+
+/* Battery outline with the percentage inside it and no fill bar. */
+static void draw_battery_box(int right, int y)
+{
+	int w = 56, h = 28, x = right - 4 - w;
+	u32 edge = batt_cap >= 0 && batt_cap <= 15 ? UX_RED : UX_DIM;
+	fill_rrect(x, y, w, h, 8, edge);
+	fill_rrect(x + 2, y + 2, w - 4, h - 4, 6, UX_BG);
+	fill_rect(x + w, y + h / 2 - 6, 4, 12, edge);   /* terminal nub */
+	char num[16];
+	if (batt_cap >= 0) snprintf(num, sizeof num, "%d", batt_cap);
+	else snprintf(num, sizeof num, "--");
+	int tw = ascii_w_h(18, num);
+	draw_ascii_h(x + (w - tw) / 2, y + (h - 18) / 2, 18,
+		     batt_cap >= 0 && batt_cap <= 15 ? UX_RED : UX_TEXT, num, 1);
+}
+
+/* Android-style status bar: time left; 4G/5G + bars + WiFi + battery right.
+ * Closed keeps only time + battery; no-internet greys the bars, slashes
+ * them red, drops the 4G/5G tag and keeps WiFi (the hotspot is still up). */
+static void ux_topbar(enum ux_state st)
+{
+	char clock_s[16];
+	if (mock_hh >= 0) {
+		snprintf(clock_s, sizeof clock_s, "%02d:%02d", mock_hh, mock_mm);
+	} else {
+		ensure_tz();
+		time_t t = time(NULL);
+		struct tm tmv;
+		localtime_r(&t, &tmv);
+		snprintf(clock_s, sizeof clock_s, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+	}
+	draw_ascii_h(28, 26, 28, UX_TEXT, clock_s, 1);
+	draw_battery_box(452, 26);
+	if (st == UX_CLOSED) return;
+	draw_wifi_icon(348, 54, UX_TEXT);
+	if (st == UX_NONET) {
+		draw_signal_bars(288, 54, 0, 1);
+		return;
+	}
+	if (sig_rat[0])
+		draw_ascii_h(288 - 4 - ascii_w_h(16, sig_rat), 28, 16, UX_TEXT, sig_rat, 1);
+	draw_signal_bars(288, 54, sig_bars(), 0);
+}
+
+static void ux_bottom_bar(int y)
+{
+	/* 音量 亮度/选择   电源 菜单/确认, centred as one line. */
+	int total = cn_w(20, "音量") + 10 + cn_w(20, "亮度") + 10 + cn_w(20, "选择")
+		  + 36 + cn_w(20, "电源") + 10 + cn_w(20, "菜单") + 10 + cn_w(20, "确认");
+	int x = (fb_w - total) / 2;
+	x = draw_cn(x, y, 20, UX_DIM, "音量") + 10;
+	x = draw_cn(x, y, 20, UX_DIM, "亮度");
+	x = draw_ascii_h(x, y + 2, 20, UX_DIM, "/", 0);
+	x = draw_cn(x, y, 20, UX_DIM, "选择") + 36;
+	x = draw_cn(x, y, 20, UX_DIM, "电源") + 10;
+	x = draw_cn(x, y, 20, UX_DIM, "菜单");
+	x = draw_ascii_h(x, y + 2, 20, UX_DIM, "/", 0);
+	draw_cn(x, y, 20, UX_DIM, "确认");
+}
+
+static void portrait_page(void)
+{
+	enum ux_state st = ux_current_state();
+	char line[128];
+	fill_rect(0, 0, fb_w, fb_h, UX_BG);
+	ux_topbar(st);
+
+	/* Eyebrow: the one line that names the state. */
+	if (st == UX_NORMAL) {
+		draw_cn(28, 82, 20, UX_GREEN, "移动热点");
+	} else if (st == UX_NONET) {
+		int x = draw_cn(28, 82, 20, UX_RED, "无互联网");
+		x = draw_sep(x, 82, 20, UX_RED);
+		draw_cn(x, 82, 20, UX_RED, "正在自动恢复");
+	} else {
+		fill_disc(35, 92, 7, UX_AMBER);
+		draw_cn(52, 82, 20, UX_AMBER, "网络关闭");
+	}
+
+	/* SSID, truncated to the content width on a UTF-8 boundary. */
+	{
+		char name[64];
+		snprintf(name, sizeof name, "%s", ssid);
+		while (ascii_w_h(40, name) > 424 && name[0]) {
+			size_t l = strlen(name) - 1;
+			while (l > 0 && (name[l] & 0xc0) == 0x80) l--;
+			name[l] = 0;
+		}
+		draw_ascii_h(28, 110, 40, UX_TEXT, name, 1);
+	}
+
+	/* Channel row + connection pill on the same baseline band. */
+	{
+		int x = 28, y = 166;
+		if (wifi_band[0]) {
+			x = draw_ascii_h(x, y + 2, 20, UX_DIM, wifi_band, 0);
+			x = draw_sep(x, y, 20, UX_DIM);
+		}
+		x = draw_cn(x, y, 20, UX_DIM, "信道");
+		x = draw_ascii_h(x, y + 2, 20, UX_DIM, wifi_ch, 0);
+		if (wifi_width[0]) {
+			x = draw_sep(x, y, 20, UX_DIM);
+			draw_ascii_h(x, y + 2, 20, UX_DIM, wifi_width, 0);
+		}
+		int pill_h = 36, pill_y = 158;
+		if (st == UX_CLOSED) {
+			int tw = cn_w(20, "热点已关闭");
+			int pw = tw + 28;
+			fill_rrect(452 - pw, pill_y, pw, pill_h, 18, UX_PILL_GR);
+			draw_cn(452 - pw + 14, pill_y + 8, 20, UX_DIM, "热点已关闭");
+		} else {
+			snprintf(line, sizeof line, "%d", wifi_clients);
+			int tw = 12 + 6 + ascii_w_h(20, line) + cn_w(20, "台已连接");
+			int pw = tw + 28;
+			fill_rrect(452 - pw, pill_y, pw, pill_h, 18, UX_PILL_BG);
+			int px = 452 - pw + 14;
+			fill_disc(px + 6, pill_y + pill_h / 2, 6, UX_GREEN);
+			px += 18;
+			px = draw_ascii_h(px, pill_y + 10, 20, UX_GREEN, line, 1);
+			draw_cn(px, pill_y + 8, 20, UX_GREEN, "台已连接");
+		}
+	}
+
+	/* QR card: join code centred, caption under it. */
+	fill_rrect(28, 212, 424, 300, 16, UX_CARD);
+	{
+		unsigned char qrm[41 * 41];
+		int qr_n = qr_encode_wifi(qrm);
+		if (qr_n < 0) {
+			snprintf(line, sizeof line, "http://%s/", lan_ip);
+			qr_n = qr_encode(line, qrm);
+		}
+		if (qr_n > 0) {
+			int scale = 230 / (qr_n + 4);
+			if (scale < 1) scale = 1;
+			int plate = (qr_n + 4) * scale;
+			draw_qr((fb_w - plate) / 2, 230, scale, qrm, qr_n);
+			const char *cap = st == UX_CLOSED ? "WiFi已关闭" : "扫码连接热点";
+			draw_cn((fb_w - cn_w(20, cap)) / 2, 230 + plate + 14, 20, UX_DIM, cap);
+		}
+	}
+
+	/* Four-cell data grid. Arrows sit at fixed x; digits grow rightwards.
+	 * Traffic units live in the label row, values are bare 2-decimal GB. */
+	fill_rrect(28, 528, 424, 184, 16, UX_CARD);
+	fill_rect(239, 544, 1, 152, UX_DIV);
+	fill_rect(44, 617, 392, 1, UX_DIV);
+	{
+		int lx = 48, rx = 260;
+		int x = draw_cn(lx, 542, 20, UX_DIM, "下载");
+		x = draw_ascii_h(x + 4, 544, 20, UX_DIM, "/", 0) + 4;
+		x = draw_cn(x, 542, 20, UX_DIM, "上传");
+		x = draw_sep(x, 542, 20, UX_DIM);
+		draw_ascii_h(x, 544, 20, UX_DIM, "Mbps", 0);
+		draw_cn(rx, 542, 20, UX_DIM, "运行时长");
+		x = draw_cn(lx, 630, 20, UX_DIM, "今日流量");
+		x = draw_sep(x, 630, 20, UX_DIM);
+		draw_ascii_h(x, 632, 20, UX_DIM, "GB", 0);
+		x = draw_cn(rx, 630, 20, UX_DIM, "本月流量");
+		x = draw_sep(x, 630, 20, UX_DIM);
+		draw_ascii_h(x, 632, 20, UX_DIM, "GB", 0);
+
+		int down = st == UX_CLOSED ? 0 : rate_down_mbps;
+		int up = st == UX_CLOSED ? 0 : rate_up_mbps;
+		if (down > 999) down = 999;
+		if (up > 999) up = 999;
+		draw_arrow(lx, 577, 1, UX_TEXT);
+		snprintf(line, sizeof line, "%d", down);
+		draw_ascii_h(lx + 24, 572, 34, UX_TEXT, line, 0);
+		draw_arrow(lx + 102, 577, 0, UX_TEXT);
+		snprintf(line, sizeof line, "%d", up);
+		draw_ascii_h(lx + 126, 572, 34, UX_TEXT, line, 0);
+
+		snprintf(line, sizeof line, "%02lldh%02lldm",
+			 sys_uptime / 3600, (sys_uptime / 60) % 60);
+		draw_ascii_h(rx, 572, 34, UX_TEXT, line, 0);
+		snprintf(line, sizeof line, "%.2f", traffic_today_gb);
+		draw_ascii_h(lx, 660, 34, UX_TEXT, line, 0);
+		snprintf(line, sizeof line, "%.2f", traffic_month_gb);
+		draw_ascii_h(rx, 660, 34, UX_TEXT, line, 0);
+	}
+
+	/* Management address (the real lan_ip), then the key hints. */
+	{
+		int total = cn_w(20, "管理页面") + 12 + ascii_w_h(20, lan_ip);
+		int x = (fb_w - total) / 2;
+		x = draw_cn(x, 732, 20, UX_DIM, "管理页面") + 12;
+		draw_ascii_h(x, 734, 20, UX_DIM, lan_ip, 0);
+	}
+	ux_bottom_bar(792);
+}
+
+static void menu_page_portrait(void)
+{
+	fill_rect(0, 0, fb_w, fb_h, UX_BG);
+	ux_topbar(ux_current_state());
+	int x = draw_cn(28, 96, 40, UX_TEXT, "电源");
+	draw_cn(x, 96, 40, UX_TEXT, "菜单");
+	x = draw_ascii_h(28, 152, 20, UX_DIM, "15", 0);
+	draw_cn(x, 150, 20, UX_DIM, "秒后自动取消");
+
+	int y = 200;
+	for (int i = 0; i < MENU_N; i++) {
+		int h = i == 0 ? 104 : 84;
+		int sel = i == menu_sel;
+		u32 fg = sel ? UX_BG : UX_TEXT;
+		u32 dim = sel ? 0x00454e59u : UX_DIM;
+		fill_rrect(28, y, 424, h, 16, sel ? UX_TEXT : UX_CARD);
+		if (sel) fill_disc(408, y + h / 2, 8, UX_GREEN);
+		if (i == 0) {
+			draw_cn(56, y + 20, 28, fg, net_closed() ? "开启网络" : "关闭网络");
+			int sx = draw_cn(56, y + 62, 20, dim, "极致省电");
+			sx = draw_sep(sx, y + 62, 20, dim);
+			draw_cn(sx, y + 62, 20, dim, "关移动信号与WiFi");
+		} else if (i == 1) {
+			draw_cn(56, y + (h - 28) / 2, 28, fg, "关机");
+		} else if (i == 2 || i == 3) {
+			int tx = draw_cn(56, y + (h - 28) / 2, 28, fg, "重启") + 10;
+			draw_ascii_h(tx, y + (h - 28) / 2 + 2, 28, fg,
+				     i == 2 ? "OpenWrt" : "Android", 1);
+		} else {
+			draw_cn(56, y + (h - 28) / 2, 28, fg, "取消");
+		}
+		y += h + 16;
+	}
+	if (menu_busy)
+		draw_ascii_h((fb_w - ascii_w_h(20, "working...")) / 2, y + 8, 20, UX_AMBER, "working...", 0);
+	ux_bottom_bar(792);
+}
+
 static void render(void)
 {
 	if (!flip_drain(100)) return;   /* flip still in flight: fb is its target, do not draw */
@@ -1287,13 +1931,16 @@ static void render(void)
 	int row_h = 16 * sc + 4 * sc;
 	char line[256], url[64];
 
-	/* The internal panel is 480x854 portrait: 30 columns by 26 rows at scale 2. A label and a
-	 * full value do not fit on one 30-column line the way they do in landscape, so in portrait
-	 * every value moves to its own row under the narrower gutter and the groups are separated
-	 * by a gap. The page needs 11 rows and has 19, so the spare becomes breathing room. */
+	/* Portrait (the internal 480x854 panel) is the v26 page above; what
+	 * follows is the landscape status page, unchanged. */
 	int portrait = fb_h > fb_w + fb_w / 5;
-	int gap = portrait ? 10 : 0;
 
+	if (portrait) {
+		if (menu_on) menu_page_portrait();
+		else portrait_page();
+		present();
+		return;
+	}
 	if (menu_on) { menu_page(sc, portrait); present(); return; }
 
 	/* --- header --- */
@@ -1318,10 +1965,7 @@ static void render(void)
 	}
 	draw_text(fb_w - 8 - text_w(sc, line), 4 * sc, sc, FB_DIM, line);
 
-	/* --- QR of the LuCI URL, and the key-hint row ---
-	 * Portrait: the code is centred on its own row above the footer, so the text rows above
-	 * get the full width. Landscape: it takes the bottom-right corner and the rows stop short
-	 * of its column. */
+	/* --- QR join code (landscape): bottom-right corner, rows stop short of it --- */
 	snprintf(url, sizeof url, "http://%s/", lan_ip);
 	unsigned char qrm[41 * 41];
 	int qr_n = qr_encode_wifi(qrm);
@@ -1330,31 +1974,21 @@ static void render(void)
 		 * to it rather than drawing nothing; the footer spells the URL out either way. */
 		qr_n = qr_encode(url, qrm);
 	}
-	int qr_scale = portrait ? 6 : (fb_w >= 1200 ? 6 : 5);
+	int qr_scale = fb_w >= 1200 ? 6 : 5;
 	int qr_px = qr_n * qr_scale + 4 * qr_scale;
-	/* The glyph cell is 16 rows tall (the font is 8x16), so the hint row needs 16*sc, not 8*sc: at
-	 * fb_h - 26*sc its lower 12 px reached into the 40-px footer bar and printed through the URL
-	 * line ("power=on/off vol=dim" and "LuCI http://..." were unreadable on top of each other). Keep
-	 * the whole cell above the bar with a 2*sc gap. */
-	int hint_y = portrait ? fb_h - 38 * sc : fb_h - 16 * sc;
-	int qr_x = portrait ? (fb_w - qr_px) / 2 : fb_w - 8 - qr_px;
-	int qr_y = portrait ? hint_y - 12 * sc - qr_px : fb_h - 20 * sc - 8 - qr_px;
+	int qr_x = fb_w - 8 - qr_px;
+	int qr_y = fb_h - 20 * sc - 8 - qr_px;
 	if (qr_n > 0)
 		draw_qr(qr_x, qr_y, qr_scale, qrm, qr_n);
 	else
 		draw_text(qr_x, qr_y, qr_scale, FB_WARN, "qr: ssid+key too long");
-	int limit = portrait ? fb_w - 8 : qr_x - 16;
+	int limit = qr_x - 16;
 
 	/* --- rows --- */
 	int y = 26 * sc;
 	char rx[32], tx[32];
-	if (portrait) {
-		human_bytes_short(wan_rx, rx, sizeof rx);
-		human_bytes_short(wan_tx, tx, sizeof tx);
-	} else {
-		human_bytes(wan_rx, rx, sizeof rx);
-		human_bytes(wan_tx, tx, sizeof tx);
-	}
+	human_bytes(wan_rx, rx, sizeof rx);
+	human_bytes(wan_tx, tx, sizeof tx);
 
 	u32 wan_ok = (strcmp(wan_state, "up") == 0 || strcmp(wan_state, "unknown") == 0) ? FB_OK : FB_BAD;
 
@@ -1368,98 +2002,44 @@ static void render(void)
 		fclose(f);
 	}
 
-	if (portrait) {
-		snprintf(line, sizeof line, "%s %s", wan_if, wan_state);
-		status_line(y, "WAN", line, wan_ok, limit);
-		y += row_h;
-		snprintf(line, sizeof line, "%s/%s", wan_ip, wan_mask);
-		status_line(y, "", line, FB_TEXT, limit);
-		y += row_h;
-		snprintf(line, sizeof line, "rx %s  tx %s", rx, tx);
-		status_line(y, "", line, FB_DIM, limit);
-		y += row_h + gap;
+	snprintf(line, sizeof line, "%s %s  %s/%s", wan_if, wan_state, wan_ip, wan_mask);
+	status_line(y, "WAN", line, wan_ok, limit);
+	y += row_h;
+	snprintf(line, sizeof line, "rx %s  tx %s", rx, tx);
+	status_line(y, "", line, FB_DIM, limit);
+	y += row_h;
 
-		snprintf(line, sizeof line, "%s ch%s", ssid, wifi_ch);
-		status_line(y, "WiFi AP", line, wifi_clients > 0 ? FB_OK : FB_WARN, limit);
-		y += row_h;
-		/* the passphrase itself is deliberately not printed: LuCI shows it, and it does not
-		 * belong on a screen anyone standing nearby can read */
-		snprintf(line, sizeof line, "%s", wifi_addr);
-		status_line(y, "", line, FB_TEXT, limit);
-		y += row_h;
-		/* dBm only when there is a reading: this driver reports signal 0 (hostapd relays it as
-		 * 0 too), and "0 dBm" would read as a real, terrible measurement */
-		if (sta_n > 0 && sta[0].signal < 0)
-			snprintf(line, sizeof line, "%d client%s  %d dBm", wifi_clients,
-				 wifi_clients == 1 ? "" : "s", sta[0].signal);
-		else if (sta_n > 0)
-			snprintf(line, sizeof line, "%d client%s", wifi_clients,
-				 wifi_clients == 1 ? "" : "s");
+	snprintf(line, sizeof line, "%s  ch%s  %d client%s", ssid, wifi_ch, wifi_clients,
+		 wifi_clients == 1 ? "" : "s");
+	status_line(y, "WiFi AP", line, wifi_clients > 0 ? FB_OK : FB_WARN, limit);
+	y += row_h;
+	snprintf(line, sizeof line, "%s  wpa2%s", wifi_addr,
+		 psk[0] && strcmp(psk, "-") ? " psk" : " open");
+	status_line(y, "", line, FB_DIM, limit);
+	y += row_h;
+	for (int i = 0; i < sta_n && i < 2; i++) {
+		if (sta[i].signal < 0)
+			snprintf(line, sizeof line, "%.17s  %d dBm", sta[i].mac, sta[i].signal);
 		else
-			snprintf(line, sizeof line, "no clients");
-		status_line(y, "", line, sta_n > 0 ? FB_TEXT : FB_DIM, limit);
-		y += row_h + gap;
-
-		snprintf(line, sizeof line, "load %s", load);
-		status_line(y, "System", line, temp_max > 80000 ? FB_BAD : FB_TEXT, limit);
+			snprintf(line, sizeof line, "%.17s", sta[i].mac);
+		status_line(y, i == 0 ? "clients" : "", line, FB_TEXT, limit);
 		y += row_h;
-		snprintf(line, sizeof line, "up %lldh%02lldm  %d.%dC", sys_uptime / 3600,
-			 (sys_uptime / 60) % 60, temp_max / 1000, (temp_max % 1000) / 100);
-		status_line(y, "", line, temp_max > 80000 ? FB_BAD : FB_DIM, limit);
-		y += row_h + gap;
-
-		snprintf(line, sizeof line, "ram %d/%d MB", (mem_total_kb - mem_avail_kb) / 1024,
-			 mem_total_kb / 1024);
-		status_line(y, "Resources", line, FB_TEXT, limit);
-		y += row_h;
-		snprintf(line, sizeof line, "swap %d MB", zram_kb / 1024);
-		status_line(y, "", line, FB_DIM, limit);
-		y += row_h + gap;
-
-		battery_line(line, sizeof line);
-		u32 bcol = batt_cap < 0 ? FB_DIM : (batt_cap <= 15 ? FB_BAD : (batt_cap <= 30 ? FB_WARN : FB_OK));
-		status_line(y, "Battery", line, bcol, limit);
-		draw_batt_bar(y, sc, limit, batt_cap, line);
-	} else {
-		snprintf(line, sizeof line, "%s %s  %s/%s", wan_if, wan_state, wan_ip, wan_mask);
-		status_line(y, "WAN", line, wan_ok, limit);
-		y += row_h;
-		snprintf(line, sizeof line, "rx %s  tx %s", rx, tx);
-		status_line(y, "", line, FB_DIM, limit);
-		y += row_h;
-
-		snprintf(line, sizeof line, "%s  ch%s  %d client%s", ssid, wifi_ch, wifi_clients,
-			 wifi_clients == 1 ? "" : "s");
-		status_line(y, "WiFi AP", line, wifi_clients > 0 ? FB_OK : FB_WARN, limit);
-		y += row_h;
-		snprintf(line, sizeof line, "%s  wpa2%s", wifi_addr,
-			 psk[0] && strcmp(psk, "-") ? " psk" : " open");
-		status_line(y, "", line, FB_DIM, limit);
-		y += row_h;
-		for (int i = 0; i < sta_n && i < 2; i++) {
-			if (sta[i].signal < 0)
-				snprintf(line, sizeof line, "%.17s  %d dBm", sta[i].mac, sta[i].signal);
-			else
-				snprintf(line, sizeof line, "%.17s", sta[i].mac);
-			status_line(y, i == 0 ? "clients" : "", line, FB_TEXT, limit);
-			y += row_h;
-		}
-
-		snprintf(line, sizeof line, "load %s  up %lldh%02lldm  %d.%dC", load, sys_uptime / 3600,
-			 (sys_uptime / 60) % 60, temp_max / 1000, (temp_max % 1000) / 100);
-		status_line(y, "System", line, temp_max > 80000 ? FB_BAD : FB_TEXT, limit);
-		y += row_h;
-
-		snprintf(line, sizeof line, "ram %d/%d MB  swap %d MB",
-			 (mem_total_kb - mem_avail_kb) / 1024, mem_total_kb / 1024, zram_kb / 1024);
-		status_line(y, "Resources", line, FB_TEXT, limit);
-		y += row_h;
-
-		battery_line(line, sizeof line);
-		u32 bcol = batt_cap < 0 ? FB_DIM : (batt_cap <= 15 ? FB_BAD : (batt_cap <= 30 ? FB_WARN : FB_OK));
-		status_line(y, "Battery", line, bcol, limit);
-		draw_batt_bar(y, sc, limit, batt_cap, line);
 	}
+
+	snprintf(line, sizeof line, "load %s  up %lldh%02lldm  %d.%dC", load, sys_uptime / 3600,
+		 (sys_uptime / 60) % 60, temp_max / 1000, (temp_max % 1000) / 100);
+	status_line(y, "System", line, temp_max > 80000 ? FB_BAD : FB_TEXT, limit);
+	y += row_h;
+
+	snprintf(line, sizeof line, "ram %d/%d MB  swap %d MB",
+		 (mem_total_kb - mem_avail_kb) / 1024, mem_total_kb / 1024, zram_kb / 1024);
+	status_line(y, "Resources", line, FB_TEXT, limit);
+	y += row_h;
+
+	battery_line(line, sizeof line);
+	u32 bcol = batt_cap < 0 ? FB_DIM : (batt_cap <= 15 ? FB_BAD : (batt_cap <= 30 ? FB_WARN : FB_OK));
+	status_line(y, "Battery", line, bcol, limit);
+	draw_batt_bar(y, sc, limit, batt_cap, line);
 
 	/* --- footer: LuCI URL --- */
 	fill_rect(0, fb_h - 20 * sc, fb_w, 20 * sc, FB_PANEL);
@@ -1477,26 +2057,28 @@ static void render(void)
  * and a power key that quietly stops working because the device moved is the worst failure mode
  * this program has. Opening them all costs nothing: non-key events are ignored.
  *
- * Devices are re-scanned on the refresh tick rather than opened once at startup, because a device
- * that appears a moment after we start would otherwise be missed forever. That is not hypothetical:
- * it is exactly what happens to the synthetic key injector (keyinject), whose uinput device only
- * exists once it has been started. */
+ * Devices are not only opened at startup, because a device that appears a moment after we
+ * start would otherwise be missed forever. That is not hypothetical: it is exactly what
+ * happens to the synthetic key injector (keyinject), whose uinput device only exists once
+ * it has been started. An inotify watch on /dev/input reports it; periodic re-scans are
+ * only the fallback for a dead watch, a dropped device, or a node that failed to open. */
 #define MAX_IN 32
 static int in_fd[MAX_IN];
 static int in_ev[MAX_IN];                /* the event<N> each in_fd[] came from, so it can be dropped */
 static int in_n = 0;
 static unsigned in_mask = 0;             /* bit i set = /dev/input/event<i> is open (i < 32) */
 static int in_watch_fd = -1;             /* inotify on /dev/input: a device appearing while the
-					  * panel is dark wakes select() at once, so the 10 s
-					  * dark timeout cannot delay opening it (its first
-					  * presses would be lost on a device nobody reads) */
+					  * panel is dark wakes select() at once -- with the
+					  * watch armed the dark select() has no timeout, so
+					  * this is what keeps a new device's first presses
+					  * from being lost on a device nobody reads */
+static int in_rescan_needed = 0;         /* a device was dropped (EOF/ENODEV): re-scan at once,
+					  * its node may still exist with no inotify event */
 static int in_open_failed = 0;           /* a listed event node failed to open on the last
 					  * scan: cap the select timeout at 1 s and re-scan
-					  * then, instead of waiting out the dark 10 s.
-					  * A permanently unopenable node must not pin that
-					  * 1 s wakeup for ever (it defeats the dark 10 s
-					  * pacing): after 60 failed scans the retry backs
-					  * off to the scan tick below. */
+					  * then. A permanently unopenable node must not pin
+					  * that 1 s wakeup for ever: after 60 failed scans
+					  * the retry backs off to the dark fallback tick. */
 
 /* input_drop: forget a device that has gone away. A node removed and made again -- the synthetic
  * key injector (keyinject) does exactly that, and so does any driver that rebinds -- comes back as
@@ -1512,6 +2094,7 @@ static void input_drop(int i)
 		in_ev[j - 1] = in_ev[j];
 	}
 	in_n--;
+	in_rescan_needed = 1;
 }
 
 /* Opens every event device not open yet; returns how many were added.
@@ -1578,8 +2161,13 @@ static int input_watch_arm(void)
 	if (in_watch_fd < 0)
 		in_watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (in_watch_fd < 0) return -1;
+	/* ATTRIB: a node that failed to open (permissions not yet fixed by
+	 * ueventd-perms) becomes openable on chmod/chown, with no CREATE.
+	 * MOVED_TO: a node renamed into place. Both must wake the scan now
+	 * that there is no periodic re-scan while the watch is armed. */
 	if (inotify_add_watch(in_watch_fd, "/dev/input",
-			      IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+			      IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF |
+			      IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) < 0) {
 		close(in_watch_fd);
 		in_watch_fd = -1;        /* fall back to the periodic re-scan alone */
 		return -1;
@@ -1609,6 +2197,7 @@ static void handle_key(__u16 code, __s32 value)
 		/* Short press: wake if dark, blank if lit, keeping the brightness step either way. */
 		if (bl_idle_dark || !screen_on) {
 			bl_idle_dark = 0;
+			screen_on = 1;
 			if (bl_levels[bl_index] == 0) { bl_index = 0; backlight_save(); }
 			backlight_apply();
 		} else {
@@ -1624,8 +2213,8 @@ static void handle_key(__u16 code, __s32 value)
 
 	if (menu_on) {
 		if (menu_busy) return;
-		if (code == KEY_VOLUMEUP) menu_sel = (menu_sel + 3) % 4;
-		else if (code == KEY_VOLUMEDOWN) menu_sel = (menu_sel + 1) % 4;
+		if (code == KEY_VOLUMEUP) menu_sel = (menu_sel + MENU_N - 1) % MENU_N;
+		else if (code == KEY_VOLUMEDOWN) menu_sel = (menu_sel + 1) % MENU_N;
 		else return;
 		menu_until_ms = now + MENU_TIMEOUT_MS;
 		return;
@@ -1650,10 +2239,12 @@ static void handle_key(__u16 code, __s32 value)
 /* ---------- offline frame dump (--dump FILE, used to check the layout without a panel) ---------- */
 static void mock_data(void)
 {
-	snprintf(ssid, sizeof ssid, "changxing60");
+	snprintf(ssid, sizeof ssid, "CHANGXING60-F7BA");
 	snprintf(psk, sizeof psk, "example-not-a-real-key");   /* nothing here is real: --dump is a preview */
 	snprintf(wifi_addr, sizeof wifi_addr, "40:45:da:12:d0:fd");
-	snprintf(wifi_ch, sizeof wifi_ch, "6");
+	snprintf(wifi_ch, sizeof wifi_ch, "36");
+	snprintf(wifi_band, sizeof wifi_band, "5GHz");
+	snprintf(wifi_width, sizeof wifi_width, "40MHz");
 	snprintf(wan_if, sizeof wan_if, "sipa_eth0");
 	snprintf(wan_ip, sizeof wan_ip, "10.44.128.77");
 	snprintf(wan_mask, sizeof wan_mask, "30");
@@ -1661,20 +2252,31 @@ static void mock_data(void)
 	snprintf(lan_ip, sizeof lan_ip, "192.168.77.1");
 	wan_rx = 128ull * 1024 * 1024;
 	wan_tx = 9ull * 1024 * 1024;
-	sys_uptime = 3 * 3600 + 41 * 60;
+	sys_uptime = 6 * 3600 + 5 * 60;
 	mem_total_kb = 5 * 1024 * 1024 + 512 * 1024;
 	mem_avail_kb = 4 * 1024 * 1024 + 100 * 1024;
 	zram_kb = 2 * 1024 * 1024;
 	temp_max = 42300;
-	batt_cap = 87;
+	batt_cap = 73;
 	batt_volt = 4102;
 	snprintf(batt_status, sizeof batt_status, "Discharging");
-	wifi_clients = 2;
-	sta_n = 2;
+	wifi_clients = 3;
+	sta_n = 3;
+	rate_down_mbps = 12;
+	rate_up_mbps = 8;
+	traffic_today_gb = 2.40;
+	traffic_month_gb = 36.80;
+	snprintf(sig_rat, sizeof sig_rat, "4G");
+	sig_rsrp = -75;
+	sig_valid = 1;
+	mock_hh = 14;
+	mock_mm = 40;
 	snprintf(sta[0].mac, sizeof sta[0].mac, "a4:5e:60:11:22:33");
 	sta[0].signal = -47;
 	snprintf(sta[1].mac, sizeof sta[1].mac, "8c:53:c3:aa:bb:cc");
 	sta[1].signal = -68;
+	snprintf(sta[2].mac, sizeof sta[2].mac, "3c:22:fb:dd:ee:ff");
+	sta[2].signal = -71;
 }
 
 static int dump_ppm(const char *path)
@@ -1698,20 +2300,24 @@ int main(int argc, char **argv)
 	int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
 	if (argc > 1 && !once && strcmp(argv[1], "--shot") != 0 &&
 	    strcmp(argv[1], "--dump") != 0) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu] [nonet] [closed]]\n");
 		return 2;
 	}
 	if ((once && argc != 2) || (argc > 1 && strcmp(argv[1], "--shot") == 0 && argc != 3) ||
 	    (argc > 1 && strcmp(argv[1], "--dump") == 0 && argc < 3)) {
-		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
+		fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu] [nonet] [closed]]\n");
 		return 2;
 	}
 	/* --shot FILE: one modeset + one render, then write the scanout buffer out as a PPM. Same
 	 * path as --once but it hands back what the panel is actually being fed, so the layout can
 	 * be checked from the host (over ssh) instead of by looking at the device. */
 	const char *shot = (argc > 2 && strcmp(argv[1], "--shot") == 0) ? argv[2] : NULL;
-	signal(SIGTERM, on_signal);
-	signal(SIGINT, on_signal);
+	/* sigaction without SA_RESTART: while dark select() has no timeout
+	 * (see the main loop), so SIGTERM must interrupt it, not restart it. */
+	struct sigaction sa = { .sa_handler = on_signal };
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 	/* No SIGCHLD=SIG_IGN: run_cmd_t() needs waitpid() for the real exit status. */
 
@@ -1721,13 +2327,16 @@ int main(int argc, char **argv)
 		 * `--dump FILE portrait` selects the panel's own orientation: the two branches below lay
 		 * out differently, and the wrong one is otherwise only ever seen on the real device. */
 		/* Flags after the file name, in any order: `portrait` selects the panel's own
-		 * orientation, and `menu` previews the power menu. */
-		int want_portrait = 0, want_menu = 0;
+		 * orientation, `menu` previews the power menu, `nonet` the no-internet
+		 * state and `closed` the network-closed state. */
+		int want_portrait = 0, want_menu = 0, want_nonet = 0, want_closed = 0;
 		for (int i = 3; i < argc; i++) {
 			if (!strcmp(argv[i], "portrait")) want_portrait = 1;
 			else if (!strcmp(argv[i], "menu")) want_menu = 1;
+			else if (!strcmp(argv[i], "nonet")) want_nonet = 1;
+			else if (!strcmp(argv[i], "closed")) want_closed = 1;
 			else {
-				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu]]\n");
+				fprintf(stderr, "usage: changxing60-screen [--once|--shot FILE|--dump FILE [portrait] [menu] [nonet] [closed]]\n");
 				return 2;
 			}
 		}
@@ -1740,12 +2349,26 @@ int main(int argc, char **argv)
 		fb = calloc(1, fb_size);
 		if (!fb) return 1;
 		mock_data();
-		if (want_menu) { menu_on = 1; menu_sel = 1; }
+		if (want_nonet) snprintf(wan_state, sizeof wan_state, "down");
+		if (want_closed) ux_force_closed = 1;
+		if (want_menu) { menu_on = 1; menu_sel = 0; }
 		render();
 		return dump_ppm(argv[2]) == 0 ? 0 : 1;
 	}
 
 	if (shot) present_enabled = 0;   /* --shot dumps the drawn buffer; --once must present it */
+
+	/* Started (or respawned) while the network is closed: stay dark.
+	 * The marker is the state; lighting the panel here would undo the
+	 * close's immediate blank on every screen restart. A power press
+	 * still wakes it to look (handle_key), and the edge tracker in the
+	 * main loop starts from closed so that wake is not re-blanked. */
+	static int closed_seen;
+	if (!once && !shot && net_closed()) {
+		closed_seen = 1;
+		screen_on = 0;
+		bl_idle_dark = 1;
+	}
 
 	if (drm_init() < 0) return 1;
 	if (backlight_find() == 0) {
@@ -1767,21 +2390,30 @@ int main(int argc, char **argv)
 	read_wan();
 	read_wifi();
 	read_counters();
+	update_rates();   /* first frame: rate 0, prev counters armed */
+	read_traffic();
 	(void)!write(1, "\n", 1);  /* flush line-buffered logs when attached to a terminal */
 	render();
 	if (shot) return dump_ppm(shot) == 0 ? 0 : 1;
 	if (once) return 0;
 
 	long tv_last_ms = 0;
+	int wake_refresh = 0;   /* first lit tick after dark: re-read WiFi at once */
 	while (!stop_flag) {
 		fd_set rfds;
-		/* Dark: keys still wake select() at once, so the timeout only paces the
-		 * input re-scan; 10 s there instead of 2 s is five times fewer wakeups
-		 * all night for no latency cost. Lit keeps 2 s (repaint/menu pacing). */
-		struct timeval tv = (pwr_down_ms || menu_on) ? (struct timeval){ 0, 100000 }
-					     : in_open_failed ? (struct timeval){ 1, 0 }
-					     : (!screen_on || bl_idle_dark) ? (struct timeval){ 10, 0 }
-							     : (struct timeval){ 2, 0 };
+		/* Dark with the inotify watch armed: no timeout at all. Keys and
+		 * /dev/input changes wake select() at once, SIGTERM interrupts it
+		 * (no SA_RESTART), and nothing is acquired or repainted while
+		 * dark -- so there is no periodic wakeup left to pace. The 10 s
+		 * fallback only covers a dead watch (in_watch_fd < 0), where the
+		 * periodic re-scan below is the only way a new key device is
+		 * found. Lit keeps 2 s (repaint/menu pacing). */
+		struct timeval tv;
+		struct timeval *tvp = &tv;
+		if (pwr_down_ms || menu_on) tv = (struct timeval){ 0, 100000 };
+		else if (in_open_failed) tv = (struct timeval){ 1, 0 };
+		else if (panel_dark() && in_watch_fd >= 0) tvp = NULL;
+		else tv = panel_dark() ? (struct timeval){ 10, 0 } : (struct timeval){ 2, 0 };
 		FD_ZERO(&rfds);
 		int maxfd = -1;
 		for (int i = 0; i < in_n; i++) {
@@ -1792,7 +2424,7 @@ int main(int argc, char **argv)
 			FD_SET(in_watch_fd, &rfds);
 			if (in_watch_fd > maxfd) maxfd = in_watch_fd;
 		}
-		int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+		int r = select(maxfd + 1, &rfds, NULL, NULL, tvp);
 		if (r < 0 && errno != EINTR) break;
 		if (r > 0 && in_watch_fd >= 0 && FD_ISSET(in_watch_fd, &rfds)) {
 			char drain[512];
@@ -1838,13 +2470,20 @@ int main(int argc, char **argv)
 				i--;
 			}
 		}
-		/* cheap, and it keeps the key path alive across renumbering: a device that appeared
-		 * after startup is picked up here rather than being missed until the next restart */
+		/* Re-scan only when it can find something the inotify watch
+		 * cannot: a dropped device (its node may persist silently), a
+		 * node that failed to open (1 s retry), or a dead watch (2 s
+		 * polling fallback, re-arming it here). With the watch armed a
+		 * new device arrives as an inotify event and is scanned there,
+		 * so the old unconditional 2 s opendir() was pure wakeup cost. */
 		{
 			static long last_scan_ms = 0;
 			long scan_now = mono_ms();
-			if (scan_now - last_scan_ms >= (in_open_failed ? 1000 : 2000)) {
+			if (in_rescan_needed ||
+			    ((in_watch_fd < 0 || in_open_failed) &&
+			     scan_now - last_scan_ms >= (in_open_failed ? 1000 : 2000))) {
 				last_scan_ms = scan_now;
+				in_rescan_needed = 0;
 				if (in_watch_fd < 0) input_watch_arm();
 				if (input_scan())
 					fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
@@ -1852,13 +2491,41 @@ int main(int argc, char **argv)
 		}
 		menu_tick();                                    /* long-hold opens the menu; timeout closes it */
 		idle_tick();                                    /* darken once the panel has been idle */
+		/* External close (ssh/UFI/script running net-toggle, not the
+		 * menu): the marker appearing is the edge, and the panel
+		 * blanks on it like a menu close does -- otherwise it stayed
+		 * lit until the idle timer. Edge, not level: a power press
+		 * while closed wakes to look and is not re-blanked. While
+		 * dark this loop has no timeout, so the check costs no
+		 * periodic wakeup; it runs on the lit 2 s tick and on keys. */
+		{
+			int closed_now = net_closed();
+			if (closed_now && !closed_seen) {
+				menu_on = 0;
+				menu_busy = 0;
+				screen_on = 0;
+				bl_idle_dark = 1;
+				backlight_apply();
+				fprintf(stderr, "changxing60-screen: network closed externally, backlight off\n");
+			}
+			closed_seen = closed_now;
+		}
 		if (menu_on) {
 			static long last_menu_ms = 0;
 			long mnow = mono_ms();
+			rates_reset();          /* menu time is not a rate sample */
 			if (mnow - last_menu_ms >= 200) { last_menu_ms = mnow; render(); }
 			continue;
 		}
-		if (!screen_on || bl_idle_dark) continue;       /* nothing to repaint while dark */
+		if (panel_dark()) {
+			/* Nothing is acquired or repainted while dark: no
+			 * read_system/read_wan/read_wifi/read_traffic/
+			 * read_net_status, no render. Arm the wake refresh
+			 * and drop the rate baseline instead. */
+			rates_reset();
+			wake_refresh = 1;
+			continue;
+		}
 		/* Touch/key events wake select() at once; without a throttle each
 		 * one ran read_wan()'s popens + a repaint (popen storm). Data and
 		 * repaint at most every 500 ms, read_wan every 4 s. */
@@ -1868,9 +2535,24 @@ int main(int argc, char **argv)
 		last_refresh_ms = now_ms;
 		tz++;
 		read_system();
-		if (now_ms - last_wan_ms >= 4000) { last_wan_ms = now_ms; read_wan(); }
+		if (now_ms - last_wan_ms >= 4000) { last_wan_ms = now_ms; read_wan(); read_traffic(); }
 		read_counters();
-		if (tz % 8 == 0) {
+		update_rates();
+		/* Signal snapshot at most every 15 s, only while lit (this branch
+		 * is unreachable while dark) and never while the network is
+		 * closed -- the radio is off and the round would just time out.
+		 * last_net_ms starts at 0, so the first lit tick fetches at once,
+		 * after the first frame is already on the panel. */
+		static long last_net_ms = 0;
+		if (!net_closed() && now_ms - last_net_ms >= 15000) {
+			last_net_ms = now_ms;
+			read_net_status();
+		}
+		/* WiFi state on the slow tick, and unconditionally on the
+		 * first lit tick after dark: tz does not advance while dark,
+		 * so SSID/clients/channel could otherwise be hours stale. */
+		if (wake_refresh || tz % 8 == 0) {
+			wake_refresh = 0;
 			char was_ssid[sizeof ssid], was_psk[sizeof psk];
 			snprintf(was_ssid, sizeof was_ssid, "%s", ssid);
 			snprintf(was_psk, sizeof was_psk, "%s", psk);

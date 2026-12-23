@@ -1,15 +1,25 @@
-/* part-screen -- animated "Updating" page for the offline (menu 6) update.
+/* part-screen -- "Updating" page for the offline (menu 6) update, UX v26.
  *
  * The initramfs has no display stack loaded, so the panel keeps showing the
  * bootloader logo for the whole offline root replacement and looks hung.
  * part-screen.sh insmods the display modules (only on the update path) and
- * execs this: raw DRM dumb buffer like changxing60-screen, 8x16 font scaled
- * up, redrawn twice a second so the dots/spinner/bar visibly move. It only
- * reads /run/part-status; any failure exits quietly and the update proceeds
- * blind exactly as before. On success the update reboots under it. On
- * failure the FAILED frame is held ~30 s so it is seen, then the painter
- * exits and releases DRM master instead of covering the panel (and any
- * fbcon/rescue text) forever; the rescue console itself is on USB.
+ * execs this: raw DRM dumb buffer like changxing60-screen, redrawn twice a
+ * second. It only reads /run/part-status (written by part-update.sh as
+ * "N/5 ..." stage lines, "FAILED: ..." on failure; part-progress.sh's
+ * heartbeat may append "| elapsed Ns"); any failure exits quietly and the
+ * update proceeds blind exactly as before. On success the update reboots
+ * under it. On failure the FAILED frame is held ~30 s so it is seen, then
+ * the painter exits and releases DRM master instead of covering the panel
+ * (and any fbcon/rescue text) forever; the rescue console itself is on USB.
+ *
+ * Layout follows the v26 design (480x854 portrait, same language as the
+ * main screen): time+battery top bar, eyebrow/title/subtitle, progress
+ * card (percent + elapsed + bar), five-stage card, bottom note and footer.
+ * Chinese labels come from the fixed-label subset in ux_cn.h (sizes
+ * 20/28/40, 1bpp MSB-first rows, stride (w+7)/8); ASCII digits/punct use
+ * the 8x16 font. Landscape or tiny panels fall back to a plain ASCII page.
+ * "--dump out.ppm <status> [tick] [percent]" renders one frame offline
+ * (host verification only; part-screen.sh passes no arguments).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -23,16 +33,22 @@
 #include <sys/mman.h>
 #include "../tools/screen/drm_min.h"
 #include "../tools/screen/font8x16.h"
+#include "../tools/screen/ux_cn.h"
 
-#define BG     0x00101418u
-#define TEXT   0x00e6e6e6u
-#define DIM    0x00949aa4u
-#define ACCENT 0x0040a0ffu
-#define BAD    0x00e05050u
-#define BAR_BG 0x001c2430u
+#define BG     0x000b0e13u
+#define CARD   0x00151a21u
+#define TEXT   0x00f2f5f8u
+#define DIM    0x008a94a3u
+#define FAINT  0x005c6672u
+#define GREEN  0x0035d07fu
+#define GREEN_DIM 0x001e5c3au
+#define BAD    0x00f87171u
+#define BAR_BG 0x00232a33u
 
 static u32 *fb;
 static int fb_w, fb_h, fb_pitch;
+static int dump_mode;
+static int disp10;		/* displayed percent x10, only ever rises */
 
 static void fill_rect(int x, int y, int w, int h, u32 color)
 {
@@ -40,10 +56,55 @@ static void fill_rect(int x, int y, int w, int h, u32 color)
 	if (y < 0) { h += y; y = 0; }
 	if (x + w > fb_w) w = fb_w - x;
 	if (y + h > fb_h) h = fb_h - y;
+	if (w <= 0 || h <= 0) return;
 	for (int j = 0; j < h; j++) {
 		u32 *row = fb + (size_t)(y + j) * (fb_pitch / 4) + x;
 		for (int i = 0; i < w; i++) row[i] = color;
 	}
+}
+
+static void round_rect(int x, int y, int w, int h, int r, u32 color)
+{
+	if (r > w / 2) r = w / 2;
+	if (r > h / 2) r = h / 2;
+	for (int j = 0; j < h; j++) {
+		int dy = j < r ? r - 1 - j : j >= h - r ? j - (h - r) : -1;
+		int inset = 0;
+		if (dy >= 0) {
+			while (inset < r &&
+			       (r - 1 - inset) * (r - 1 - inset) + dy * dy > (r - 1) * (r - 1))
+				inset++;
+		}
+		fill_rect(x + inset, y + j, w - 2 * inset, 1, color);
+	}
+}
+
+static void disc(int cx, int cy, int r, u32 color)
+{
+	for (int j = -r; j <= r; j++)
+		for (int i = -r; i <= r; i++)
+			if (i * i + j * j <= r * r)
+				fill_rect(cx + i, cy + j, 1, 1, color);
+}
+
+static void ring(int cx, int cy, int r, int thick, u32 color)
+{
+	for (int j = -r; j <= r; j++)
+		for (int i = -r; i <= r; i++) {
+			int d = i * i + j * j;
+			if (d <= r * r && d > (r - thick) * (r - thick))
+				fill_rect(cx + i, cy + j, 1, 1, color);
+		}
+}
+
+/* thick segment, square brush */
+static void seg_line(int x0, int y0, int x1, int y1, int brush, u32 color)
+{
+	int steps = abs(x1 - x0) > abs(y1 - y0) ? abs(x1 - x0) : abs(y1 - y0);
+	if (!steps) steps = 1;
+	for (int i = 0; i <= steps; i++)
+		fill_rect(x0 + (x1 - x0) * i / steps - brush / 2,
+			  y0 + (y1 - y0) * i / steps - brush / 2, brush, brush, color);
 }
 
 static int draw_text(int x, int y, int scale, u32 color, const char *s)
@@ -60,11 +121,293 @@ static int draw_text(int x, int y, int scale, u32 color, const char *s)
 	return x;
 }
 
+static int draw_text_bold(int x, int y, int scale, u32 color, const char *s)
+{
+	draw_text(x + 1, y, scale, color, s);
+	return draw_text(x, y, scale, color, s);
+}
+
 static int text_w(int scale, const char *s) { return (int)strlen(s) * 8 * scale; }
 
-static void draw_centered(int y, int scale, u32 color, const char *s)
+/* Chinese fixed label; returns advance width. Missing glyph draws nothing
+ * but still advances by the nominal width so the layout does not collapse. */
+static int cn_w(const char *txt, int size)
 {
-	draw_text((fb_w - text_w(scale, s)) / 2, y, scale, color, s);
+	const struct ux_glyph *g = ux_cn_find(txt, size);
+	if (g && g->w > 0 && g->w <= 480) return g->w;
+	return (int)(strlen(txt) / 3) * size;	/* UTF-8 CJK: 3 bytes/char */
+}
+
+static int draw_cn(int x, int y, int size, u32 color, const char *txt)
+{
+	const struct ux_glyph *g = ux_cn_find(txt, size);
+	if (!g || !g->bits || g->w <= 0 || g->w > 480 || g->h <= 0 || g->h > 96)
+		return x + cn_w(txt, size);
+	int stride = (g->w + 7) / 8;
+	for (int r = 0; r < g->h; r++)
+		for (int c = 0; c < g->w; c++)
+			if (g->bits[r * stride + c / 8] & (0x80 >> (c % 8)))
+				fill_rect(x + c, y + r, 1, 1, color);
+	return x + g->w;
+}
+
+/* One line mixing Chinese labels, ASCII and a middle-dot separator. */
+struct seg { const char *cn; const char *ascii; };
+#define SEG_CN(s) { (s), NULL }
+#define SEG_ASCII(s) { NULL, (s) }
+#define SEG_DOT { NULL, NULL }
+
+static int ascii_scale(int size) { return size >= 28 ? 2 : 1; }
+
+static int line_w(const struct seg *segs, int n, int size)
+{
+	int w = 0;
+	for (int i = 0; i < n; i++)
+		if (segs[i].cn) w += cn_w(segs[i].cn, size);
+		else if (segs[i].ascii) w += text_w(ascii_scale(size), segs[i].ascii);
+		else w += 24;				/* dot with breathing room */
+	return w;
+}
+
+static int draw_line(int x, int y, int size, u32 color, const struct seg *segs, int n)
+{
+	int sc = ascii_scale(size);
+	for (int i = 0; i < n; i++) {
+		if (segs[i].cn)
+			x = draw_cn(x, y, size, color, segs[i].cn);
+		else if (segs[i].ascii)
+			x = draw_text(x, y + size - 16 * sc, sc, color, segs[i].ascii);
+		else {
+			fill_rect(x + 10, y + size / 2 - 2, 4, 4, color);
+			x += 24;
+		}
+	}
+	return x;
+}
+
+static int draw_line_centered(int y, int size, u32 color, const struct seg *segs, int n)
+{
+	return draw_line((fb_w - line_w(segs, n, size)) / 2, y, size, color, segs, n);
+}
+
+/* Battery percent or -1. Same nodes/scales as changxing60-screen: the
+ * charger-manager node reports percent, the sc27xx gauge per-mille. */
+static int read_battery(void)
+{
+	if (dump_mode) {
+		const char *e = getenv("CX60_DUMP_BATT");
+		int v = e ? atoi(e) : -1;
+		return v >= 0 && v <= 100 ? v : -1;
+	}
+	static const char *ps[] = { "battery", "sc27xx-fgu" };
+	for (unsigned i = 0; i < sizeof ps / sizeof ps[0]; i++) {
+		char p[128], buf[32];
+		snprintf(p, sizeof p, "/sys/class/power_supply/%s/capacity", ps[i]);
+		FILE *f = fopen(p, "r");
+		if (!f) continue;
+		char *got = fgets(buf, sizeof buf, f);
+		fclose(f);
+		if (!got) continue;
+		long c = strtol(buf, NULL, 10);
+		if (c > 100 && c <= 1000) c = (c + 5) / 10;
+		if (c >= 0 && c <= 100) return (int)c;
+	}
+	return -1;
+}
+
+static const char *stage_labels[5] = {
+	"校验升级包", "写入系统", "检查文件系统", "恢复设置", "完成并重启"
+};
+
+/* Design canvas 480x854; scale/centre onto whatever portrait panel we got. */
+static double ds;
+static int dx0, dy0;
+static int X(int v) { return dx0 + (int)(v * ds); }
+static int Y(int v) { return dy0 + (int)(v * ds); }
+static int S(int v) { int s = (int)(v * ds); return s < 1 ? 1 : s; }
+
+static void draw_portrait(int stage, int failed, int failed_step,
+			  long elapsed, unsigned tick)
+{
+	u32 accent = failed ? BAD : GREEN;
+	int big = ds >= 0.9 ? 40 : 28;		/* title */
+	int mid = ds >= 0.9 ? 28 : 20;		/* stage labels */
+	int small = 20;				/* everything else */
+	int current = stage >= 1 ? stage : 1;
+
+	for (int j = 0; j < fb_h; j++) {
+		u32 *row = fb + (size_t)j * (fb_pitch / 4);
+		for (int i = 0; i < fb_w; i++) row[i] = BG;
+	}
+
+	/* top bar: time left, battery right (number inside the box, no fill) */
+	char tbuf[16] = "";
+	time_t now = time(NULL);
+	struct tm tmv;
+	if (localtime_r(&now, &tmv))
+		snprintf(tbuf, sizeof tbuf, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+	if (tbuf[0])
+		draw_text_bold(X(28), Y(30), 2, TEXT, tbuf);
+	int batt = read_battery();
+	if (batt >= 0) {
+		char bbuf[16];
+		snprintf(bbuf, sizeof bbuf, "%d", batt);
+		int bw = 54, bh = 28, bx = X(480 - 28) - S(bw), by = Y(30);
+		/* rounded box outline */
+		for (int j = 0; j < S(bh); j++)
+			for (int i = 0; i < S(bw); i++) {
+				int edge = i < 2 || j < 2 || i >= S(bw) - 2 || j >= S(bh) - 2;
+				int corner = (i < 6 || i >= S(bw) - 6) && (j < 6 || j >= S(bh) - 6) &&
+					     (i < 2 || i >= S(bw) - 2) && (j < 2 || j >= S(bh) - 2);
+				if (edge && !corner)
+					fill_rect(bx + i, by + j, 1, 1, TEXT);
+			}
+		fill_rect(bx + S(bw) + 2, by + S(bh) / 2 - S(5), S(4), S(10), TEXT);
+		draw_text_bold(bx + (S(bw) - text_w(1, bbuf)) / 2,
+			       by + (S(bh) - 16) / 2, 1, TEXT, bbuf);
+	}
+
+	/* eyebrow / title / subtitle */
+	draw_cn(X(28), Y(96), small, accent, "系统更新");
+	if (failed) {
+		draw_cn(X(28), Y(130), big, TEXT, "更新失败");
+		const struct seg sub[] = { SEG_CN("原系统未被破坏"), SEG_ASCII(", "),
+					   SEG_CN("可重新升级") };
+		draw_line(X(28), Y(188), small, DIM, sub, 3);
+	} else {
+		int x = draw_cn(X(28), Y(130), big, TEXT, "正在更新");
+		draw_text(x + 4, Y(130) + big - 32, 2, TEXT, "...");
+		const struct seg sub[] = { SEG_CN("请勿断电"), SEG_ASCII(", "),
+					   SEG_CN("不要强制重启") };
+		draw_line(X(28), Y(188), small, DIM, sub, 3);
+	}
+
+	/* progress card */
+	int card_x = X(28), card_w = S(424);
+	round_rect(card_x, Y(232), card_w, S(164), S(16), CARD);
+	{
+		char ebuf[32];
+		snprintf(ebuf, sizeof ebuf, " %02ld:%02ld", elapsed / 60, elapsed % 60);
+		int w = cn_w("已用", small) + text_w(1, ebuf);
+		int x = card_x + card_w - S(24) - w;
+		x = draw_cn(x, Y(252), small, DIM, "已用");
+		draw_text(x, Y(252) + small - 16, 1, DIM, ebuf);
+	}
+	{
+		char pbuf[16];
+		snprintf(pbuf, sizeof pbuf, "%d", disp10 / 10);
+		int x = draw_text_bold(card_x + S(24), Y(288), 4, failed ? BAD : TEXT, pbuf);
+		draw_text(x + 6, Y(288) + 64 - 32, 2, failed ? BAD : TEXT, "%");
+	}
+	{
+		int bar_x = card_x + S(24), bar_w = card_w - S(48), bar_y = Y(368);
+		round_rect(bar_x, bar_y, bar_w, S(12), S(6), BAR_BG);
+		int fill = bar_w * disp10 / 1000;
+		if (fill > 0)
+			round_rect(bar_x, bar_y, fill < S(12) ? S(12) : fill, S(12), S(6), accent);
+	}
+
+	/* stage card */
+	round_rect(card_x, Y(420), card_w, S(296), S(16), CARD);
+	for (int i = 1; i <= 5; i++) {
+		int row_y = Y(420) + S(18) + (i - 1) * S(54);
+		int cx = card_x + S(40), cy = row_y + mid / 2;
+		int done = failed ? i < failed_step : i < current;
+		int is_cur = !failed && i == current;
+		int is_bad = failed && i == failed_step;
+		if (i < 5)
+			fill_rect(cx - 1, cy + S(16), 2, S(54) - S(32), BAR_BG);
+		if (done) {
+			ring(cx, cy, S(13), 2, GREEN_DIM);
+			seg_line(cx - S(6), cy, cx - S(2), cy + S(5), 3, GREEN);
+			seg_line(cx - S(2), cy + S(5), cx + S(7), cy - S(6), 3, GREEN);
+		} else if (is_cur) {
+			int r = (tick % 2) ? S(15) : S(12);	/* pulse on the 500ms tick */
+			ring(cx, cy, r, 3, GREEN);
+			disc(cx, cy, S(5), GREEN);
+		} else if (is_bad) {
+			ring(cx, cy, S(13), 2, BAD);
+			seg_line(cx - S(5), cy - S(5), cx + S(5), cy + S(5), 3, BAD);
+			seg_line(cx - S(5), cy + S(5), cx + S(5), cy - S(5), 3, BAD);
+		} else {
+			ring(cx, cy, S(13), 2, FAINT);
+		}
+		u32 col = (is_cur || is_bad) ? TEXT : done ? DIM : FAINT;
+		draw_cn(card_x + S(76), row_y + (mid == 28 ? 0 : 4), mid, col,
+			stage_labels[i - 1]);
+		if (is_bad) {
+			int w = cn_w("失败", small);
+			draw_cn(card_x + card_w - S(24) - w, row_y + 4, small, BAD, "失败");
+		}
+	}
+
+	/* bottom note + footer */
+	if (failed) {
+		const struct seg note[] = { SEG_CN("长按电源键重启后重试") };
+		draw_line_centered(Y(748), small, TEXT, note, 1);
+		const struct seg foot[] = { SEG_CN("更新失败"), SEG_DOT,
+					    SEG_CN("原系统可正常启动") };
+		draw_line_centered(Y(800), small, DIM, foot, 3);
+	} else {
+		const struct seg note[] = { SEG_CN("完成后自动重启"), SEG_ASCII(", "),
+					    SEG_CN("无需操作") };
+		draw_line_centered(Y(748), small, TEXT, note, 3);
+		const struct seg foot[] = { SEG_CN("更新中"), SEG_DOT,
+					    SEG_CN("按键暂时无效") };
+		draw_line_centered(Y(800), small, DIM, foot, 3);
+	}
+}
+
+/* Landscape / tiny panel: plain ASCII page, same information, no crash. */
+static void draw_fallback(int stage, int failed, long elapsed, unsigned tick,
+			  const char *status)
+{
+	for (int j = 0; j < fb_h; j++) {
+		u32 *row = fb + (size_t)j * (fb_pitch / 4);
+		for (int i = 0; i < fb_w; i++) row[i] = BG;
+	}
+	int big = fb_w / 110;
+	if (big < 3) big = 3;
+	if (big > 8) big = 8;
+	int small = big > 4 ? 3 : 2;
+	char title[32];
+	if (failed)
+		snprintf(title, sizeof title, "Update failed");
+	else
+		snprintf(title, sizeof title, "Updating%.*s", (int)(tick % 4), "...");
+	int y = fb_h / 5;
+	draw_text((fb_w - text_w(big, title)) / 2, y, big, failed ? BAD : TEXT, title);
+	y += 16 * big + 16;
+	const char *sub = failed ? "rescue console on USB" : "do not power off";
+	draw_text((fb_w - text_w(small, sub)) / 2, y, small, DIM, sub);
+	y += 16 * small + 24;
+	int bar_w = fb_w * 3 / 4, bar_x = (fb_w - bar_w) / 2, bar_h = 18;
+	fill_rect(bar_x, y, bar_w, bar_h, BAR_BG);
+	fill_rect(bar_x, y, bar_w * disp10 / 1000, bar_h, failed ? BAD : GREEN);
+	y += bar_h + 20;
+	char line[192];
+	snprintf(line, sizeof line, "%s", status[0] ? status : "preparing");
+	if ((int)strlen(line) * 8 * small > fb_w - 16)
+		line[(fb_w - 16) / (8 * small)] = 0;
+	draw_text((fb_w - text_w(small, line)) / 2, y, small, DIM, line);
+	y += 16 * small + 12;
+	snprintf(line, sizeof line, "stage %d/5  %d%%  elapsed %lds",
+		 stage, disp10 / 10, elapsed);
+	draw_text((fb_w - text_w(small, line)) / 2, y, small, DIM, line);
+}
+
+static void render(int stage, int failed, int failed_step, long elapsed,
+		   unsigned tick, const char *status)
+{
+	if (fb_h > fb_w && fb_w >= 320 && fb_h >= 560) {
+		ds = fb_w / 480.0;
+		if (fb_h / 854.0 < ds) ds = fb_h / 854.0;
+		dx0 = (fb_w - (int)(480 * ds)) / 2;
+		dy0 = (fb_h - (int)(854 * ds)) / 2;
+		draw_portrait(stage, failed, failed_step, elapsed, tick);
+	} else {
+		draw_fallback(stage, failed, elapsed, tick, status);
+	}
 }
 
 /* Find the sprd card (card0 may be the GPU), set its preferred mode. */
@@ -196,8 +539,73 @@ static int backlight_max(void)
 	return done;
 }
 
-int main(void)
+/* Stage -> percent target. Displayed value eases toward it per frame and
+ * never goes backwards, so a long stage still visibly advances at first
+ * and the bar never jumps. */
+static const int stage_target[6] = { 0, 10, 35, 55, 80, 100 };
+
+static void parse_status(const char *status, int *stage, int *failed, long *elapsed)
 {
+	*failed = strncmp(status, "FAILED", 6) == 0;
+	*stage = 0;
+	if (status[0] >= '1' && status[0] <= '5' && status[1] == '/')
+		*stage = status[0] - '0';
+	*elapsed = -1;
+	const char *e = strstr(status, "| elapsed ");
+	if (e) {
+		long v = strtol(e + 10, NULL, 10);
+		if (v >= 0) *elapsed = v;
+	}
+}
+
+static int dump_main(int argc, char **argv)
+{
+	/* --dump out.ppm <status> [tick] [percent] [WxH] */
+	dump_mode = 1;
+	fb_w = 480; fb_h = 854;
+	if (argc > 6) sscanf(argv[6], "%dx%d", &fb_w, &fb_h);
+	if (fb_w <= 0 || fb_h <= 0 || fb_w > 4096 || fb_h > 4096) return 1;
+	fb_pitch = fb_w * 4;
+	fb = calloc((size_t)fb_w * fb_h, 4);
+	if (!fb) return 1;
+	int stage, failed;
+	long elapsed;
+	parse_status(argv[3], &stage, &failed, &elapsed);
+	if (elapsed < 0) elapsed = 84;
+	unsigned tick = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
+	disp10 = argc > 5 ? atoi(argv[5]) * 10 : stage_target[stage] * 10;
+	render(stage, failed, failed ? (stage ? stage : 3) : 0, elapsed, tick, argv[3]);
+	FILE *f = fopen(argv[2], "wb");
+	if (!f) return 1;
+	fprintf(f, "P6\n%d %d\n255\n", fb_w, fb_h);
+	for (int j = 0; j < fb_h; j++)
+		for (int i = 0; i < fb_w; i++) {
+			u32 px = fb[(size_t)j * fb_w + i];
+			unsigned char rgb[3] = { (px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff };
+			fwrite(rgb, 1, 3, f);
+		}
+	fclose(f);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 3 && strcmp(argv[1], "--dump") == 0)
+		return dump_main(argc, argv);
+
+	/* Top-bar clock: the initramfs has no /etc/TZ and this static glibc
+	 * binary's localtime() would show UTC. Honour /etc/TZ if present,
+	 * else the seeded default zone (Asia/Shanghai = CST-8). */
+	{
+		char z[64] = "CST-8";
+		FILE *f = fopen("/etc/TZ", "r");
+		if (f) {
+			if (fgets(z, sizeof z, f)) z[strcspn(z, "\n")] = 0;
+			fclose(f);
+		}
+		if (z[0]) { setenv("TZ", z, 1); tzset(); }
+	}
+
 	/* The sprd card node can appear before its connector probes as
 	 * CONNECTED, so a single drm_setup() can lose that race and exit
 	 * with the panel still on the bootloader logo (2026-12-23 menu-6
@@ -223,13 +631,10 @@ int main(void)
 	 * the Updating page drawn on it. */
 	int bl_done = backlight_max();
 
-	int short_side = fb_w < fb_h ? fb_w : fb_h;
-	int big = short_side / 110;		/* "Updating" ~8 chars * 8px * big */
-	if (big < 3) big = 3;
-	if (big > 8) big = 8;
-	int small = big > 4 ? 3 : 2;
 	time_t start = time(NULL);
 	time_t failed_since = 0;
+	int last_stage = 0;
+	long elapsed_shown = 0;
 
 	for (unsigned tick = 0;; tick++) {
 		if (!bl_done) bl_done = backlight_max();
@@ -240,67 +645,47 @@ int main(void)
 			fclose(f);
 			status[strcspn(status, "\n")] = 0;
 		}
-		int failed = strncmp(status, "FAILED", 6) == 0;
-		if (failed && !failed_since)
+		int stage, failed;
+		long elapsed_file;
+		parse_status(status, &stage, &failed, &elapsed_file);
+		if (stage) last_stage = stage;
+		/* Total cap, the painter's own fallback: part-update writes
+		 * FAILED on its known failure paths (and the wrapper now
+		 * covers the bare returns), but a wedged writer/dd/fsck
+		 * writes nothing at all and this loop would hold DRM and
+		 * full backlight for ever. A menu-6 update takes minutes;
+		 * 30 min with no verdict is a failure, shown as one. The
+		 * status file's mtime cannot be the test -- it only
+		 * changes per stage, and the write stage alone runs for
+		 * minutes with no rewrite. */
+		if (!failed && time(NULL) - start >= 1800) {
+			failed = 1;
+			fprintf(stderr, "part-screen: no verdict after 1800s, treating as FAILED\n");
+		}
+		if (failed && !failed_since) {
 			failed_since = time(NULL);
-		int stage = 0;
-		if (status[0] >= '1' && status[0] <= '5' && status[1] == '/')
-			stage = status[0] - '0';
-
-		for (int j = 0; j < fb_h; j++) {
-			u32 *row = fb + (size_t)j * (fb_pitch / 4);
-			for (int i = 0; i < fb_w; i++) row[i] = BG;
+			fprintf(stderr, "part-screen: FAILED status seen at stage %d: %.100s\n",
+				last_stage, status);
 		}
 
-		/* start high enough that the elapsed line fits: at 854x480
-		 * (big=4, small=2) the stack ends at y=422 of 480 */
-		int y = fb_h / 5;
-		char title[32];
-		if (failed)
-			snprintf(title, sizeof title, "Update failed");
-		else
-			snprintf(title, sizeof title, "Updating%.*s", (int)(tick % 4), "...");
-		draw_centered(y, big, failed ? BAD : TEXT, title);
-		y += 16 * big + 16;
-		draw_centered(y, small, DIM,
-			      failed ? "rescue console on USB" : "do not power off");
-		y += 16 * small + 24;
+		/* elapsed: trust the file when it carries one, else self-time;
+		 * either way the shown value never goes backwards */
+		long elapsed = (long)(time(NULL) - start);
+		if (elapsed_file > elapsed) elapsed = elapsed_file;
+		if (elapsed > elapsed_shown) elapsed_shown = elapsed;
 
-		/* spinner: 8 blocks in a ring, the lit one walks around */
 		if (!failed) {
-			static const int ring[8][2] = {
-				{0,-2},{1,-1},{2,0},{1,1},{0,2},{-1,1},{-2,0},{-1,-1}
-			};
-			int cx = fb_w / 2, cy = y + 28, cell = 14;
-			for (int i = 0; i < 8; i++) {
-				int age = (tick - i) & 7;
-				u32 col = age == 0 ? ACCENT : age < 3 ? DIM : BAR_BG;
-				fill_rect(cx + ring[i][0] * cell - 5, cy + ring[i][1] * cell - 5,
-					  10, 10, col);
+			int target10 = stage_target[stage] * 10;
+			if (disp10 < target10) {
+				int step = (target10 - disp10) / 8;
+				if (step < 5) step = 5;
+				disp10 += step;
+				if (disp10 > target10) disp10 = target10;
 			}
-			y = cy + 48;
 		}
 
-		/* progress bar: stage n/5, plus a moving sheen so a long stage
-		 * (the root write) still visibly moves */
-		int bar_w = fb_w * 3 / 4, bar_x = (fb_w - bar_w) / 2, bar_h = 18;
-		fill_rect(bar_x, y, bar_w, bar_h, BAR_BG);
-		int fill = failed ? bar_w : bar_w * stage / 5;
-		fill_rect(bar_x, y, fill, bar_h, failed ? BAD : ACCENT);
-		if (!failed && stage < 5) {
-			int sheen = bar_x + fill + (int)((tick * 24) % (unsigned)(bar_w - fill > 48 ? bar_w - fill - 48 : 1));
-			fill_rect(sheen, y, 48, bar_h, DIM);
-		}
-		y += bar_h + 20;
-
-		char line[192];
-		snprintf(line, sizeof line, "%s", status[0] ? status : "preparing");
-		if ((int)strlen(line) * 8 * small > fb_w - 16)
-			line[(fb_w - 16) / (8 * small)] = 0;
-		draw_centered(y, small, DIM, line);
-		y += 16 * small + 12;
-		snprintf(line, sizeof line, "elapsed %lds", (long)(time(NULL) - start));
-		draw_centered(y, small, DIM, line);
+		render(stage, failed, last_stage ? last_stage : 1,
+		       elapsed_shown, tick, status);
 
 		/* FAILED held long enough to read, then yield the panel:
 		 * exiting closes the DRM fd and drops master. */

@@ -141,6 +141,17 @@ repair() {
 		return
 	fi
 	echo $$ > "$WIFI_LOCK"
+	# Re-check under the lock: wifi_disabled() above ran before it, and a
+	# changxing60-net-toggle close (or a LuCI disable) that held the lock
+	# in between turned the AP off on purpose -- repairing now would
+	# bring it back up while the panel says network closed.
+	if wifi_disabled; then
+		flock -u 9; exec 9>&-
+		[ "$DISABLED_NOTED" = 1 ] ||
+			logger -t hotspot-watch "$1, but wifi was disabled while waiting for the lock; leaving it off"
+		DISABLED_NOTED=1
+		return
+	fi
 	logger -t hotspot-watch "$1 -- restarting wifi (repair $((n + 1))/$MAX_REPAIR)"
 	echo $((n + 1)) > "$REPAIRS"
 	wifi down 9<&-

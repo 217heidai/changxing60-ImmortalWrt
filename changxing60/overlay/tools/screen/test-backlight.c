@@ -68,6 +68,8 @@ static void reset(void)
 	menu_on = 0;
 	menu_sel = 0;
 	menu_busy = 0;
+	menu_was_dark = 0;
+	menu_was_screen_on = 1;
 	pwr_down_ms = 0;
 	pwr_long_fired = 0;
 	bl_idle_dark = 0;
@@ -210,7 +212,7 @@ int main(void)
 	handle_key(KEY_VOLUMEUP, 1);
 	expect(menu_sel, 0, "menu volume up moves selection");
 	handle_key(KEY_VOLUMEUP, 1);
-	expect(menu_sel, 3, "menu selection wraps to Cancel");
+	expect(menu_sel, MENU_N - 1, "menu selection wraps to Cancel");
 	expect(bl_levels[bl_index], 75, "menu volume keys keep brightness");
 	expect(stored(), 75, "menu volume keys keep state file");
 	/* The idle timer must not darken a menu that is being read. */
@@ -232,20 +234,42 @@ int main(void)
 	menu_until_ms = mono_ms() - 1;
 	menu_tick();
 	expect(menu_on, 0, "menu closes on timeout");
+	expect(bl_idle_dark, 0, "lit menu timeout stays lit");
 	handle_key(KEY_POWER, 1);
 	pwr_down_ms = mono_ms() - MENU_HOLD_MS - 100;
 	handle_key(KEY_POWER, 0);      /* release with no menu_tick in between */
 	expect(menu_on, 0, "unticked hold opens no menu");
 	expect(bl_idle_dark, 0, "unticked hold does not blank");
 
-	/* A long hold while dark wakes into the menu. */
+	/* A long hold while dark wakes into the menu; timeout and Cancel
+	 * return to dark instead of leaving the panel lit. */
 	reset();
 	state_file(NULL);
 	bl_idle_dark = 1;
 	long_power();
 	expect(menu_on, 1, "long hold while dark opens menu");
 	expect(bl_idle_dark, 0, "long hold while dark wakes panel");
-	menu_on = 0;
+	menu_until_ms = mono_ms() - 1;
+	menu_tick();
+	expect(menu_on, 0, "dark menu closes on timeout");
+	expect(bl_idle_dark, 1, "dark menu timeout re-darkens");
+	expect(screen_on, 1, "dark menu timeout keeps screen_on");
+	bl_idle_dark = 1;
+	long_power();
+	menu_sel = MENU_N - 1;
+	short_power();                 /* confirm Cancel */
+	expect(menu_on, 0, "dark menu Cancel closes");
+	expect(bl_idle_dark, 1, "dark menu Cancel re-darkens");
+	/* Network-closed dark (screen_on=0) restores that exact state. */
+	reset();
+	screen_on = 0;
+	bl_idle_dark = 1;
+	long_power();
+	expect(screen_on, 1, "closed menu wakes panel");
+	menu_until_ms = mono_ms() - 1;
+	menu_tick();
+	expect(screen_on, 0, "closed menu timeout restores screen_on=0");
+	expect(bl_idle_dark, 1, "closed menu timeout re-darkens");
 
 	/* --- idle blank (monotonic) -------------------------------------------
 	 * The page goes dark once nobody has pressed a key for a while, and comes
@@ -309,6 +333,23 @@ int main(void)
 	idle_config();
 	expect(bl_idle_s, 0, "idle: env 0 turns it off even so");
 	bl_idle_s = 0;
+
+	/* Rates: dark/menu time must not average into the first lit sample.
+	 * rates_reset() drops the baseline, so the next update only re-arms. */
+	reset();
+	wan_rx = 1000000; wan_tx = 500000;
+	rates_reset();
+	update_rates();
+	expect(rate_down_mbps, 0, "rate: baseline sample is 0");
+	wan_rx += 1250000; wan_tx += 625000;
+	usleep(210000);
+	update_rates();
+	expect(rate_down_mbps > 0, 1, "rate: lit interval measured");
+	rates_reset();
+	expect(rate_down_mbps, 0, "rate: reset clears value");
+	wan_rx += 125000000;          /* traffic that passed while dark */
+	update_rates();
+	expect(rate_down_mbps, 0, "rate: dark traffic not averaged in");
 
 	if (fails) fprintf(stderr, "%d FAILED\n", fails);
 	else fprintf(stderr, "all passed\n");
