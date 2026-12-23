@@ -41,78 +41,79 @@
 
 # fixed-width hex, one line per address: address, ifindex, prefix length, scope, flags, name
 IF_INET6=${CHANGXING60_IF_INET6:-/proc/net/if_inet6}
+# dest plen src splen nexthop metric refcnt use flags iface, all hex but iface
+ROUTE6=${CHANGXING60_IPV6_ROUTE:-/proc/net/ipv6_route}
 BEARER_IF=${CHANGXING60_NDP_BEARER_IF:-sipa_eth0}
 LAN_IF=${CHANGXING60_NDP_LAN_IF:-br-wifi}
 
-# The bearer's global /64, from $IF_INET6 (the kernel's own address, never the LAN's). That file uses
-# fixed-width hex, so this also handles prefixes whose first four hextets are compressed by
-# `ip -6 addr`. Global unicast only (2000::/3): never link-local, multicast or anything else a
-# misconfigured scope could let through.
-bearer_prefix() {
-    awk -v iface="$BEARER_IF" '$6==iface && $4=="00" && $3=="40" && $1 ~ /^[23][0-9a-f]{31}$/ {
-        for (i=1; i<=4; i++) {
-            h=substr($1,(i-1)*4+1,4); sub(/^0+/,"",h);
-            if (h=="") h="0";
-            printf "%s%s", (i>1?":":""), h;
-        }
-        print "::/64"; exit
-    }' "$IF_INET6" 2>/dev/null
+# scan_bearer: set $prefix (the bearer's global /64, "a:b:c:d::/64" or empty),
+# $prefix_hex (its first 16 hex digits) and $bearer_global (any scope-global
+# address on the bearer). Shell builtins only: this runs every 10 s tick, and
+# the awk/ip/grep pipeline it replaces forked ~6 times a tick for state that
+# almost never changes. Global unicast only (2000::/3) for the prefix: never
+# link-local, multicast or anything else a misconfigured scope could let through.
+prefix= prefix_hex= bearer_global=
+scan_bearer() {
+    prefix= prefix_hex= bearer_global=
+    [ -r "$IF_INET6" ] || return 0
+    while read -r _addr _idx _plen _scope _flags _name; do
+        [ "$_name" = "$BEARER_IF" ] && [ "$_scope" = 00 ] || continue
+        bearer_global=1
+        [ "$_plen" = 40 ] || continue
+        case $_addr in [23]???????????????????????????????) ;; *) continue ;; esac
+        prefix_hex=${_addr%????????????????}
+        _rest=$prefix_hex prefix=
+        while [ -n "$_rest" ]; do
+            _tail=${_rest#????}; _h=${_rest%"$_tail"}; _rest=$_tail
+            while case $_h in 0?*) true ;; *) false ;; esac; do _h=${_h#0}; done
+            prefix=${prefix:+$prefix:}$_h
+        done
+        prefix=$prefix::/64
+        break
+    done < "$IF_INET6"
 }
-
-# in_prefix ADDR STEM: ADDR is a plain IPv6 address (hex digits and colons only, so nothing ip could
-# read as an option or a second argument) inside the /64 STEM names, and is not the subnet-router
-# anycast address. Compared numerically on the first 64 bits, not as a string: `ip` prints the
-# compressed form (2408:8207::1234, leading zeros dropped) while STEM is four plain hextets, so a
-# string prefix test missed exactly the host routes this exists to remove.
-in_prefix() {
-    case $1 in ''|-*|*[!0-9a-fA-F:]*) return 1 ;; esac
-    awk -v addr="$1" -v stem="$2" '
-        function hex(s,   v, i, c) {
-            if (s == "" || length(s) > 4) return -1
-            v = 0
-            for (i = 1; i <= length(s); i++) {
-                c = index("0123456789abcdef", tolower(substr(s, i, 1)))
-                if (c == 0) return -1
-                v = v * 16 + c - 1
-            }
-            return v
-        }
-        BEGIN {
-            ns = split(stem, sp, ":")
-            if (ns != 4) exit 1
-            for (i = 1; i <= 4; i++) { sv[i] = hex(sp[i]); if (sv[i] < 0) exit 1 }
-            # expand ADDR to 8 hextets, honouring one "::"
-            dc = index(addr, "::")
-            if (dc > 0) {
-                head = substr(addr, 1, dc - 1); tail = substr(addr, dc + 2)
-                if (index(tail, "::") > 0) exit 1
-                nh = (head == "") ? 0 : split(head, hp, ":")
-                nt = (tail == "") ? 0 : split(tail, tp, ":")
-                if (nh + nt > 7) exit 1
-                n = 0
-                for (i = 1; i <= nh; i++) av[++n] = hex(hp[i])
-                for (i = nh + nt; i < 8; i++) av[++n] = 0
-                for (i = 1; i <= nt; i++) av[++n] = hex(tp[i])
-            } else {
-                n = split(addr, hp, ":")
-                if (n != 8) exit 1
-                for (i = 1; i <= 8; i++) av[i] = hex(hp[i])
-            }
-            for (i = 1; i <= 8; i++) if (av[i] < 0) exit 1
-            for (i = 1; i <= 4; i++) if (av[i] != sv[i]) exit 1
-            if (av[5] == 0 && av[6] == 0 && av[7] == 0 && av[8] == 0) exit 1
-            exit 0
-        }'
-}
+bearer_prefix() { scan_bearer; [ -n "$prefix" ] && printf '%s\n' "$prefix"; }
 
 # Below the RA route's 256 (see above). Before upstream's review this was 1024, which lost to the RA
 # route; a route an earlier run installed at that metric is removed, so it never lingers beside this.
 LAN_METRIC=128
 OLD_METRIC=1024
 
-# lan_route PREFIX: route PREFIX to the bridge. replace is idempotent, so every round can run it:
-# one route, never two.
+# route_state: one builtin scan of $ROUTE6 setting $lan_route_ok (the /64 is
+# already routed to the bridge at LAN_METRIC), $lan_old_present (the OLD_METRIC
+# twin lingers) and $host_routes (colon-form /128s on the bearer inside the
+# prefix -- the odhcpd-relay blackholes learn_once removes; local-table routes,
+# flags 8xxxxxxx, are the bearer's own address and never candidates, matching
+# what `ip -6 route show` listed). Metrics in the file are hex: 128=80, 1024=400.
+lan_route_ok= lan_old_present= host_routes=
+route_state() {
+    lan_route_ok= lan_old_present= host_routes=
+    [ -r "$ROUTE6" ] || return 0
+    _dest64=${prefix_hex}0000000000000000
+    while read -r _dest _plen _src _splen _nh _metric _ref _use _flags _iface; do
+        case $_flags in 8*) continue ;; esac
+        if [ "$_dest" = "$_dest64" ] && [ "$_plen" = 40 ] && [ "$_iface" = "$LAN_IF" ]; then
+            [ "$_metric" = 00000080 ] && lan_route_ok=1
+            [ "$_metric" = 00000400 ] && lan_old_present=1
+        elif [ "$_plen" = 80 ] && [ "$_iface" = "$BEARER_IF" ]; then
+            case $_dest in
+                "$prefix_hex"0000000000000000) ;;  # subnet-router anycast: not a client
+                "$prefix_hex"*)
+                    _rest=$_dest _r=
+                    while [ -n "$_rest" ]; do
+                        _tail=${_rest#????}; _r=${_r:+$_r:}${_rest%"$_tail"}; _rest=$_tail
+                    done
+                    host_routes="$host_routes $_r" ;;
+            esac
+        fi
+    done < "$ROUTE6"
+}
+
+# lan_route PREFIX: route PREFIX to the bridge. Checked every round (route_state
+# above), so a route someone removed comes back within one round; ip only runs
+# when it is actually missing or the old-metric twin is present.
 lan_route() {
+    [ -n "$lan_route_ok" ] && [ -z "$lan_old_present" ] && return 0
     ip -6 route replace "$1" dev "$LAN_IF" metric $LAN_METRIC 2>/dev/null || return 1
     ip -6 route del "$1" dev "$LAN_IF" metric $OLD_METRIC 2>/dev/null
     return 0
@@ -158,12 +159,13 @@ retry_pending_old() {
 last_prefix=
 learn_once() {
     retry_pending_old
-    prefix=$(bearer_prefix)
+    scan_bearer
     if [ -z "$prefix" ] && [ -n "$last_prefix" ]; then
         drop_old_prefix "$last_prefix"
         last_prefix=
     fi
     [ -n "$prefix" ] || return 0
+    route_state
     # every round, so a route someone or something removed comes back within one round;
     # only remember/log the prefix once the route actually landed
     if lan_route "$prefix"; then
@@ -179,9 +181,8 @@ learn_once() {
     # NDP relay off, but a hand-made config can turn it back on, and that more-specific route overrides
     # the LAN /64 and blackholes NAT66 replies. Remove only host routes inside the shared prefix; the
     # LAN /64 resolves the client by NDP even before it appears in the neighbour table.
-    stem=${prefix%::/64}
-    for r in $(ip -6 route show dev "$BEARER_IF" 2>/dev/null | awk '$1 !~ /\// {print $1}'); do
-        in_prefix "$r" "$stem" && ip -6 route del "$r/128" dev "$BEARER_IF" 2>/dev/null
+    for r in $host_routes; do
+        ip -6 route del "$r/128" dev "$BEARER_IF" 2>/dev/null
     done
     return 0
 }
@@ -230,7 +231,7 @@ while :; do
     # This runs only while the bearer has no global address, which after a normal setup is never:
     # the advertisement's lifetimes are infinite, so the address does not expire and no renewal
     # traffic is needed. It is here for the redial case and for a boot that missed the RA.
-    if ip -6 addr show "$BEARER_IF" 2>/dev/null | grep -q 'scope global'; then
+    if [ -n "$bearer_global" ]; then
         v6_wait=0; v6_backoff=0
     elif [ "$v6_wait" -gt 0 ]; then
         # IPv4-only bearer (or a carrier that never answers): flipping
