@@ -34,8 +34,9 @@
 #   sprd_u_ether, sprd_usb_f_rndis
 #                    the initramfs owns the UDC through configfs; the Android function drivers would
 #                    fight it for the same controller.
-#   gnss-*, trusty-tui, camera/audio/npu
-#                    needs the modem, a TEE session, or source this tree does not carry.
+#   gnss-*, camera/audio/npu
+#                    needs the modem or source this tree does not carry. trusty-tui slimmed
+#                    2026-12-23 (batch A, never loaded).
 # timeout(1) is not in OpenWrt's busybox -- it comes from the static busybox in /opt/changxing60/busybox-bin.
 # The init script that runs the default load puts that directory on PATH itself, but bootdiag reaches
 # `vendor-modules bisect` from cron, whose PATH is /usr/sbin:/usr/bin:/sbin:/bin.  There, every load

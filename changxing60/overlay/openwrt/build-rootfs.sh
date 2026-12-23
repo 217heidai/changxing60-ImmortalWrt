@@ -1038,6 +1038,11 @@ rm -rf $R/boot
 # (BPF), spare TCP congestion modules, and assorted unreferenced vendor modules: about 9M.
 # spi-sprd: only the removed touch stack loaded it (module-order carries spi-sprd-adi, the PMIC
 # bus, which stays); slimming it is parity-safe, unlike a fragment off.
+# Batch A (2026-12-23, ~1.2M): never loaded on the hotspot (166 shipped vs 119 loaded on #118)
+# and no shipped .ko depends on them (depends= scan; only sc2355_sdio_wlan -> sprd_wlan, both
+# cut). Alt WLAN pair (combo driver is the loaded one), IMS bridge, SIM APDU, trusty TUI,
+# sharkl3 display domain (wrong SoC), top-dvfs/pmic-smpl/net-helper/pwm_bl/i2c-sprd-hw,
+# sprd autotest core/gpio/pinctrl, lzo pair (zram depends only on zsmalloc).
 for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_krb5 \
          dns_resolver lockd grace tcp_bic tcp_htcp tcp_westwood md4 virtio_crypto spidev \
          usblp ifb cpufreq_userspace leds-sc27xx-keypad sprd_npu_cooling \
@@ -1051,7 +1056,10 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sprd_audcp_boot sprd_audcp_dvfs snd-soc-sprd-vbc-fe snd-soc-sprd-pa-ucp1301 \
          snd-soc-aw883xx zte_tpd lcd_state_notify sc27xx-vibra \
          leds-sc27xx-bltc mali_kbase sprd_gpu_cooling smartpa_stat asix ax88179_178a spi-sprd \
-         sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map; do
+         sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map \
+         sc2355_sdio_wlan sprd_wlan ims_bridge ims_bridge_t sprd_apdu_r3p0 trusty-tui \
+         sprd_disp_pm_domain_sharkl3 sprd-top-dvfs sprd_pmic_smpl sprd_net_helper pwm_bl \
+         i2c-sprd-hw core gpio pinctrl lzo lzo-rle; do
     rm -f $M/$m.ko
 done
 # ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only
