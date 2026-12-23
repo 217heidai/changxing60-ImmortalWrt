@@ -188,9 +188,25 @@ static void backlight_max(void)
 
 int main(void)
 {
-	if (drm_setup() < 0) {
-		fprintf(stderr, "part-screen: no sprd DRM card, update continues blind\n");
-		return 1;
+	/* The sprd card node can appear before its connector probes as
+	 * CONNECTED, so a single drm_setup() can lose that race and exit
+	 * with the panel still on the bootloader logo (2026-12-23 menu-6
+	 * update: backlight/background changed, no Updating page). The
+	 * normal screen survives this via procd respawn; the painter has
+	 * no respawn, so retry here for 30 s like the shell card wait. */
+	for (int i = 0;; i++) {
+		if (drm_setup() == 0) {
+			if (i)
+				fprintf(stderr, "part-screen: DRM ready after %ds\n", i);
+			break;
+		}
+		if (i >= 30) {
+			fprintf(stderr, "part-screen: no sprd DRM card after 30s, update continues blind\n");
+			return 1;
+		}
+		if (!i)
+			fprintf(stderr, "part-screen: DRM not ready, retrying up to 30s\n");
+		sleep(1);
 	}
 	backlight_max();
 

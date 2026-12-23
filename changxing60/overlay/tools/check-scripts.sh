@@ -500,6 +500,26 @@ check_default_boot() {
     rm -rf "$tmp"
 }
 
+# Menu-6 Updating page must survive the connector-probe race and leave
+# evidence: the painter retries drm_setup for 30 s (no procd respawn
+# in the ramdisk), and part-update copies its log into the new root
+# (persist is overwritten by the next boot). Both were missing when
+# the 2026-12-23 update ran blind with no log to diagnose.
+check_part_screen() {
+    local c=$ROOT/boot/part-screen.c upd=$ROOT/boot/part-update.sh
+    if grep -q 'DRM not ready, retrying up to 30s' "$c" 2>/dev/null &&
+       grep -q 'i >= 30' "$c"; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL part-screen (painter 30s DRM retry missing)"
+    fi
+    if grep -qF 'cp /run/part-screen.log "$new/root/part-screen.log"' "$upd" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL part-screen (log copy into new root missing)"
+    fi
+}
+
 check_workflow() {
     local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
@@ -618,6 +638,7 @@ check_workflow
 check_settings
 check_grow
 check_default_boot
+check_part_screen
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"
