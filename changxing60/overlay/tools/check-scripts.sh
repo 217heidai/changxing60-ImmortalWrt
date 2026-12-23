@@ -520,6 +520,32 @@ check_part_screen() {
     fi
 }
 
+# UFI Wi-Fi page (2026-12-23 hardware test): status bands must use the
+# frontend Android codes or the band select falls back to auto and a
+# submit rewrites the channel; SAE/OWE/6G must be rejected in the
+# backend, not written to UCI (sae-mixed took vendor hostapd down);
+# the frontend must not force 80 MHz on a channel pick. And wifi-mac
+# must run before openwrt-wifi-config or the default SSID suffix is a
+# random pre-factory MAC.
+check_ufi_wifi() {
+    local b=$ROOT/openwrt/build-rootfs.sh hw=$ROOT/openwrt/overlay/etc/init.d/changxing60-hw
+    if grep -q 'ufi hotspot band code patch' "$b" 2>/dev/null &&
+       grep -q 'ufi hotspot sae reject patch' "$b" &&
+       grep -q 'ufi bandwidth keep patch' "$b"; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL ufi-wifi (hotspot patches missing in build-rootfs.sh)"
+    fi
+    local mac cfg
+    mac=$(grep -n 'bin/wifi-mac' "$hw" 2>/dev/null | head -1 | cut -d: -f1)
+    cfg=$(grep -n 'bin/openwrt-wifi-config' "$hw" 2>/dev/null | head -1 | cut -d: -f1)
+    if [ -n "$mac" ] && [ -n "$cfg" ] && [ "$mac" -lt "$cfg" ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL ufi-wifi (wifi-mac must run before openwrt-wifi-config)"
+    fi
+}
+
 check_workflow() {
     local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
@@ -639,6 +665,7 @@ check_settings
 check_grow
 check_default_boot
 check_part_screen
+check_ufi_wifi
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"

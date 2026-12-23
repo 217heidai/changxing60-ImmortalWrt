@@ -768,6 +768,31 @@ sed -i "s/rate_num = 1000/rate_num = 5000/" $R/usr/share/ufi-tools/www/script/ut
 sed -i "s/return rate_num/return Math.max(5000, rate_num)/" $R/usr/share/ufi-tools/www/script/utils.js
 grep -q "rate_num = 5000" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh floor patch did not apply" >&2; exit 1; }
 grep -q "Math.max(5000, rate_num)" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh clamp patch did not apply" >&2; exit 1; }
+# UFI Wi-Fi page fixes (hardware-verified 2026-12-23, plugin pin above):
+# status bands must use the frontend Android codes (1=2.4G 2=5G 4=6G);
+# returning 5 made the band select fall back to auto and a submit then
+# rewrote channel 36 to auto. WPA3/SAE and OWE kill vendor hostapd
+# (sae-mixed verified down), 6 GHz and 160 MHz do not exist on this
+# radio: reject them in the backend instead of writing UCI that breaks
+# the hotspot. hidden/maxassoc already write UCI and netifd turns them
+# into ignore_broadcast_ssid/max_num_sta; no patch needed there. The
+# frontend also forced bandwidth back to 80 on any fixed-channel pick,
+# undoing the 40 MHz power default; keep the current value instead.
+# q is a single quote without writing one (see the docker string note).
+q=$(printf "\047")
+hs=$R/usr/share/ucode/ufi_tools/hotspot.uc
+sed -i "s/? ${q}5${q} : (band_raw == ${q}6g${q} ? ${q}6${q} : ${q}2${q})/? ${q}2${q} : (band_raw == ${q}6g${q} ? ${q}4${q} : ${q}1${q})/" $hs
+sed -i "s/bands: \[${q}2${q}\]/bands: [${q}1${q}]/" $hs
+sed -i "s/if (s == ${q}wpa3-transition${q}) return ${q}sae-mixed${q};/if (s == ${q}wpa3-transition${q}) return null;/" $hs
+sed -i "s/if (s == ${q}wpa3${q}) return ${q}sae${q};/if (s == ${q}wpa3${q}) return null;/" $hs
+sed -i "s/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return ${q}owe${q};/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return null;/" $hs
+sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) return ctx.error(${q}6GHz unsupported${q}, 400);/" $hs
+sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
+sed -i "s/maxBandwidth.value = ${q}80${q}/maxBandwidth.value = maxBandwidth.value/" $R/usr/share/ufi-tools/www/script/main.js
+grep -q "band_raw == ${q}6g${q} ? ${q}4${q} : ${q}1${q}" $hs || { echo "build-rootfs: ufi hotspot band code patch did not apply" >&2; exit 1; }
+grep -q "wpa3-transition${q}) return null" $hs || { echo "build-rootfs: ufi hotspot sae reject patch did not apply" >&2; exit 1; }
+grep -q "6GHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 6g reject patch did not apply" >&2; exit 1; }
+grep -q "maxBandwidth.value = maxBandwidth.value" $R/usr/share/ufi-tools/www/script/main.js || { echo "build-rootfs: ufi bandwidth keep patch did not apply" >&2; exit 1; }
 # Preset charge-control panel (overlay script, defaults 80% stop / 70%
 # resume matching charge-cap/charge-floor): load it from index.html so
 # no plugin import is needed. Gate the injection and the defaults.

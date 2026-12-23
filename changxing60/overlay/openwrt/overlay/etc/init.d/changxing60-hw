@@ -56,6 +56,12 @@ boot() {
 	[ -w "$R" ] && echo reset > "$R"
 	# cfg80211 looked for regulatory.db before the rootfs was mounted; load it now so hostapd sees the country rules
 	/opt/changxing60/bin/regdb-load >>/tmp/changxing60-wifi-start.log 2>&1
+	# The board's factory MAC, out of prodnv, into the driver -- see wifi-mac. It has to be applied
+	# before netifd starts hostapd, before the pin below reads the address back, and before
+	# openwrt-wifi-config derives the default SSID suffix from the wlan0 address: that ran first
+	# until 2026-12-23, so a virgin config froze a random pre-factory MAC suffix into the SSID
+	# (CHANGXING60-A8B0 on the test unit, factory suffix F7BA).
+	/opt/changxing60/bin/wifi-mac >>/tmp/changxing60-wifi-start.log 2>&1
 	/opt/changxing60/bin/openwrt-wifi-config >>/tmp/changxing60-wifi-start.log 2>&1
 	# apply the country before netifd starts hostapd, otherwise 5 GHz channels are still NO-IR under world rules
 	country=$(uci -q get wireless.radio0.country)
@@ -63,9 +69,6 @@ boot() {
 		iw reg set "$country"
 		for n in $(seq 1 3); do iw reg get | grep -q "country $country:" && break; sleep 1; done
 	fi
-	# The board's factory MAC, out of prodnv, into the driver -- see wifi-mac. It has to be applied
-	# before netifd starts hostapd, and before the pin below reads the address back.
-	/opt/changxing60/bin/wifi-mac >>/tmp/changxing60-wifi-start.log 2>&1
 	# OpenWrt derives the AP's BSSID from the phy MAC, which is all-zero on this chip, leaving
 	# hostapd with bssid=00:00:00:00:00:00 and no beacon at all; pin the vif to the interface's
 	# actual address so hostapd and the firmware agree on the BSSID. (That address is the factory
