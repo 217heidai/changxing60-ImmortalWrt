@@ -96,14 +96,12 @@ e5-sleep 的 9 mA / 36–39 mW 不是“热点开着更省电”，而是**关�
 
 ## 下一步
 
-1. 本分支只放本方案，不动代码。
-2. 先做 P0 一键采集脚本，跑一次拿到待机电流、唤醒源、cpuidle residency、电源域状态。
-3. 按数据挑 P1/P2 中最大两项做 A/B；P3 是否启动等 P0 数据和用户决定。
+（已被下方 2026-12-23 落地更新取代：用户改令直接 main，确定性项已落地，不再走分支+P0 采集流程。）
 
 ## 2026-12-23 落地更新（用户改令直接 main）
 
 评估复核（结合 12-19~23 真机数据）：FGU relax 不做（校准15s一次、中断0）；musb 轮询不做（中断0）；相机/MM 域已关；cluster-pd 保持禁用（+42mA 实测且 ping 抖动）；挂起模式不做（热点在线）；DTIM/CPU封顶收益未证不做。
-只落地一项：面板60秒自动熄屏（panel-idle 默认文件，0=永不熄；关熄屏写 0，不要删文件——删文件下次 menu-6 升级会恢复 60 秒种子）。WiFi txpower 已撤：2026-12-23 真机 `iw dev wlan0 set txpower` 返回 Not supported (-95)，`iw dev wlan0 info` 也不报当前 txpower，12-19 的 -31mA 无读回证据、不能归因于功率改动；vendor 功率在 wifi_board_config 速率功率表，无运行时接口证据。先验证当前值与可调路径，再谈改动。
+先落地一项：面板60秒自动熄屏（后续确定性项见下节）（panel-idle 默认文件，0=永不熄；关熄屏写 0，不要删文件——删文件下次 menu-6 升级会恢复 60 秒种子）。WiFi txpower 已撤：2026-12-23 真机 `iw dev wlan0 set txpower` 返回 Not supported (-95)，`iw dev wlan0 info` 也不报当前 txpower，12-19 的 -31mA 无读回证据、不能归因于功率改动；vendor 功率在 wifi_board_config 速率功率表，无运行时接口证据。先验证当前值与可调路径，再谈改动。
 
 ## 2026-12-23 确定性项（不用测电流）
 
@@ -111,7 +109,10 @@ e5-sleep 的 9 mA / 36–39 mW 不是“热点开着更省电”，而是**关�
 
 落地：
 - 熄屏后 screen 的 select 超时 2s→10s：按键仍即时唤醒 select，超时只决定输入设备重扫节奏，熄屏整夜唤醒少 5 倍，亮屏保持 2s。
-- smsd 每 5s 的签名 cat|grep|md5sum 改为单个 grep -c 数 +CMTI 行：语义不变（追加增、轮转截断减），少两个进程 fork。
+- smsd 每 5s 的签名 cat|grep|md5sum 改为单个 grep -c 数 +CMTI 行，并以 mtime 门控（日志未写不 fork grep）；30s 全量 sync 改证据门控（URC 写入/parked parts/300s 兜底），AT 唤醒 2880→安静时 288 次/天。
+- 常驻轮询 fork 削减（均真机热测 PASS）：thermal-guard 热区分类缓存、ndp-learn builtin 读 /proc、bootdiag 稳态退役（900s 后停 heartbeat/cp/sync）、hotspot-watch/mobile-data/minuteloop 健康 tick builtin 解析。
+- 日志刷屏治理：WCN_VER（11/min）、charger_policy dc 失败行（12/min）、sqc-v8 charger 周期行、FGU 第二 test 行降为 dbg（实测 92 行/min 中约 37/min 消除，dynamic_debug 可恢复；TAIL_ERR 不动）。
+- 默认 4G（mode 种子 4g，页面可改）、WiFi 40MHz（见下）。
 - 面板 60 秒自动熄屏（已落地，见上）。
 
 评估后不做（有代价或无证据）：

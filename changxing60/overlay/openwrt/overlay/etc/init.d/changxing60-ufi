@@ -32,14 +32,14 @@ start() {
         flock -n 9 || exit 0
         # Uptime deadline, not a round count and not the wall clock:
         # each probe can itself wait (AT lock + answer budget), so
-        # counting rounds at 2 s apiece stretched the 240 s cap without
+        # counting rounds at 2 s apiece stretched the 300 s cap without
         # bound, and NTP stepping the clock at boot stretched or cut it
         # by the step. The probe gets a small lock-wait/budget of its
         # own for the same reason -- the defaults (90 s lock wait, T+31
         # budget) are for real commands, not a readiness check retried
         # every 2 s.
         uptime_s() { read -r _u _ 2>/dev/null < /proc/uptime && echo "${_u%.*}" || echo 0; }
-        deadline=$(( $(uptime_s) + 240 ))
+        deadline=$(( $(uptime_s) + 300 ))
         while [ "$(uptime_s)" -lt "$deadline" ]; do
             owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)
             if [ -n "$owner" ] && [ -d "/proc/$owner" ] && [ -p /run/changxing60-at/cmd ] &&
@@ -48,19 +48,19 @@ start() {
                    /opt/changxing60/bin/changxing60-at -t 3 AT >/dev/null 2>&1; then
                 # Replay margin: the 240 s cap covers probe + replay,
                 # so only start a replay that still fits its full
-                # 90 s budget (the adapter replay_timeout in
-                # etc/config/unisoc_modem). Starting at 239 s either
+                # 165 s budget (15 verify + 90 replay + 60 WAN
+                # verify in the lock wrapper). Starting at 239 s either
                 # overran the cap by 90 s or, capped to the remainder,
                 # burned the one replay (the adapter marks it done
                 # even when its writes never land). Skipping leaves
                 # no done marker, so the next boot retries.
                 left=$((deadline - $(uptime_s)))
-                [ "$left" -ge 90 ] || { logger -t changxing60-ufi "AT answered with only ${left}s of the replay window left; skipping replay until next boot"; exit 0; }
+                [ "$left" -ge 165 ] || { logger -t changxing60-ufi "AT answered with only ${left}s of the replay window left; skipping replay until next boot"; exit 0; }
                 # Bounded: this waiter holds the flock on fd 9 while it
                 # waits, so a hung lock.real would block every later
                 # replay for the rest of the boot. A missing timeout
                 # applet must not skip the replay.
-                command -v timeout >/dev/null 2>&1 && TO="timeout 90" || TO=
+                command -v timeout >/dev/null 2>&1 && TO="timeout 165" || TO=
                 # Retry a failed replay: one transient AT failure used
                 # to burn the boot's only replay. Bounded by the same
                 # deadline (each attempt needs its 90 s budget to fit).
@@ -71,7 +71,7 @@ start() {
                     rc=$?
                     [ "$rc" -eq 0 ] && break
                     logger -t changxing60-ufi "lock replay attempt $attempt failed (rc=$rc)"
-                    [ $((deadline - $(uptime_s))) -ge 100 ] || break
+                    [ $((deadline - $(uptime_s))) -ge 175 ] || break
                     sleep 10
                 done
                 [ "$rc" -eq 0 ] || logger -t changxing60-ufi "lock replay failed (rc=$rc); saved locks not applied"

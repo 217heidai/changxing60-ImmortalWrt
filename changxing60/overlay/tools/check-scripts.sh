@@ -596,7 +596,7 @@ check_ufi_wifi() {
     # smsd signature (5 s, whole boot): the +CMTI grep must stay behind
     # the mtime gate, not run every round on an unchanged URC log.
     if grep -q 'urc_written' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null &&
-       grep -q -- '-nt "$URC_MARK"' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null; then
+       grep -q -- '"$URC_MARK" -nt "$f"' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1)); echo "FAIL smsd-signature (grep must be mtime-gated)"
@@ -664,6 +664,11 @@ for fn in files:
         i += 1
         while i < len(lines) and (got[0] < want[0] or got[1] < want[1]):
             line = lines[i]
+            # A short body must not swallow the next file header to
+            # make its counts: ---/+++/diff/@@ at column 0 ends the
+            # hunk, and the mismatch below reports it.
+            if line.startswith(('--- ', '+++ ', 'diff --git ', '@@ ')):
+                break
             if line.startswith('\\'):
                 i += 1
                 continue
@@ -680,6 +685,12 @@ for fn in files:
         if tuple(got) != want:
             bad.append('%s: hunk header wants %d/%d, body is %d/%d (near line %d)'
                        % (fn, want[0], want[1], got[0], got[1], i))
+        elif i < len(lines) and lines[i][:1] in (' ', '+', '-') \
+                and not lines[i].startswith(('--- ', '+++ ')):
+            # Body longer than the header: the surplus line is not a
+            # file header, so the counts above only matched by luck.
+            bad.append('%s: hunk body longer than header %d/%d (near line %d)'
+                       % (fn, want[0], want[1], i))
 if bad:
     sys.exit('\n'.join(bad))
 PYEOF

@@ -27,7 +27,7 @@ up() { cut -d. -f1 /proc/uptime; }
 # and dumps are both gated on MAXUPTIME below; only prune/bisect remain,
 # and prune runs on the next boot's early ticks). Exit before the forks:
 # cron fired this every minute for the whole boot.
-read _u _ < /proc/uptime
+read _u _ 2>/dev/null < /proc/uptime; _u=${_u:-0}
 if [ "${_u%%.*}" -ge "$MAXUPTIME" ] && [ ! -e /etc/changxing60/vendor-bisect ]; then
 	exit 0
 fi

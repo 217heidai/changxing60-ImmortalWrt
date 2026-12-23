@@ -102,7 +102,12 @@ route_state() {
     while read -r _dest _plen _src _splen _nh _metric _ref _use _flags _iface; do
         case $_flags in 8*) continue ;; esac
         if [ "$_dest" = "$_dest64" ] && [ "$_plen" = 40 ] && [ "$_iface" = "$LAN_IF" ]; then
-            [ "$_metric" = 00000080 ] && [ "$_splen" = 00 ] &&
+            # flags must be plain RTF_UP: an unreachable/reject or
+            # cache/cloned twin (flags 00000201 etc.) is not the
+            # installed route, and believing it blackholed v6
+            # replies with no self-heal (the old code replaced
+            # unconditionally and displaced it).
+            [ "$_metric" = 00000080 ] && [ "$_splen" = 00 ] && [ "$_flags" = 00000001 ] &&
                 [ "$_nh" = 00000000000000000000000000000000 ] && lan_route_ok=1
             [ "$_metric" = 00000400 ] && lan_old_present=1
         elif [ "$_plen" = 80 ] && [ "$_iface" = "$BEARER_IF" ]; then

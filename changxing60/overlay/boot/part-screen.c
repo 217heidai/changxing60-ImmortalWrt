@@ -174,10 +174,11 @@ static int drm_setup(void)
 	return -1;
 }
 
-static void backlight_max(void)
+static int backlight_max(void)
 {
+	int done = 0;
 	DIR *d = opendir("/sys/class/backlight");
-	if (!d) return;
+	if (!d) return 0;
 	struct dirent *e;
 	while ((e = readdir(d))) {
 		if (e->d_name[0] == '.') continue;
@@ -189,9 +190,10 @@ static void backlight_max(void)
 		fclose(f);
 		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/brightness", e->d_name);
 		f = fopen(p, "w");
-		if (f) { fputs(buf, f); fclose(f); }
+		if (f) { fputs(buf, f); fclose(f); done = 1; }
 	}
 	closedir(d);
+	return done;
 }
 
 int main(void)
@@ -216,7 +218,10 @@ int main(void)
 			fprintf(stderr, "part-screen: DRM not ready, retrying up to 30s\n");
 		sleep(1);
 	}
-	backlight_max();
+	/* The backlight node can probe after the DRM card: retry in
+	 * the tick loop until it lands, or the panel stays dark with
+	 * the Updating page drawn on it. */
+	int bl_done = backlight_max();
 
 	int short_side = fb_w < fb_h ? fb_w : fb_h;
 	int big = short_side / 110;		/* "Updating" ~8 chars * 8px * big */
@@ -227,6 +232,7 @@ int main(void)
 	time_t failed_since = 0;
 
 	for (unsigned tick = 0;; tick++) {
+		if (!bl_done) bl_done = backlight_max();
 		char status[160] = "";
 		FILE *f = fopen("/run/part-status", "r");
 		if (f) {

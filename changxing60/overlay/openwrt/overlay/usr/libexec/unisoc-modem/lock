@@ -106,6 +106,19 @@ run_to() {
 # boot replay) interleaved writes. Status stays unserialized.
 LOCK_HELD=
 lock_real() {
+    # Recheck user-off on every mutating call: the entry check raced
+    # a user switching the network off while this apply queued
+    # behind another one (flock wait) or resolved the serving cell,
+    # and the internal SFUN restart would switch the radio back on
+    # against the switch. user_down is defined below; shell resolves
+    # it at call time.
+    case ${1:-} in
+        verify|status) ;;
+        *) if user_down; then
+               printf '{"ok":0,"error":"mobile data is switched off; turn the network on before changing lock settings"}\n'
+               return 1
+           fi ;;
+    esac
     if [ -z "$LOCK_HELD" ]; then
         LOCK_HELD=1
         if command -v flock >/dev/null 2>&1; then
@@ -138,7 +151,7 @@ json_escape() {
 # which must not block anything.
 user_down() {
     _m=
-    read -r _m < /run/changxing60-mobile-data-down 2>/dev/null || return 1
+    read -r _m 2>/dev/null < /run/changxing60-mobile-data-down || [ -n "$_m" ] || return 1
     case $_m in user*) return 0 ;; *) return 1 ;; esac
 }
 # reset_real: lock.real reset, then mode=auto in place of the mode file
@@ -146,11 +159,15 @@ user_down() {
 # failed reset keeps the saved settings, mode included, for retry.
 # Best-effort write; the reset result stands either way.
 reset_real() {
+    # $1: mode value to write back (default auto for a user reset).
+    # The cell-auto cleanup reset passes the mode that was saved
+    # before it: that reset is not the user clearing locks, and
+    # writing auto there silently dropped the default-4G seed.
     lock_real reset
     _rc=$?
     if [ "$_rc" = 0 ]; then
         mkdir -p /etc/unisoc-modem/lock-state.d 2>/dev/null
-        printf 'auto' > /etc/unisoc-modem/lock-state.d/mode 2>/dev/null || true
+        printf '%s' "${1:-auto}" > /etc/unisoc-modem/lock-state.d/mode 2>/dev/null || true
     fi
     return "$_rc"
 }
@@ -162,37 +179,60 @@ reset_real() {
 # device ICMP while data worked, mobile-data probe_ok), then bounce
 # wan once. Never called when the user switched the network off:
 # those applies are refused above. Always returns 0.
+# Ping bound to the data device when it exists: an unbound ping can
+# succeed over another default route while the cellular WAN is dead.
+wan_ping() {
+    if [ -d /sys/class/net/sipa_eth0 ]; then
+        ping -I sipa_eth0 -c 1 -W 2 223.5.5.5 >/dev/null 2>&1
+    else
+        ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1
+    fi
+}
 wan_verify() {
+    user_down && return 0
     _left=$(( DEADLINE - $(uptime_s) - 5 ))
     [ "$_left" -ge 15 ] || return 0
     _wait=60; [ "$_wait" -gt "$_left" ] && _wait=$_left
     _end=$(( $(uptime_s) + _wait ))
     while :; do
-        ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && return 0
-        [ "$(uptime_s)" -lt "$_end" ] || break
-        sleep 5
+        wan_ping && return 0
+        user_down && return 0
+        _left=$(( _end - $(uptime_s) ))
+        [ "$_left" -gt 0 ] || break
+        [ "$_left" -gt 5 ] && _left=5
+        sleep "$_left"
     done
     if [ -n "$HAVE_TO" ] && timeout 5 nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1; then
         return 0
     fi
     _iface=$(uci -q get unisoc_modem.main.data_interface 2>/dev/null)
     case $_iface in ''|*[!a-z0-9_]*) _iface=wan ;; esac
-    _cg=$(/usr/libexec/unisoc-modem/at -t 5 'AT+CGACT?' 2>/dev/null | grep '+CGACT' | head -n 1)
+    user_down && return 0
+    # A dial already in flight (netifd pending) can legitimately take
+    # over a minute; bouncing under it restarts the wait for nothing.
+    if ubus call "network.interface.$_iface" status 2>/dev/null | grep -q '"pending": true'; then
+        logger -t changxing60-lock "WAN dial still pending after lock apply; not bouncing $_iface" 2>/dev/null
+        return 0
+    fi
+    _cg=$(CHANGXING60_AT_LOCK_WAIT=2 CHANGXING60_AT_BUDGET=6 /usr/libexec/unisoc-modem/at -t 5 'AT+CGACT?' 2>/dev/null | grep '+CGACT' | head -n 1)
     logger -t changxing60-lock "WAN not answering after lock apply (${_cg:-no CGACT answer}); bouncing $_iface once" 2>/dev/null
-    ifdown "$_iface" >/dev/null 2>&1
+    user_down && return 0
+    if [ -n "$HAVE_TO" ]; then timeout 15 ifdown "$_iface" >/dev/null 2>&1; else ifdown "$_iface" >/dev/null 2>&1; fi
     sleep 2
-    ifup "$_iface" >/dev/null 2>&1
+    if [ -n "$HAVE_TO" ]; then timeout 15 ifup "$_iface" >/dev/null 2>&1; else ifup "$_iface" >/dev/null 2>&1; fi
     _left=$(( DEADLINE - $(uptime_s) - 5 ))
     [ "$_left" -ge 10 ] || return 0
     _wait=30; [ "$_wait" -gt "$_left" ] && _wait=$_left
     _end=$(( $(uptime_s) + _wait ))
     while :; do
-        if ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1; then
+        if wan_ping; then
             logger -t changxing60-lock "WAN answering again after $_iface bounce" 2>/dev/null
             return 0
         fi
-        [ "$(uptime_s)" -lt "$_end" ] || break
-        sleep 5
+        _left=$(( _end - $(uptime_s) ))
+        [ "$_left" -gt 0 ] || break
+        [ "$_left" -gt 5 ] && _left=5
+        sleep "$_left"
     done
     logger -t changxing60-lock "WAN still not answering after $_iface bounce; leaving recovery to watch" 2>/dev/null
     return 0
@@ -231,7 +271,7 @@ case "${1:-} ${2:-}" in
             exit 1
         fi
         [ -n "$out" ] && printf '%s\n' "$out"
-        [ "$rc" = 0 ] && wan_verify
+        wan_verify
         exit "$rc" ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
@@ -325,7 +365,9 @@ case "${1:-} ${2:-}" in
                         *'"The modem refused a write"'*|*'"The saved locks could not be cleared"'*|*'"No serving cell to lock to"'*)
                             ;;
                         *)
-                            if ! budget $TOTAL || ! reset_real >/dev/null 2>&1; then
+                            _saved_mode=$(cat /etc/unisoc-modem/lock-state.d/mode 2>/dev/null)
+                            case $_saved_mode in 4g|5g|auto) ;; *) _saved_mode=auto ;; esac
+                            if ! budget $TOTAL || ! reset_real "$_saved_mode" >/dev/null 2>&1; then
                                 printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
                                 exit 1
                             fi
@@ -344,6 +386,7 @@ case "${1:-} ${2:-}" in
                     # the user's previous locks, and the LTE attempt then
                     # failed -- the device is now unlocked.
                     printf '{"ok":0,"error":"cell lock failed after cleanup reset; the previous locks were cleared and no new lock was applied"}\n'
+                    wan_verify
                     exit "$last_rc"
                 fi
                 [ -n "$last_out" ] && printf '%s\n' "$last_out"
@@ -364,7 +407,7 @@ case "${1:-} ${2:-}" in
             exit 1
         fi
         [ -n "$out" ] && printf '%s\n' "$out"
-        [ "$rc" = 0 ] && wan_verify
+        wan_verify
         exit "$rc" ;;
 esac
 # Replay: skip when the saved locks already read back from the modem
@@ -378,15 +421,22 @@ esac
 # which is the old behaviour. Whole call bounded at the adapter's
 # 90 s replay budget, verify included.
 if [ "${1:-}" = replay ]; then
-    DEADLINE=$(( $(uptime_s) + 90 ))
-    budget 30 || { printf '{"ok":0,"error":"lock replay timed out before starting"}\n'; exit 1; }
+    DEADLINE=$(( $(uptime_s) + 15 ))
+    budget 15 || { printf '{"ok":0,"error":"lock replay timed out before starting"}\n'; exit 1; }
     if lock_real verify >/dev/null 2>&1; then
         logger -t changxing60-lock "lock replay skipped: saved locks already in effect" 2>/dev/null
         exit 0
     fi
+    # Verify must not eat the replay budget: reset the deadline so
+    # replay gets its full 90 s (killing it mid-SFUN leaves the radio
+    # half-applied), plus wan_verify time after a drift replay.
+    # changxing60-ufi sizes its window/timeout for 15+90+60.
+    DEADLINE=$(( $(uptime_s) + 150 ))
     budget 90 || { printf '{"ok":0,"error":"lock replay timed out before starting"}\n'; exit 1; }
     lock_real "$@"
-    exit $?
+    _rc=$?
+    [ "$_rc" = 124 ] || wan_verify
+    exit "$_rc"
 fi
 # status bounded at 60 s: an unbounded passthrough hung the plugin
 # call (and uhttpd's script slot) for ever.

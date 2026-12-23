@@ -58,6 +58,7 @@ upstream version against the overlay copy by hand and carry the fix over
 | `tools-collect-logs.sh.patch` | `tools/collect-logs.sh` |
 | `tools-display-setup.sh.patch` | `tools/display/setup.sh` |
 | `tools-gpu-cltest.c.patch` | `tools/gpu/cltest.c` |
+| `upstream-parity-5.4.txt.patch` | `upstream/parity-5.4.txt` |
 
 Not patched (deliberately): `README.md`, `docs/FINDINGS.md`,
 `tools/display/README.md` (documentation, not build inputs — this repo has

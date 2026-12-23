@@ -37,4 +37,10 @@ grep -q " $MNT " /proc/mounts || mount -o ro "$NV" "$MNT" 2>/dev/null ||
 	fail "cannot mount $NV at $MNT"
 [ -s "$MNT/wifimac.txt" ] || fail "$MNT/wifimac.txt is missing or empty"
 /usr/bin/wifimac || fail "wifimac ioctl failed"
+# The ioctl reports success even when it did nothing (wifimac.c);
+# sysfs is the only trustworthy readback. A silent no-op must keep
+# the failure marker, or a virgin SSID freezes the random suffix.
+want=$(tr -d ' \t\r\n' < "$MNT/wifimac.txt" | tr A-F a-f)
+got=$(tr -d ' \t\r\n' < /sys/class/net/wlan0/address 2>/dev/null | tr A-F a-f)
+[ -n "$want" ] && [ "$got" = "$want" ] || fail "wlan0 address $got != factory $want (ioctl no-op?)"
 rm -f "$FAIL"

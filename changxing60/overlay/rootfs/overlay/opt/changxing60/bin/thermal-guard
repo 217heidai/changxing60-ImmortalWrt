@@ -62,7 +62,9 @@ classify_zones() {
     for z in "$THERMAL_DIR"/thermal_zone*; do
         [ -d "$z" ] || continue
         case $(zone_type "$z") in
-            *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) ;;
+            # Empty type = read failed: never feed an unidentified
+            # zone into the any fallback (it could be GPU/battery).
+            ''|*virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) ;;
             *) any_zone_list="$any_zone_list $z" ;;
         esac
         # Only a passive/hot trip at a sane temperature proves the kernel
@@ -90,7 +92,13 @@ if [ "$cpu_zones" -gt 0 ] && [ "$cpu_tripped" -eq "$cpu_zones" ]; then
         # (changxing60-post), and an exit 0 here would spin it every
         # respawn interval for the whole boot on the vendor kernel.
         echo "kernel CPU thermal trips present, nothing to do"
-        while :; do sleep 3600; done
+        # Reclassify hourly: a CPU zone probing late without a trip
+        # must not leave this guard deferring for ever.
+        while [ "$cpu_zones" -gt 0 ] && [ "$cpu_tripped" -eq "$cpu_zones" ]; do
+            sleep 3600
+            classify_zones
+        done
+        echo "CPU thermal zone without a kernel trip appeared; guard active"
 fi
 
 # hottest: the hottest CPU-zone reading, or empty when nothing readable.

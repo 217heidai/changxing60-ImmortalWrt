@@ -52,7 +52,9 @@ for pat in 'flow add @ft' 'flow offload @ft'; do
     rest=$chain
     while case $rest in *"$pat"*) true ;; *) false ;; esac; do
         rest=${rest#*"$pat"}
-        rules=$((rules + 1))
+        # @ft2 / @ftx is a different flowtable, not this rule: only
+        # count when the next character cannot extend the name.
+        case $rest in [A-Za-z0-9_]*) ;; *) rules=$((rules + 1)) ;; esac
     done
 done
 case $cur in *'"sipa_eth0"'*'"wlan0"'*|*'"wlan0"'*'"sipa_eth0"'*)

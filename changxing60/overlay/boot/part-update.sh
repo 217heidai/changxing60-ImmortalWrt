@@ -35,7 +35,13 @@ part_update_pending() {
                 cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
                 sync && saved=1
         fi
-        if [ -z "$saved" ]; then
+        # Fresh rw mount only of a root that was verified AND not
+        # yet overwritten: verification failure means this may not
+        # even be the target device, and after the write starts the
+        # fs may be half-written or known-corrupt -- rw-mounting
+        # either for a log copy risks journal replay damage in
+        # initramfs with no rescue. Those cases persist only.
+        if [ -z "$saved" ] && [ -n "${PART_UPDATE_VERIFIED:-}" ] && [ -z "${PART_UPDATE_WRITTEN:-}" ]; then
             dev=$(cat /run/part-update-pending 2>/dev/null)
             if [ -n "$dev" ] && [ -b "$dev" ] &&
                ! grep -q "^$dev " /proc/mounts 2>/dev/null &&
@@ -47,7 +53,9 @@ part_update_pending() {
                 umount /part-update-old 2>/dev/null || true
             fi
         fi
-        if [ -z "$saved" ] && command -v persist >/dev/null 2>&1; then
+        # Persist regardless: the root copy may predate the
+        # painter's final verdict (30 s DRM retry / FAILED hold).
+        if command -v persist >/dev/null 2>&1; then
             persist || true
         fi
         log "stage=part-update part-screen.log saved=${saved:-persist-only} rc=$rc"
@@ -97,6 +105,7 @@ part_update_run() {
        [ ! -f "$mp/etc/e5/$KIND-root" ] || [ "$RAW_BYTES" -le 0 ] || [ "$RAW_BYTES" -gt "$ROOT_BYTES" ]; then
         umount "$mp"; part_fail 'update device/geometry verification'; return 1
     fi
+    PART_UPDATE_VERIFIED=1
     # Copy EVERY payload off the old root before unmounting/overwriting it.
     if [ "$NV_POLICY" = original ]; then
         actual=$(du -k "$mp/.e5-update/"* 2>/dev/null | awk '{s+=$1} END {print s}')
@@ -155,6 +164,7 @@ part_update_run() {
     # partition's sector counter in the shared heartbeat in that case.
     printf '%s %s\n' "$node" "$(awk '{print $7}' "/sys/class/block/$node/stat" 2>/dev/null)" > /run/part-disk
     gzip -dc openwrt.ext4.gz > image.pipe & producer=$!
+    PART_UPDATE_WRITTEN=1
     dd if=image.pipe of="$dev" bs=1048576 conv=fsync 2>/run/part-dd.err & writer=$!
     echo "$writer $RAW_BYTES" > /run/part-worker
     wait "$writer"; rc1=$?

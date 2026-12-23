@@ -28,8 +28,18 @@ SSID=$(conf SSID); PSK=$(conf PSK); BAND=$(conf BAND); CHANNEL=$(conf CHANNEL); 
 # any later fix). Exit unconfigured and retry next boot instead; an
 # SSID from hotspot.conf does not depend on the MAC and proceeds.
 if [ -z "$SSID" ] && [ -e /run/changxing60-wifi-mac-failed ]; then
-	echo "wireless: wifi-mac failed and SSID would be derived from a random MAC, not marking configured" >&2
-	exit 1
+	# Bounded retry: a permanently broken prodnv must not leave a
+	# virgin device with no hotspot for ever. Three failed boots,
+	# then derive from whatever address wlan0 has (the pre-marker
+	# behaviour) and mark configured.
+	_n=$(cat /etc/changxing60/wifi-mac-failures 2>/dev/null); case $_n in ''|*[!0-9]*) _n=0 ;; esac
+	_n=$((_n + 1)); mkdir -p /etc/changxing60 2>/dev/null
+	printf '%s' "$_n" > /etc/changxing60/wifi-mac-failures 2>/dev/null || true
+	if [ "$_n" -lt 3 ]; then
+		echo "wireless: wifi-mac failed ($_n/3) and SSID would be derived from a random MAC, not marking configured" >&2
+		exit 1
+	fi
+	echo "wireless: wifi-mac failed $_n boots; deriving SSID from current wlan0 address anyway" >&2
 fi
 [ -n "$SSID" ] || SSID="CHANGXING60-$(tr -d : < /sys/class/net/wlan0/address 2>/dev/null | tail -c 5 | tr a-f A-F)"
 [ ${#PSK} -ge 8 ] || PSK=$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 12)
@@ -41,7 +51,11 @@ fi
 # its htmode across menu-6 updates (hot-change it with uci + wifi reload).
 case "${BAND:-5}" in
 	2.4) band=2g; htmode=HT20; [ "$CHANNEL" = auto ] || [ -z "$CHANNEL" ] && CHANNEL=6 ;;
-	*) band=5g; htmode=VHT40; case "$CHANNEL" in ""|auto|[0-9]|1[0-4]) CHANNEL=36 ;; esac ;;
+	*) band=5g; htmode=VHT40
+	   # 40 MHz needs a secondary-channel pairing: imported channels
+	   # without one (149/153 pair, 157/161 pair, 165 alone; DFS
+	   # 52-144 unvalidated on this no-DFS build) fall back to 36.
+	   case "$CHANNEL" in 36|40|44|48|149|153|157|161) ;; *) CHANNEL=36 ;; esac ;;
 esac
 wifi config >/dev/null 2>&1 || fail=1
 touch /etc/config/wireless || fail=1

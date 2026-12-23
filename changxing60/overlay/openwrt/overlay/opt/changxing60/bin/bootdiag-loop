@@ -21,7 +21,7 @@ exec 9>/tmp/bootdiag-loop.lock
 flock 9 || exit 0
 
 while :; do
-	read _up _ < /proc/uptime; _up=${_up%%.*}
+	read _up _ 2>/dev/null < /proc/uptime; _up=${_up%%.*}; _up=${_up:-0}
 	steady=0
 	[ -e /tmp/bootdiag-loop.retired ] && [ "$_up" -ge 900 ] && steady=1
 	# Self-heal FIRST, evidence after: run #89's /root/diag held only a
@@ -73,6 +73,10 @@ while :; do
 	# Only spawn when modem_control is actually gone: the flock attempt
 	# every 20 s was two forks to learn what /proc already says.
 	_mc=0
+	# Only scan when a respawn could actually fire: opening every
+	# /proc/*/comm every 20 s before 90 s / without the device node
+	# cost more than the flock forks it replaced.
+	if [ "$_up" -ge 90 ] && { [ -e /dev/modem ] || [ -e /dev/pmsys ]; }; then
 	for _c in /proc/[0-9]*/comm; do
 		# 2>/dev/null first: a process exiting between glob and read
 		# must not spam the log (redirections run left to right).
@@ -83,6 +87,7 @@ while :; do
 		read _p _cm _st _ 2>/dev/null < "${_c%/comm}/stat" || continue
 		[ "$_st" = Z ] || { _mc=1; break; }
 	done
+	fi
 	if [ "$_mc" = 0 ] && [ "$_up" -ge 90 ] && \
 	   { [ -e /dev/modem ] || [ -e /dev/pmsys ]; }; then
 		( flock -n /tmp/changxing60-vendor.lock \

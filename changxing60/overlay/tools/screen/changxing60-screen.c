@@ -1492,7 +1492,11 @@ static int in_watch_fd = -1;             /* inotify on /dev/input: a device appe
 					  * presses would be lost on a device nobody reads) */
 static int in_open_failed = 0;           /* a listed event node failed to open on the last
 					  * scan: cap the select timeout at 1 s and re-scan
-					  * then, instead of waiting out the dark 10 s */
+					  * then, instead of waiting out the dark 10 s.
+					  * A permanently unopenable node must not pin that
+					  * 1 s wakeup for ever (it defeats the dark 10 s
+					  * pacing): after 60 failed scans the retry backs
+					  * off to the scan tick below. */
 
 /* input_drop: forget a device that has gone away. A node removed and made again -- the synthetic
  * key injector (keyinject) does exactly that, and so does any driver that rebinds -- comes back as
@@ -1557,7 +1561,9 @@ static int input_scan(void)
 		in_mask |= 1u << i;
 		added++;
 	}
-	in_open_failed = failed;
+	static int fail_streak = 0;
+	fail_streak = failed ? fail_streak + 1 : 0;
+	in_open_failed = failed && fail_streak < 60;
 	return added;
 }
 

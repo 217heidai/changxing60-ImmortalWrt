@@ -769,7 +769,9 @@ sed -i "s/return rate_num/return Math.max(5000, rate_num)/" $R/usr/share/ufi-too
 grep -q "rate_num = 5000" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh floor patch did not apply" >&2; exit 1; }
 grep -q "Math.max(5000, rate_num)" $R/usr/share/ufi-tools/www/script/utils.js || { echo "build-rootfs: ufi refresh clamp patch did not apply" >&2; exit 1; }
 # UFI Wi-Fi page fixes (hardware-verified 2026-12-23, plugin pin above):
-# status bands must use the frontend Android codes (1=2.4G 2=5G 4=6G);
+# status bands must use the frontend Android codes (1=2.4G 2=5G 4=6G)
+# -- the frontend maps them to its GHz select values (2/5/6) and
+# submits band in GHz, which is what the channel check below uses;
 # returning 5 made the band select fall back to auto and a submit then
 # rewrote channel 36 to auto. WPA3/SAE and OWE kill vendor hostapd
 # (sae-mixed verified down), 6 GHz and 160 MHz do not exist on this
@@ -798,12 +800,15 @@ sed -i "s/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return ${q}owe${q
 # value this radio has. Channel is range-checked against the band it
 # will run on: the submitted band when present, else the current UCI
 # band (a stored 6g band rejects every fixed channel until band 2 or
-# 5 is submitted with it). 5 GHz legal set is the standard 36..165
-# step-4 list; the frontend also offers 32/169/173/177, which this
-# rejects by name. The passphrase anchor is its 8~63 text.
+# 5 is submitted with it). 5 GHz set is the non-DFS channels only
+# (36-48, 149-165): this build is wifi-scripts-no-dfs and DFS
+# channel behaviour on the vendor hostapd is unverified, so 52-144
+# reject by name like 32/169/173/177. The passphrase
+# anchor is its 8~63 text. Channel/bandwidth blocks are exists()-
+# guarded in the plugin, so a partial update omitting them is fine.
 sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) return ctx.error(${q}band: 6GHz unsupported${q}, 400); else return ctx.error(${q}band: unsupported band value ${q} + b, 400);/" $hs
 sed -i "s/let ch = lc(trim(${q}${q} + body.channel));/let ch = lc(trim(${q}${q} + body.channel)); let curband = lc(c.get(${q}wireless${q}, radio, ${q}band${q}) || ${q}5g${q}); let effb = exists(body, ${q}band${q}) ? lc(${q}${q} + body.band) : (curband == ${q}2g${q} ? ${q}2${q} : (curband == ${q}6g${q} ? ${q}6${q} : ${q}5${q}));/" $hs
-sed -i "s#if (ch == ${q}auto${q} || match(ch, /\^\[0-9\]+\$/)) {#if (ch != ${q}auto${q} \&\& !(match(ch, /^[0-9]+\$/) \&\& ((effb == ${q}2${q} \&\& int(ch) >= 1 \&\& int(ch) <= 14) || (effb == ${q}5${q} \&\& ch in [${q}36${q}, ${q}40${q}, ${q}44${q}, ${q}48${q}, ${q}52${q}, ${q}56${q}, ${q}60${q}, ${q}64${q}, ${q}100${q}, ${q}104${q}, ${q}108${q}, ${q}112${q}, ${q}116${q}, ${q}120${q}, ${q}124${q}, ${q}128${q}, ${q}132${q}, ${q}136${q}, ${q}140${q}, ${q}144${q}, ${q}149${q}, ${q}153${q}, ${q}157${q}, ${q}161${q}, ${q}165${q}])))) return ctx.error(${q}channel: invalid channel ${q} + ch + ${q} for band ${q} + effb, 400); if (true) {#" $hs
+sed -i "s#if (ch == ${q}auto${q} || match(ch, /\^\[0-9\]+\$/)) {#if (ch != ${q}auto${q} \&\& !(match(ch, /^[0-9]+\$/) \&\& ((effb == ${q}2${q} \&\& int(ch) >= 1 \&\& int(ch) <= 14) || (effb == ${q}5${q} \&\& ch in [${q}36${q}, ${q}40${q}, ${q}44${q}, ${q}48${q}, ${q}149${q}, ${q}153${q}, ${q}157${q}, ${q}161${q}, ${q}165${q}])))) return ctx.error(${q}channel: invalid channel ${q} + ch + ${q} for band ${q} + effb, 400); if (true) {#" $hs
 sed -i "s/let bw = lc(trim(${q}${q} + body.max_bandwidth));/let bw = lc(trim(${q}${q} + body.max_bandwidth)); if (bw == ${q}160${q} || bw == ${q}320${q}) return ctx.error(${q}max_bandwidth: ${q} + bw + ${q}MHz unsupported${q}, 400); if (!(bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])) return ctx.error(${q}max_bandwidth: unsupported value ${q} + bw, 400);/" $hs
 sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
 sed -i "s/if (!enc) return ctx.error(\(.*\), 400);/if (!enc) return ctx.error(${q}security: ${q} + \1, 400);/" $hs
@@ -825,6 +830,11 @@ grep -q "passphrase: ${q} +" $hs || { echo "build-rootfs: ufi hotspot passphrase
 grep -q "country: ${q} +" $hs || { echo "build-rootfs: ufi hotspot country field patch did not apply" >&2; exit 1; }
 grep -q "c.revert" $hs && { echo "build-rootfs: ufi hotspot must not revert staged wireless delta" >&2; exit 1; }
 grep -q "maxBandwidth.value = maxBandwidth.value" $R/usr/share/ufi-tools/www/script/main.js || { echo "build-rootfs: ufi bandwidth keep patch did not apply" >&2; exit 1; }
+# The country/maxBandwidth seds must hit exactly one site each: a
+# plugin update adding a second else-return error or bandwidth
+# reset would silently mislabel/neutralise it.
+[ "$(grep -c "country: ${q} +" $hs)" = 1 ] || { echo "build-rootfs: ufi country field patch hit != 1 site" >&2; exit 1; }
+[ "$(grep -c "maxBandwidth.value = maxBandwidth.value" $R/usr/share/ufi-tools/www/script/main.js)" = 1 ] || { echo "build-rootfs: ufi bandwidth keep patch hit != 1 site" >&2; exit 1; }
 # Preset charge-control panel (overlay script, defaults 80% stop / 70%
 # resume matching charge-cap/charge-floor): load it from index.html so
 # no plugin import is needed. Gate the injection and the defaults.

@@ -111,17 +111,21 @@ reg() { awk -v r="Reg[$1]" '$1 == r { print $3 }' "$R" 2>/dev/null; }
 # Initial values for all five registers from ONE awk pass (this runs
 # every minute; reg() above stays for write readback, which must be
 # fresh). Tokens are "Reg[xx] 0xvv" pairs, word-split safely.
-regs=$(awk '$1 == "Reg[00]" || $1 == "Reg[01]" || $1 == "Reg[02]" || $1 == "Reg[03]" || $1 == "Reg[04]" { print $1, $3 }' "$R" 2>/dev/null)
+# name=value tokens, parsed per token: a Reg line missing its value
+# or duplicated must not shift every later register (the old
+# pair-wise split did); a duplicate clears the value so reg_ok
+# refuses to write from it, as the old multi-line reg() did.
+regs=$(awk '$1 == "Reg[00]" || $1 == "Reg[01]" || $1 == "Reg[02]" || $1 == "Reg[03]" || $1 == "Reg[04]" { n = substr($1, 5, 2); print "r" n "=" $3 }' "$R" 2>/dev/null)
 r00= r01= r02= r03= r04=
-# set -f: Reg[00] is a glob pattern; a cwd file named Reg0 must not expand it
 set -f
-set -- $regs
-while [ $# -ge 2 ]; do
-	case $1 in
-	'Reg[00]') r00=$2 ;; 'Reg[01]') r01=$2 ;; 'Reg[02]') r02=$2 ;;
-	'Reg[03]') r03=$2 ;; 'Reg[04]') r04=$2 ;;
+for _tok in $regs; do
+	case $_tok in
+	r00=*) [ -z "$r00" ] && r00=${_tok#r00=} || r00= ;;
+	r01=*) [ -z "$r01" ] && r01=${_tok#r01=} || r01= ;;
+	r02=*) [ -z "$r02" ] && r02=${_tok#r02=} || r02= ;;
+	r03=*) [ -z "$r03" ] && r03=${_tok#r03=} || r03= ;;
+	r04=*) [ -z "$r04" ] && r04=${_tok#r04=} || r04= ;;
 	esac
-	shift 2
 done
 set +f
 

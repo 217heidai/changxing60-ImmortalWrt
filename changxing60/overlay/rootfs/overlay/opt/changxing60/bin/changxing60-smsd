@@ -238,7 +238,11 @@ urc_written() {
     [ -e "$URC_MARK" ] || return 0   # no marker: recount every round, as before
     for f in "$URCDIR"/*nr*.log; do
         [ -e "$f" ] || continue
-        [ "$f" -nt "$URC_MARK" ] && return 0
+        # >=, not -nt: an append in the same second the marker was
+        # refreshed is invisible to -nt and would wait out the
+        # backstop; >= costs at most a recount or two until the
+        # marker is strictly newer than the log again.
+        [ "$URC_MARK" -nt "$f" ] || return 0
     done
     return 1
 }
@@ -261,7 +265,9 @@ failures=0
 # SYNC_INTERVAL; the live paths keep their 5 s cadence.
 SYNC_BACKSTOP=${CHANGXING60_SMS_SYNC_BACKSTOP:-300}
 case $SYNC_BACKSTOP in ''|*[!0-9]*) SYNC_BACKSTOP=300 ;; esac
-urc_seen=${urc_seen:-0}   # a failed first sync above already set it
+urc_seen=1   # force one full sync at the first interval: the
+# signature baseline above was taken after the first sync, so a
+# message landing in that window was swallowed by the baseline
 since_sync=0
 echo "changxing60-smsd: pooling into $POOL (a look every ${POLL} s, a full sync on evidence or every ${SYNC_BACKSTOP} s)" >&2
 while :; do
