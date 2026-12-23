@@ -147,7 +147,7 @@ up() {
     modem_stack || { echo "no modem stack in this kernel ($(uname -r))" >&2; exit 3; }
     # cx60-netswitch: user switched network off: refuse attach (exit 3 makes
     # netifd proto_block_restart, so retries cannot clear marker / revive radio).
-    if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && [ "${CX60_FORCE_UP:-}" != 1 ]; then
+    if user_down && [ "${CX60_FORCE_UP:-}" != 1 ]; then
         echo "network switched off by user (down marker present)" >&2
         exit 3
     fi
@@ -279,10 +279,23 @@ sim_reset() {
 # never needs the modem anyway: losing the call takes the address off $IFACE, which is what we key on
 # (the Ubuntu layout behaves the same).
 link_up() {
-    ip -4 addr show "$IFACE" 2>/dev/null | grep -q inet || return 1
+    # Fork-free apart from ip itself (watch runs this every 30 s):
+    # capture and case-match instead of ip|grep, builtin-read operstate.
+    local _a _op=
+    _a=$(ip -4 addr show "$IFACE" 2>/dev/null) || return 1
+    case $_a in *' inet '*) ;; *) return 1 ;; esac
     # "unknown" is a legitimate operstate for a device that never had a carrier report: only a
     # definite "down" counts against the call.
-    [ "$(cat /sys/class/net/$IFACE/operstate 2>/dev/null)" != down ]
+    read -r _op < "/sys/class/net/$IFACE/operstate" 2>/dev/null || _op=
+    [ "$_op" != down ]
+}
+
+# User switched the network off in UFI: marker first line starts "user".
+# Builtin read instead of grep every watch tick.
+user_down() {
+    local _m=
+    read -r _m < /run/changxing60-mobile-data-down 2>/dev/null || return 1
+    case $_m in user*) return 0 ;; *) return 1 ;; esac
 }
 
 # link_up() is only half of "the call is alive", and the weaker half. A wedged data call keeps its
@@ -299,15 +312,28 @@ link_up() {
 # and an HTTP fetch before calling the call dead; either answering proves the data path.
 wan_probes() {
     # refreshed per probe round (carrier DNS changes on re-attach); IPv4 only,
-    # deduped, so a stale/v6/garbage nameserver cannot wedge the verdict
-    sed -n 's/^nameserver //p' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null |
-        grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -2
-    echo "223.5.5.5 119.29.29.29"
+    # so a stale/v6/garbage nameserver cannot wedge the verdict. Builtin
+    # parse instead of sed|grep|head (probe round every ~90 s).
+    local _line _ns _n=0 _out=
+    while read -r _line; do
+        case $_line in 'nameserver '*) ;; *) continue ;; esac
+        _ns=${_line#nameserver }
+        _ns=${_ns%%[[:space:]]*}
+        case $_ns in
+            ''|*[!0-9.]*|.*|*.|*..*) continue ;;
+            [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;;
+            *) continue ;;
+        esac
+        _out="$_out $_ns"
+        _n=$((_n + 1))
+        [ "$_n" -ge 2 ] && break
+    done < /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null || true
+    echo "${_out# } 223.5.5.5 119.29.29.29"
 }
 
 probe_ok() {
     local t
-    WAN_PROBES=$(wan_probes | tr '\n' ' ')
+    WAN_PROBES=$(wan_probes)
     for t in ${WAN_PROBES:-223.5.5.5}; do
         ping -c 1 -W 3 -I "$IFACE" "$t" >/dev/null 2>&1 && return 0
     done
@@ -318,12 +344,26 @@ probe_ok() {
 
 # Published for the status page, which otherwise has nothing to go on but operstate -- the very
 # signal that lied above. "<ok|dead> <uptime-seconds>".
+_HEALTH_LAST= _HEALTH_AT=0
 set_health() {
     local up
-    [ "$1" = ok ] && rm -f "$CP_MARK"   # a healthy call ends the outage: a later one may CP-restart again
+    # a healthy call ends the outage: a later one may CP-restart again.
+    # Only fork rm when the mark is actually there.
+    if [ "$1" = ok ] && [ -e "$CP_MARK" ]; then rm -f "$CP_MARK"; fi
     read -r up _ < /proc/uptime 2>/dev/null || up=0
-    printf '%s %s\n' "$1" "${up%.*}" > /tmp/.changxing60-wan-health &&
+    up=${up%.*}
+    # Watch calls this every healthy tick; the only consumer that cares
+    # about freshness is the panel's dead-verdict window (<900 s), so an
+    # unchanged verdict is republished at most every 600 s instead of
+    # rm+mv every 30 s. A state change always publishes at once, and a
+    # vanished file is rewritten on the next tick.
+    if [ "$1" = "$_HEALTH_LAST" ] && [ -e /tmp/changxing60-wan-health ] &&
+       [ $((up - _HEALTH_AT)) -lt 600 ]; then
+        return 0
+    fi
+    printf '%s %s\n' "$1" "$up" > /tmp/.changxing60-wan-health &&
         mv /tmp/.changxing60-wan-health /tmp/changxing60-wan-health
+    _HEALTH_LAST=$1 _HEALTH_AT=$up
 }
 
 # ---------------------------------------------------------------------------
@@ -496,7 +536,7 @@ wedge_cp_reset() {  # $1 = wedge redials already spent this outage
     [ "${CHANGXING60_CP_RESET:-1}" = 1 ] || return 1
     [ "${1:-0}" -ge 1 ] || return 1
     link_up || return 1
-    grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && return 1
+    user_down && return 1
     local now last=0
     read -r now _ < /proc/uptime 2>/dev/null || return 1
     now=${now%.*}
@@ -575,7 +615,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     # Busy is not wedged: a lock apply / dial holding the radio lock, or an
     # owner-requested down, must never be escalated into a CP restart or
     # reboot -- the holder is mid-state-machine and will finish or time out.
-    grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null && return 0
+    user_down && return 0
     radio_busy_fresh && return 0
     read -r now _ < /proc/uptime 2>/dev/null || return 0
     now=${now%.*}
@@ -658,14 +698,14 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
 watch() {
     local fails=0 ticks=0 unreach=0 last_try=0 now backoff=0 rx_now rx_last=0 bad_since=0 wedge=0 wedge_redials=0
     modem_stack || { echo "no modem stack in this kernel ($(uname -r)), not watching" >&2; exit 0; }
-    WAN_PROBES=$(wan_probes | tr '\n' ' ')
+    WAN_PROBES=$(wan_probes)
     while :; do
         sleep "${CHANGXING60_WATCH_INTERVAL:-30}"
-        if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
+        if user_down; then
             # cx60-netswitch: user off (UFI) is not a fault: clear counters,
             # health=off (screen alarms only on "dead"), never repair/escalate.
             fails=0; unreach=0; backoff=0; bad_since=0; wedge_redials=0
-            grep -q '^off ' /tmp/changxing60-wan-health 2>/dev/null || set_health off
+            set_health off   # cached inside: republishes at most every 600 s
             continue
         fi
         [ -c "$DEV" ] || continue
@@ -787,7 +827,7 @@ watch() {
         fi
         # cx60-netswitch: re-check marker right before repairing (user may
         # have switched off while this tick was probing).
-        if grep -q '^user' /run/changxing60-mobile-data-down 2>/dev/null; then
+        if user_down; then
             fails=0; unreach=0; backoff=0; bad_since=0; wedge_redials=0
             continue
         fi
@@ -822,7 +862,9 @@ watch() {
 
 # netifd reports "pending": true while a protocol handler is running, i.e. while an attach owns the AT port.
 wan_pending() {
-    ubus -S call network.interface."${CHANGXING60_WAN:-wan}" status 2>/dev/null | grep -q '"pending": *true'
+    local _s
+    _s=$(ubus -S call network.interface."${CHANGXING60_WAN:-wan}" status 2>/dev/null) || return 1
+    case $_s in *'"pending": true'*|*'"pending":true'*) return 0 ;; *) return 1 ;; esac
 }
 
 status() {

@@ -44,7 +44,17 @@ done
 # rules != 1 (none, or duplicates) falls through to the rebuild below,
 # which deletes every ft rule first, so it also dedups.
 cur=$(nft list flowtable inet fw4 ft 2>/dev/null)
-rules=$(nft list chain inet fw4 forward 2>/dev/null | grep -cE 'flow (add|offload) @ft')
+# Count offload rules builtin (minuteloop runs this every minute;
+# each spelling counted separately so a mixed chain cannot undercount).
+chain=$(nft list chain inet fw4 forward 2>/dev/null)
+rules=0
+for pat in 'flow add @ft' 'flow offload @ft'; do
+    rest=$chain
+    while case $rest in *"$pat"*) true ;; *) false ;; esac; do
+        rest=${rest#*"$pat"}
+        rules=$((rules + 1))
+    done
+done
 case $cur in *'"sipa_eth0"'*'"wlan0"'*|*'"wlan0"'*'"sipa_eth0"'*)
     [ "$rules" -eq 1 ] && { echo "flowtable-on: already offloading"; exit 0; } ;;
 esac

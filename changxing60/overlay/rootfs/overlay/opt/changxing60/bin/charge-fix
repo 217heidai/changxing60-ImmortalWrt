@@ -108,19 +108,33 @@ done
 
 reg() { awk -v r="Reg[$1]" '$1 == r { print $3 }' "$R" 2>/dev/null; }
 
+# Initial values for all five registers from ONE awk pass (this runs
+# every minute; reg() above stays for write readback, which must be
+# fresh). Tokens are "Reg[xx] 0xvv" pairs, word-split safely.
+regs=$(awk '$1 == "Reg[00]" || $1 == "Reg[01]" || $1 == "Reg[02]" || $1 == "Reg[03]" || $1 == "Reg[04]" { print $1, $3 }' "$R" 2>/dev/null)
+r00= r01= r02= r03= r04=
+set -- $regs
+while [ $# -ge 2 ]; do
+	case $1 in
+	'Reg[00]') r00=$2 ;; 'Reg[01]') r01=$2 ;; 'Reg[02]') r02=$2 ;;
+	'Reg[03]') r03=$2 ;; 'Reg[04]') r04=$2 ;;
+	esac
+	shift 2
+done
+
 # Every fix below is idempotent -- a value that is already right is left alone -- so
 # this script is safe to re-run from cron every minute.
 
 # End-of-charge threshold: do not touch anything unexpected; only the exact probe-time
 # 0x2f is rewritten.
-val=$(reg 03)
+val=$r03
 if [ "$val" = "0x2f" ]; then
 	echo "charge-fix: ITERM 960mA -> 180mA (REG0x03 $val -> 0x22)"
 	write_reg 0x03 0x22
 fi
 
 # Input current limit: pin at 1.2 A whatever USB detection picked.
-val=$(reg 00)
+val=$r00
 if reg_ok "$val"; then
 	# IINLIM is the low 6 bits; keep the rest of the register.
 	new=$(printf '0x%02x' $(( (val & 0xc0) | 0x0b )))
@@ -131,7 +145,7 @@ if reg_ok "$val"; then
 fi
 
 # Fast-charge current: a conservative 960 mA ceiling (not a spec; see header + power.md §10).
-val=$(reg 02)
+val=$r02
 if reg_ok "$val"; then
 	new=$(printf '0x%02x' $(( (val & 0x80) | 0x10 )))   # keep BOOST_LIM, ICHG=16
 	if [ "$val" != "$new" ]; then
@@ -141,7 +155,7 @@ if reg_ok "$val"; then
 fi
 
 # Charge-voltage ceiling: the vendor's own value for this pack.
-val=$(reg 04)
+val=$r04
 if reg_ok "$val"; then
 	new=$(printf '0x%02x' $(( (val & 0x07) | 0x80 )))   # VREG[7:3]=16, keep low bits
 	if [ "$val" != "$new" ]; then
@@ -154,7 +168,7 @@ fi
 # CHG_CONFIG cleared. soc is battery/capacity percent x10 (per-mille):
 # sc27xx-fgu/capacity reads low (948 at 99%, 2026-12-18) and disagrees with
 # the panel, so a 96% cap never tripped while the panel showed 98%.
-cap=$(cat /opt/changxing60/charge-cap 2>/dev/null)
+cap=; read -r cap < /opt/changxing60/charge-cap 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
 case "$cap" in
 ""|*[!0-9]*) cap="" ;;
 esac
@@ -167,7 +181,7 @@ fi
 # Resume threshold: charge-floor if valid and below cap, else cap-40.
 floor=""
 if [ -n "$cap" ]; then
-	floor=$(cat /opt/changxing60/charge-floor 2>/dev/null)
+	floor=; read -r floor < /opt/changxing60/charge-floor 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
 	case "$floor" in
 	""|*[!0-9]*) floor="" ;;
 	esac
@@ -177,7 +191,7 @@ if [ -n "$cap" ]; then
 	fi
 	[ -z "$floor" ] && floor=$((cap - 40))
 fi
-val=$(reg 01)
+val=$r01
 reg_ok "$val" || val=""
 if [ -z "$cap" ]; then
 	# No cap configured: make sure a previously capped state is undone.
@@ -188,7 +202,7 @@ if [ -z "$cap" ]; then
 		write_reg 0x01 "$new"
 	fi
 else
-	soc=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)
+	soc=; read -r soc < /sys/class/power_supply/battery/capacity 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
 	case "$soc" in
 	""|*[!0-9]*) soc="" ;;
 	*) soc=$((soc * 10)) ;;
