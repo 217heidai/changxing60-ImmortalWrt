@@ -93,5 +93,7 @@ See the upstream repositories for their license files.
 
 ![changxing60 UX: home, no internet, network closed, power menu, updating, update failed](docs/screenshots/changxing60-ux.png)
 
+![UFI-TOOLS console: charge control and device monitoring](docs/screenshots/changxing60-ufi.png)
+
 ![LuCI status](docs/screenshots/luci-status.png)
 
