@@ -23,10 +23,10 @@ for m in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd trusty-ipc sprd-drm
         echo "part-screen: missing $m.ko, update continues blind"
         exit 1
     fi
-    $TO insmod "/linux-modules/$m.ko" || { echo "part-screen: insmod $m failed, update continues blind"; exit 1; }
+    echo "part-screen: insmod $m"; $TO insmod "/linux-modules/$m.ko" || { echo "part-screen: insmod $m failed, update continues blind"; exit 1; }
 done
 # Deferred probe: the sprd card can appear seconds after insmod returns.
-for n in 1 2 3 4 5 6 7 8 9 10; do
+for n in $(seq 1 30); do
     for c in /sys/class/drm/card[0-9]*; do
         case $(readlink "$c/device/driver" 2>/dev/null) in
             *sprd*) exec /bin/part-screen ;;
@@ -34,5 +34,5 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
     done
     sleep 1
 done
-echo "part-screen: no sprd DRM card after 10s, update continues blind"
+echo "part-screen: no sprd DRM card after 30s, update continues blind"
 exit 1
