@@ -23,9 +23,15 @@ conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -1; }
 SSID=$(conf SSID); PSK=$(conf PSK); BAND=$(conf BAND); CHANNEL=$(conf CHANNEL); COUNTRY=$(conf COUNTRY)
 [ -n "$SSID" ] || SSID="CHANGXING60-$(tr -d : < /sys/class/net/wlan0/address 2>/dev/null | tail -c 5 | tr a-f A-F)"
 [ ${#PSK} -ge 8 ] || PSK=$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 12)
+# 5 GHz defaults to VHT40, not VHT80 (user-approved 2026-12-23): narrower
+# RF bandwidth, power direction down (saving unquantified -- current A/B
+# noise swamps it); cost is the throughput ceiling, 866 vs 1733 Mbit/s
+# theoretical 2x2 802.11ac, still above the ~300 Mbit/s cellular uplink.
+# This only seeds a virgin config; an existing /etc/config/wireless keeps
+# its htmode across menu-6 updates (hot-change it with uci + wifi reload).
 case "${BAND:-5}" in
 	2.4) band=2g; htmode=HT20; [ "$CHANNEL" = auto ] || [ -z "$CHANNEL" ] && CHANNEL=6 ;;
-	*) band=5g; htmode=VHT80; case "$CHANNEL" in ""|auto|[0-9]|1[0-4]) CHANNEL=36 ;; esac ;;
+	*) band=5g; htmode=VHT40; case "$CHANNEL" in ""|auto|[0-9]|1[0-4]) CHANNEL=36 ;; esac ;;
 esac
 wifi config >/dev/null 2>&1 || fail=1
 touch /etc/config/wireless || fail=1

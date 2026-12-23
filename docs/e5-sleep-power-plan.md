@@ -116,7 +116,7 @@ e5-sleep 的 9 mA / 36–39 mW 不是“热点开着更省电”，而是**关�
 
 评估后不做（有代价或无证据）：
 - beacon 间隔 100→300ms / DTIM：AP 发射少了，但睡客户端的缓冲流量延迟到 600ms 级、发现变慢，拿延迟换未量化的收益，不做。
-- WiFi 80→40MHz 频宽：射频功耗方向确定，但吞吐上限砍半、与 ~300Mbps 蜂窝实测同量级，不做。
+- WiFi 80→40MHz 频宽：射频功耗方向确定，吞吐上限砍半（2x2 802.11ac 理论 1733→866Mbps，仍高于 ~300Mbps 蜂窝实测）。2026-12-23 用户拍板降 40MHz：首装默认改 VHT40（openwrt-wifi-config），现机 UCI 靠热改一键改+读回 width=40MHz 验证，收益未量化、不声称省多少 mA。
 - 默认亮度 100→50%：只影响熄屏前 60 秒且是用户可见偏好，不擅自改。
 - smsd 全同步 30s→更长、thermal-guard 5s、hotspot-watch 30s、minute-loop：分别是短信兜底、安全、看门狗节奏，不为省电拉长。
 - cluster-pd、FGU relax、musb、txpower、挂起：见上，均已否。
