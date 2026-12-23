@@ -459,6 +459,57 @@ PYEOF
     rm -rf "$tmp"
 }
 
+# Menu-6 update must not lose default-boot: init restores slot A
+# (next cold boot = Android) unless a default-boot file says linux,
+# and settings.tar only carries it if the old root had one. Extract
+# the ensure block from part-update.sh and run it on fake roots:
+# missing -> linux in both locations, explicit android preserved,
+# existing linux preserved.
+check_default_boot() {
+    local upd=$ROOT/boot/part-update.sh tmp out
+    if [ ! -f "$upd" ]; then
+        fail=$((fail + 1)); echo "FAIL default-boot (boot/part-update.sh missing)"; return
+    fi
+    tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL default-boot (mktemp)"; return; }
+    sed -n '/# BEGIN default-boot-ensure/,/# END default-boot-ensure/p' "$upd" > "$tmp/block.sh"
+    if [ ! -s "$tmp/block.sh" ]; then
+        fail=$((fail + 1)); echo "FAIL default-boot (ensure block missing in part-update.sh)"
+        rm -rf "$tmp"; return
+    fi
+    # log() is init's; stub it for the extracted block.
+    printf 'log() { :; }\n' > "$tmp/run.sh"
+    cat "$tmp/block.sh" >> "$tmp/run.sh"
+    # Case 1: both missing -> linux in both.
+    mkdir -p "$tmp/c1"
+    out=$(new="$tmp/c1" sh -eu "$tmp/run.sh" 2>&1)
+    if [ "$(cat "$tmp/c1/etc/changxing60/default-boot" 2>/dev/null)" = linux ] &&
+       [ "$(cat "$tmp/c1/etc/e5linux/default-boot" 2>/dev/null)" = linux ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL default-boot (missing not filled with linux: $out)"
+    fi
+    # Case 2: explicit android in one location -> preserved, other untouched.
+    mkdir -p "$tmp/c2/etc/changxing60"
+    printf 'android\n' > "$tmp/c2/etc/changxing60/default-boot"
+    out=$(new="$tmp/c2" sh -eu "$tmp/run.sh" 2>&1)
+    if [ "$(cat "$tmp/c2/etc/changxing60/default-boot")" = android ] &&
+       [ ! -e "$tmp/c2/etc/e5linux/default-boot" ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL default-boot (explicit android overwritten: $out)"
+    fi
+    # Case 3: existing linux in one location -> preserved.
+    mkdir -p "$tmp/c3/etc/e5linux"
+    printf 'linux\n' > "$tmp/c3/etc/e5linux/default-boot"
+    out=$(new="$tmp/c3" sh -eu "$tmp/run.sh" 2>&1)
+    if [ "$(cat "$tmp/c3/etc/e5linux/default-boot")" = linux ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL default-boot (existing linux lost: $out)"
+    fi
+    rm -rf "$tmp"
+}
+
 check_workflow() {
     local wf=${CHANGXING60_WORKFLOW:-} cand tmp n f out st base
     if [ -z "$wf" ]; then
@@ -576,6 +627,7 @@ check_views_runtime
 check_workflow
 check_settings
 check_grow
+check_default_boot
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"
