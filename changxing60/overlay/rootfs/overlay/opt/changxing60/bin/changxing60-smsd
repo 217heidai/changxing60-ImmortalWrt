@@ -16,11 +16,13 @@
 # changxing60-atd appends every unsolicited line of the modem to $ATDIR/urc/*.log, so a new "+CMTI:" changes the checksum
 # of the +CMTI lines there, and that starts a sync (changxing60-sms sync, which moves what it pooled off the SIM, so a full
 # SIM never refuses the next message). The logs are emptied when they grow too large, which changes the checksum
-# too: a sync is idempotent, so a spurious one costs one AT+CMGL. A full sync also runs every
-# CHANGXING60_SMS_SYNC_INTERVAL seconds, for an announcement that was missed, and it takes the parked parts of long
-# messages delivered directly along, so one whose other parts never come is pooled after the wait like one on the
-# SIM. At that interval the CNMI setting is checked too, and put back when the modem dropped it (which it does by
-# itself after an acknowledgement that never came).
+# too: a sync is idempotent, so a spurious one costs one AT+CMGL. A full sync also runs on
+# evidence something may be waiting (a URC written since the last one, parked parts of a long
+# message), checked every CHANGXING60_SMS_SYNC_INTERVAL seconds, with a
+# CHANGXING60_SMS_SYNC_BACKSTOP-second backstop for an announcement that was missed entirely;
+# it takes the parked parts along, so one whose other parts never come is pooled after the wait
+# like one on the SIM. With it the CNMI setting is checked too, and put back when the modem
+# dropped it (which it does by itself after an acknowledgement that never came).
 #
 # If the modem refuses any of the three commands (or CHANGXING60_SMS_DIRECT=0 says not to ask), AT+CNMI=2,1,0,0,0 is asked
 # again and only the SIM path runs, as before. $DIRECT_FLAG exists while direct delivery is on.
@@ -241,7 +243,21 @@ urc_written() {
 last=$(signature)
 elapsed=0
 failures=0
-echo "changxing60-smsd: pooling into $POOL (a look every ${POLL} s, a full sync every ${SYNC_INTERVAL} s)" >&2
+# The periodic full sync (AT+CMGL listing + AT+CNMI? check) woke the
+# modem every SYNC_INTERVAL seconds for ever, almost always to find
+# nothing: direct +CMT delivery and the +CMTI signature above are the
+# live paths. Gate it on evidence something may be waiting -- a URC
+# was written since the last full sync (a missed/same-timestamp
+# announcement), parked long-message parts are waiting out
+# PARTIAL_WAIT, or the backstop below expires (direct routing
+# dropped silently, mt=0, stores on the SIM with no URC at all).
+# Worst case in those failure modes is the backstop, not
+# SYNC_INTERVAL; the live paths keep their 5 s cadence.
+SYNC_BACKSTOP=${CHANGXING60_SMS_SYNC_BACKSTOP:-300}
+case $SYNC_BACKSTOP in ''|*[!0-9]*) SYNC_BACKSTOP=300 ;; esac
+urc_seen=0
+since_sync=0
+echo "changxing60-smsd: pooling into $POOL (a look every ${POLL} s, a full sync on evidence or every ${SYNC_BACKSTOP} s)" >&2
 while :; do
     sleep "$POLL"
     # the spool, whatever the mode: a frame the modem sent anyway is pooled and acknowledged like any other
@@ -262,6 +278,7 @@ while :; do
     fi
     s=$last
     if urc_written; then
+        urc_seen=1
         : > "$URC_MARK" 2>/dev/null || true
         s=$(signature)
     fi
@@ -270,6 +287,8 @@ while :; do
         sleep 2   # let the message land in the storage before listing it
         "$SMS" sync || echo "changxing60-smsd: sync failed, retrying on the next trigger" >&2
         elapsed=0
+        urc_seen=0
+        since_sync=0
         continue
     fi
     elapsed=$((elapsed + POLL))
@@ -285,6 +304,15 @@ while :; do
             esac
             mv "$f" "$_stem.try$_n.ready" && echo "changxing60-smsd: retrying set-aside ${f##*/} (round $_n)" >&2
         done
+        since_sync=$((since_sync + SYNC_INTERVAL))
+        full=0
+        [ "$urc_seen" = 1 ] && full=1
+        [ "$since_sync" -ge "$SYNC_BACKSTOP" ] && full=1
+        [ -s "$POOL/partial" ] && full=1
+        for f in "$POOL"/parts/p*; do [ -f "$f" ] && full=1; done
+        [ "$full" = 1 ] || continue
+        urc_seen=0
+        since_sync=0
         "$SMS" sync >/dev/null || true
         # the modem drops direct routing by itself (mt=0: no indication at all) after an acknowledgement that never
         # came; the periodic sync above still finds such a message, and the routing is put back here. Only mt is

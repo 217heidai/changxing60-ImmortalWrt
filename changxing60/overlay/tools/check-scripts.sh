@@ -596,6 +596,14 @@ check_ufi_wifi() {
     else
         fail=$((fail + 1)); echo "FAIL smsd-signature (grep must be mtime-gated)"
     fi
+    # smsd full sync: AT+CMGL/CNMI must stay behind the evidence gate
+    # (URC written / parked parts / backstop), not run every interval.
+    if grep -q 'SYNC_BACKSTOP' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null &&
+       grep -q 'urc_seen' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL smsd-sync-gate (full sync must be evidence-gated)"
+    fi
 }
 
 check_workflow() {
