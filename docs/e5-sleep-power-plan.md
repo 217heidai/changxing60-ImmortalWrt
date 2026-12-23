@@ -104,3 +104,19 @@ e5-sleep 的 9 mA / 36–39 mW 不是“热点开着更省电”，而是**关�
 
 评估复核（结合 12-19~23 真机数据）：FGU relax 不做（校准15s一次、中断0）；musb 轮询不做（中断0）；相机/MM 域已关；cluster-pd 保持禁用（+42mA 实测且 ping 抖动）；挂起模式不做（热点在线）；DTIM/CPU封顶收益未证不做。
 只落地一项：面板60秒自动熄屏（panel-idle 默认文件，0=永不熄）。WiFi txpower 已撤：2026-12-23 真机 `iw dev wlan0 set txpower` 返回 Not supported (-95)，`iw dev wlan0 info` 也不报当前 txpower，12-19 的 -31mA 无读回证据、不能归因于功率改动；vendor 功率在 wifi_board_config 速率功率表，无运行时接口证据。先验证当前值与可调路径，再谈改动。
+
+## 2026-12-23 确定性项（不用测电流）
+
+电流 A/B 两轮噪声作废（基线漂移 106mA、配对极差 67–96mA，流量主导），不再测。只做方向确定、无功能代价的：
+
+落地：
+- 熄屏后 screen 的 select 超时 2s→10s：按键仍即时唤醒 select，超时只决定输入设备重扫节奏，熄屏整夜唤醒少 5 倍，亮屏保持 2s。
+- smsd 每 5s 的签名 cat|grep|md5sum 改为单个 grep -c 数 +CMTI 行：语义不变（追加增、轮转截断减），少两个进程 fork。
+- 面板 60 秒自动熄屏（已落地，见上）。
+
+评估后不做（有代价或无证据）：
+- beacon 间隔 100→300ms / DTIM：AP 发射少了，但睡客户端的缓冲流量延迟到 600ms 级、发现变慢，拿延迟换未量化的收益，不做。
+- WiFi 80→40MHz 频宽：射频功耗方向确定，但吞吐上限砍半、与 ~300Mbps 蜂窝实测同量级，不做。
+- 默认亮度 100→50%：只影响熄屏前 60 秒且是用户可见偏好，不擅自改。
+- smsd 全同步 30s→更长、thermal-guard 5s、hotspot-watch 30s、minute-loop：分别是短信兜底、安全、看门狗节奏，不为省电拉长。
+- cluster-pd、FGU relax、musb、txpower、挂起：见上，均已否。

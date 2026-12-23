@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/time.h>
+#include <sys/inotify.h>
 #include <linux/input.h>
 #include "drm_min.h"
 #include "font8x16.h"
@@ -1482,6 +1483,10 @@ static int in_fd[MAX_IN];
 static int in_ev[MAX_IN];                /* the event<N> each in_fd[] came from, so it can be dropped */
 static int in_n = 0;
 static unsigned in_mask = 0;             /* bit i set = /dev/input/event<i> is open (i < 32) */
+static int in_watch_fd = -1;             /* inotify on /dev/input: a device appearing while the
+					  * panel is dark wakes select() at once, so the 10 s
+					  * dark timeout cannot delay opening it (its first
+					  * presses would be lost on a device nobody reads) */
 
 /* input_drop: forget a device that has gone away. A node removed and made again -- the synthetic
  * key injector (keyinject) does exactly that, and so does any driver that rebinds -- comes back as
@@ -1710,6 +1715,12 @@ int main(int argc, char **argv)
 		idle_config();
 	}
 
+	in_watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (in_watch_fd >= 0 &&
+	    inotify_add_watch(in_watch_fd, "/dev/input", IN_CREATE | IN_DELETE) < 0) {
+		close(in_watch_fd);
+		in_watch_fd = -1;        /* fall back to the periodic re-scan alone */
+	}
 	if (input_scan() == 0)
 		fprintf(stderr, "changxing60-screen: no /dev/input/event*: %s (keys disabled)\n",
 			strerror(errno));
@@ -1730,7 +1741,11 @@ int main(int argc, char **argv)
 	long tv_last_ms = 0;
 	while (!stop_flag) {
 		fd_set rfds;
+		/* Dark: keys still wake select() at once, so the timeout only paces the
+		 * input re-scan; 10 s there instead of 2 s is five times fewer wakeups
+		 * all night for no latency cost. Lit keeps 2 s (repaint/menu pacing). */
 		struct timeval tv = (pwr_down_ms || menu_on) ? (struct timeval){ 0, 100000 }
+					     : (!screen_on || bl_idle_dark) ? (struct timeval){ 10, 0 }
 							     : (struct timeval){ 2, 0 };
 		FD_ZERO(&rfds);
 		int maxfd = -1;
@@ -1738,8 +1753,18 @@ int main(int argc, char **argv)
 			FD_SET(in_fd[i], &rfds);
 			if (in_fd[i] > maxfd) maxfd = in_fd[i];
 		}
+		if (in_watch_fd >= 0) {
+			FD_SET(in_watch_fd, &rfds);
+			if (in_watch_fd > maxfd) maxfd = in_watch_fd;
+		}
 		int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
 		if (r < 0 && errno != EINTR) break;
+		if (r > 0 && in_watch_fd >= 0 && FD_ISSET(in_watch_fd, &rfds)) {
+			char drain[512];
+			while (read(in_watch_fd, drain, sizeof drain) > 0) { }
+			if (input_scan())
+				fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
+		}
 		for (int i = 0; r > 0 && i < in_n; i++) {
 			if (!FD_ISSET(in_fd[i], &rfds)) continue;
 			struct input_event ev;

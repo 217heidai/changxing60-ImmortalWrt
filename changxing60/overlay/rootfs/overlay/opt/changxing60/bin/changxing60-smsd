@@ -215,7 +215,10 @@ process_spool() {
 
 # md5sum first: OpenWrt's busybox has no cksum
 signature() {
-    cat "$URCDIR"/*nr*.log 2>/dev/null | grep -aF '+CMTI' | { md5sum 2>/dev/null || cksum; }
+    # Count of +CMTI lines, one grep instead of cat|grep|md5sum every POLL
+    # seconds for ever: appends raise the count, rotation truncation lowers
+    # it, and either starts the same idempotent sync the checksum did.
+    grep -acF '+CMTI' "$URCDIR"/*nr*.log 2>/dev/null || echo none
 }
 
 last=$(signature)
