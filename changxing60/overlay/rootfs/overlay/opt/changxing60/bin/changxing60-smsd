@@ -215,12 +215,29 @@ process_spool() {
 
 # md5sum first: OpenWrt's busybox has no cksum
 signature() {
-    # Count of +CMTI lines, one grep instead of cat|grep|md5sum every POLL
-    # seconds for ever: appends raise the count, rotation truncation lowers
-    # it, and either starts the same idempotent sync the checksum did.
+    # Count of +CMTI lines: appends raise the count, rotation truncation
+    # lowers it, and either starts the same idempotent sync the checksum did.
     grep -acF '+CMTI' "$URCDIR"/*nr*.log 2>/dev/null || echo none
 }
+# The grep above forked every POLL seconds for ever, almost always to
+# recount an unchanged log. Gate it on mtime instead: the builtin test
+# costs no fork, and the count is only re-taken when a URC log was
+# actually written (any URC, not just +CMTI -- the count then decides,
+# exactly as before). The marker is refreshed before counting, so an
+# append during the grep is newer than the marker and rechecked next
+# round; a same-timestamp append the test cannot see is caught by the
+# periodic full sync.
+URC_MARK=${CHANGXING60_SMS_URC_MARK:-/run/changxing60-smsd.urc-mark}
+urc_written() {
+    [ -e "$URC_MARK" ] || return 0   # no marker: recount every round, as before
+    for f in "$URCDIR"/*nr*.log; do
+        [ -e "$f" ] || continue
+        [ "$f" -nt "$URC_MARK" ] && return 0
+    done
+    return 1
+}
 
+: > "$URC_MARK" 2>/dev/null || true
 last=$(signature)
 elapsed=0
 failures=0
@@ -243,7 +260,11 @@ while :; do
             direct_off "three rounds of pooling or acknowledging failed"
         fi
     fi
-    s=$(signature)
+    s=$last
+    if urc_written; then
+        : > "$URC_MARK" 2>/dev/null || true
+        s=$(signature)
+    fi
     if [ "$s" != "$last" ]; then
         last=$s
         sleep 2   # let the message land in the storage before listing it

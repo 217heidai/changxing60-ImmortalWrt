@@ -588,6 +588,14 @@ check_ufi_wifi() {
     else
         fail=$((fail + 1)); echo "FAIL hotspot-watch-fork (healthy tick must parse ubus with builtins)"
     fi
+    # smsd signature (5 s, whole boot): the +CMTI grep must stay behind
+    # the mtime gate, not run every round on an unchanged URC log.
+    if grep -q 'urc_written' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null &&
+       grep -q -- '-nt "$URC_MARK"' "$ROOT/rootfs/overlay/opt/changxing60/bin/changxing60-smsd" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL smsd-signature (grep must be mtime-gated)"
+    fi
 }
 
 check_workflow() {
