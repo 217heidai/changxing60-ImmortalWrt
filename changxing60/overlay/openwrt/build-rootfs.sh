@@ -1043,6 +1043,8 @@ rm -rf $R/boot
 # cut). Alt WLAN pair (combo driver is the loaded one), IMS bridge, SIM APDU, trusty TUI,
 # sharkl3 display domain (wrong SoC), top-dvfs/pmic-smpl/net-helper/pwm_bl/i2c-sprd-hw,
 # sprd autotest core/gpio/pinctrl, lzo pair (zram depends only on zsmalloc).
+# GNSS three ko (2026-12-23 rename+reboot verified: hostapd/screen/WAN OK without them,
+# ~83KiB). gnssmodem.bin firmware stays: WCN downloads it at start, missing it wedges WiFi.
 for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_krb5 \
          dns_resolver lockd grace tcp_bic tcp_htcp tcp_westwood md4 virtio_crypto spidev \
          usblp ifb cpufreq_userspace leds-sc27xx-keypad sprd_npu_cooling \
@@ -1059,7 +1061,8 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sensorhub ion_ipc_trusty ion_cma_heap ledtrig-pattern zte_stats_info misc_sprd_uid sprd_map \
          sc2355_sdio_wlan sprd_wlan ims_bridge ims_bridge_t sprd_apdu_r3p0 trusty-tui \
          sprd_disp_pm_domain_sharkl3 sprd-top-dvfs sprd_pmic_smpl sprd_net_helper pwm_bl \
-         i2c-sprd-hw core gpio pinctrl lzo lzo-rle; do
+         i2c-sprd-hw core gpio pinctrl lzo lzo-rle \
+         gnss_common_ctl_all gnss_dbg gnss_pmnotify_ctl; do
     rm -f $M/$m.ko
 done
 # ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only

@@ -36,7 +36,8 @@
 #                    fight it for the same controller.
 #   gnss-*, camera/audio/npu
 #                    needs the modem or source this tree does not carry. trusty-tui slimmed
-#                    2026-12-23 (batch A, never loaded).
+#                    2026-12-23 (batch A, never loaded); gnss three ko slimmed same day after
+#                    rename+reboot verification (gnssmodem.bin firmware retained, WCN needs it).
 # timeout(1) is not in OpenWrt's busybox -- it comes from the static busybox in /opt/changxing60/busybox-bin.
 # The init script that runs the default load puts that directory on PATH itself, but bootdiag reaches
 # `vendor-modules bisect` from cron, whose PATH is /usr/sbin:/usr/bin:/sbin:/bin.  There, every load
