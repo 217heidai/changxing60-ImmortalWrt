@@ -15,6 +15,24 @@
 #                                           collector writes here; resolve
 #                                           it from changxing60-net-status,
 #                                           the SPENGMD serving-cell read)
+# On top of the translation, four guards lock.real cannot know about:
+#   user-off    apply/reset/replay refuse while the UFI network switch
+#               is off (marker first line "user"): every one of them
+#               ends in an SFUN restart that would switch the radio
+#               back on against the user's switch. Status stays open.
+#   replay      skipped when lock.real verify reads the saved locks
+#               back from the modem already matching (the 4g seed
+#               after a normal boot): a late replay would SFUN-cycle
+#               a healthy WAN every boot for no change. Verify fail
+#               (drift, silent modem) falls through to replay late.
+#   reset       writes mode=auto after lock.real deletes the saved
+#               settings: a deleted mode file is re-seeded 4g by the
+#               next menu-6 update, resurrecting a lock the user
+#               explicitly reset away.
+#   apply       a successful apply/reset is followed by a bounded WAN
+#               liveness check (ping, DNS fallback, CGACT logged);
+#               still dead, wan is bounced once. The lock result and
+#               exit code never change; watch owns further recovery.
 # timeout(1) is not in OpenWrt's busybox; it comes from the static busybox.
 # Without a bound, a hung net-status / lock.real hangs the plugin call (and
 # the apply lock it may hold) forever. Missing timeout must not skip work.
@@ -44,7 +62,7 @@ export CX60_AT_INTERNAL=1
 # missing timeout must not skip the work).
 TOTAL=330
 if command -v timeout >/dev/null 2>&1; then HAVE_TO=1; else HAVE_TO=; fi
-uptime_s() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || echo 0; }
+uptime_s() { read -r _u _ 2>/dev/null < /proc/uptime && echo "${_u%.*}" || echo 0; }
 DEADLINE=$(( $(uptime_s) + TOTAL ))
 # budget MAX: set TO to "timeout <min(MAX, remaining)>" (empty without
 # the applet); fail when the total budget is already spent, so a
@@ -115,6 +133,70 @@ json_escape() {
     printf '%s' "$1" | tr '\001-\010\013\014\016-\037\177' ' ' |
         awk 'BEGIN { ORS = "" } NR > 1 { print "\\n" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); print }'
 }
+# User switched the network off in UFI: marker first line starts "user"
+# (mobile-data user_down, same read). Teardown writes an empty marker,
+# which must not block anything.
+user_down() {
+    _m=
+    read -r _m < /run/changxing60-mobile-data-down 2>/dev/null || return 1
+    case $_m in user*) return 0 ;; *) return 1 ;; esac
+}
+# reset_real: lock.real reset, then mode=auto in place of the mode file
+# it deleted (state_dir in etc/config/unisoc_modem). Only on success: a
+# failed reset keeps the saved settings, mode included, for retry.
+# Best-effort write; the reset result stands either way.
+reset_real() {
+    lock_real reset
+    _rc=$?
+    if [ "$_rc" = 0 ]; then
+        mkdir -p /etc/unisoc-modem/lock-state.d 2>/dev/null
+        printf 'auto' > /etc/unisoc-modem/lock-state.d/mode 2>/dev/null || true
+    fi
+    return "$_rc"
+}
+# wan_verify: bounded liveness check after a successful apply/reset,
+# inside the wrapper total budget. The SFUN restart drops the PDP
+# context and the redial can lose the race (2026-12-23 4G switch left
+# sipa_eth0 down until watch repaired it minutes later); poll ping,
+# fall back to a DNS query before judging (this carrier has dropped
+# device ICMP while data worked, mobile-data probe_ok), then bounce
+# wan once. Never called when the user switched the network off:
+# those applies are refused above. Always returns 0.
+wan_verify() {
+    _left=$(( DEADLINE - $(uptime_s) - 5 ))
+    [ "$_left" -ge 15 ] || return 0
+    _wait=60; [ "$_wait" -gt "$_left" ] && _wait=$_left
+    _end=$(( $(uptime_s) + _wait ))
+    while :; do
+        ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && return 0
+        [ "$(uptime_s)" -lt "$_end" ] || break
+        sleep 5
+    done
+    if [ -n "$HAVE_TO" ] && timeout 5 nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1; then
+        return 0
+    fi
+    _iface=$(uci -q get unisoc_modem.main.data_interface 2>/dev/null)
+    case $_iface in ''|*[!a-z0-9_]*) _iface=wan ;; esac
+    _cg=$(/usr/libexec/unisoc-modem/at -t 5 'AT+CGACT?' 2>/dev/null | grep '+CGACT' | head -n 1)
+    logger -t changxing60-lock "WAN not answering after lock apply (${_cg:-no CGACT answer}); bouncing $_iface once" 2>/dev/null
+    ifdown "$_iface" >/dev/null 2>&1
+    sleep 2
+    ifup "$_iface" >/dev/null 2>&1
+    _left=$(( DEADLINE - $(uptime_s) - 5 ))
+    [ "$_left" -ge 10 ] || return 0
+    _wait=30; [ "$_wait" -gt "$_left" ] && _wait=$_left
+    _end=$(( $(uptime_s) + _wait ))
+    while :; do
+        if ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1; then
+            logger -t changxing60-lock "WAN answering again after $_iface bounce" 2>/dev/null
+            return 0
+        fi
+        [ "$(uptime_s)" -lt "$_end" ] || break
+        sleep 5
+    done
+    logger -t changxing60-lock "WAN still not answering after $_iface bounce; leaving recovery to watch" 2>/dev/null
+    return 0
+}
 # Strict shapes: extra arguments used to be silently ignored, so
 # "apply reset junk" reset and "status junk" answered as status.
 case "${1:-} ${2:-} $#" in
@@ -129,8 +211,28 @@ if [ "${1:-} ${2:-}" = "apply reset" ] && [ $# -eq 3 ] && [ "$3" != auto ]; then
     printf '{"ok":0,"error":"unsupported lock command: %s"}\n' "$(json_escape "$*")"
     exit 1
 fi
+# Radio-mutating commands refuse while the user has the network off:
+# apply/reset/replay all end in lock.real's SFUN 5->4 restart, which
+# switches the radio back on. vonr/volte are refused below anyway and
+# never touch the radio; status is a pure query and stays open.
 case "${1:-} ${2:-}" in
-    "apply reset") budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }; lock_real reset; exit $? ;;
+    "apply reset"|"apply cell"|"apply band"|"apply mode"|"replay "|"replay late")
+        if user_down; then
+            printf '{"ok":0,"error":"mobile data is switched off; turn the network on before changing lock settings"}\n'
+            exit 1
+        fi ;;
+esac
+case "${1:-} ${2:-}" in
+    "apply reset")
+        budget $TOTAL || { printf '{"ok":0,"error":"cell lock timed out before reset"}\n'; exit 1; }
+        out=$(reset_real); rc=$?
+        if [ "$rc" = 124 ]; then
+            printf '{"ok":0,"error":"lock reset timed out; do not retry immediately, it may still be queued"}\n'
+            exit 1
+        fi
+        [ -n "$out" ] && printf '%s\n' "$out"
+        [ "$rc" = 0 ] && wan_verify
+        exit "$rc" ;;
     "apply vonr"|"apply volte")
         printf '{"ok":0,"error":"%s switching is not supported on this firmware"}\n' "$2"
         exit 1 ;;
@@ -197,6 +299,7 @@ case "${1:-} ${2:-}" in
                 last_rc=$?
                 if [ "$last_rc" = 0 ]; then
                     [ -n "$last_out" ] && printf '%s\n' "$last_out"
+                    wan_verify
                     exit 0
                 fi
                 # Reset only when the NR attempt may have half-applied.
@@ -222,7 +325,7 @@ case "${1:-} ${2:-}" in
                         *'"The modem refused a write"'*|*'"The saved locks could not be cleared"'*|*'"No serving cell to lock to"'*)
                             ;;
                         *)
-                            if ! budget $TOTAL || ! lock_real reset >/dev/null 2>&1; then
+                            if ! budget $TOTAL || ! reset_real >/dev/null 2>&1; then
                                 printf '{"ok":0,"error":"NR cell lock failed and the cleanup reset also failed; existing locks may be half-applied"}\n'
                                 exit 1
                             fi
@@ -261,11 +364,32 @@ case "${1:-} ${2:-}" in
             exit 1
         fi
         [ -n "$out" ] && printf '%s\n' "$out"
+        [ "$rc" = 0 ] && wan_verify
         exit "$rc" ;;
 esac
-# status bounded at 60 s, replay at its adapter's 90 s: an unbounded
-# passthrough hung the plugin call (and uhttpd's script slot) for ever.
-if [ "${1:-}" = replay ]; then _cap=90; else _cap=60; fi
-budget $_cap || { printf '{"ok":0,"error":"lock command timed out before starting"}\n'; exit 1; }
-if [ "${1:-}" = replay ]; then lock_real "$@"; else run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@"; fi
+# Replay: skip when the saved locks already read back from the modem
+# (lock.real verify, the same read-back its early phase trusts). The
+# 4g mode seed lives in modem NV across boots, so a normal boot would
+# otherwise pay a late replay SFUN cycle -- WAN down, redial race --
+# to write the value already in effect. Verify is read-only and runs
+# under the same apply flock, so verify+replay cannot interleave with
+# another apply. A failed or timed-out verify is not proof of drift
+# (silent channel, mid-restart reads): fall through to the replay,
+# which is the old behaviour. Whole call bounded at the adapter's
+# 90 s replay budget, verify included.
+if [ "${1:-}" = replay ]; then
+    DEADLINE=$(( $(uptime_s) + 90 ))
+    budget 30 || { printf '{"ok":0,"error":"lock replay timed out before starting"}\n'; exit 1; }
+    if lock_real verify >/dev/null 2>&1; then
+        logger -t changxing60-lock "lock replay skipped: saved locks already in effect" 2>/dev/null
+        exit 0
+    fi
+    budget 90 || { printf '{"ok":0,"error":"lock replay timed out before starting"}\n'; exit 1; }
+    lock_real "$@"
+    exit $?
+fi
+# status bounded at 60 s: an unbounded passthrough hung the plugin
+# call (and uhttpd's script slot) for ever.
+budget 60 || { printf '{"ok":0,"error":"lock command timed out before starting"}\n'; exit 1; }
+run_to "$TO_SECS" /usr/libexec/unisoc-modem/lock.real "$@"
 exit $?

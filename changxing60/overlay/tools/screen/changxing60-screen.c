@@ -606,8 +606,10 @@ static void backlight_apply(void)
  *
  * Default 60 s since 2026-12-23 (seeded /etc/changxing60/panel-idle, user-approved; the
  * saving is direction-only, current A/B noise swamps it). Retune with
- * `echo 300 > /etc/changxing60/panel-idle` (seconds; 0 = never), or per-run with
- * CHANGXING60_PANEL_IDLE. */
+ * `echo 300 > /etc/changxing60/panel-idle` (seconds), or per-run with
+ * CHANGXING60_PANEL_IDLE. Off is 0 (`echo 0 > /etc/changxing60/panel-idle`): do not
+ * delete the file to disable it -- a missing file reads as unset here, and the next
+ * menu-6 update restores the 60 s seed, so deletion silently re-enables the blank. */
 static int bl_idle_s = 0;         /* seconds without a key before darkening; 0 = never */
 static int bl_idle_dark = 0;      /* backlight currently darkened by the idle timer */
 static long bl_idle_seen = 0;   /* monotonic seconds, not wall clock */   /* when a key was last pressed */
@@ -1488,6 +1490,9 @@ static int in_watch_fd = -1;             /* inotify on /dev/input: a device appe
 					  * panel is dark wakes select() at once, so the 10 s
 					  * dark timeout cannot delay opening it (its first
 					  * presses would be lost on a device nobody reads) */
+static int in_open_failed = 0;           /* a listed event node failed to open on the last
+					  * scan: cap the select timeout at 1 s and re-scan
+					  * then, instead of waiting out the dark 10 s */
 
 /* input_drop: forget a device that has gone away. A node removed and made again -- the synthetic
  * key injector (keyinject) does exactly that, and so does any driver that rebinds -- comes back as
@@ -1512,7 +1517,7 @@ static void input_drop(int i)
 static int input_scan(void)
 {
 	char p[40];
-	int added = 0;
+	int added = 0, failed = 0;
 	int nums[MAX_IN], nnums = 0;
 	DIR *d = opendir("/dev/input");
 	if (d) {
@@ -1539,14 +1544,41 @@ static int input_scan(void)
 		if (in_mask & (1u << i)) continue;
 		snprintf(p, sizeof p, "/dev/input/event%d", i);
 		int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-		if (fd < 0) continue;
+		if (fd < 0) {
+			/* Only a node the directory listing just showed counts:
+			 * the no-listing fallback probes event0..7 blind, and
+			 * absent nodes there would pin the 1 s retry for ever. */
+			if (d) failed = 1;
+			continue;
+		}
 		in_fd[in_n] = fd;
 		in_ev[in_n] = i;
 		in_n++;
 		in_mask |= 1u << i;
 		added++;
 	}
+	in_open_failed = failed;
 	return added;
+}
+
+/* (Re-)arm the /dev/input watch. The kernel drops the watch when the
+ * directory is deleted or its filesystem unmounted (devtmpfs remount,
+ * mdev rescan): IN_IGNORED/IN_DELETE_SELF say so, and without re-adding
+ * the watch a device appearing later is only found by the periodic
+ * re-scan -- up to 10 s late while dark, first presses lost. Returns 0
+ * when armed; on failure in_watch_fd is -1 and the scan tick retries. */
+static int input_watch_arm(void)
+{
+	if (in_watch_fd < 0)
+		in_watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (in_watch_fd < 0) return -1;
+	if (inotify_add_watch(in_watch_fd, "/dev/input",
+			      IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+		close(in_watch_fd);
+		in_watch_fd = -1;        /* fall back to the periodic re-scan alone */
+		return -1;
+	}
+	return 0;
 }
 
 static void handle_key(__u16 code, __s32 value)
@@ -1716,12 +1748,7 @@ int main(int argc, char **argv)
 		idle_config();
 	}
 
-	in_watch_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-	if (in_watch_fd >= 0 &&
-	    inotify_add_watch(in_watch_fd, "/dev/input", IN_CREATE | IN_DELETE) < 0) {
-		close(in_watch_fd);
-		in_watch_fd = -1;        /* fall back to the periodic re-scan alone */
-	}
+	input_watch_arm();
 	if (input_scan() == 0)
 		fprintf(stderr, "changxing60-screen: no /dev/input/event*: %s (keys disabled)\n",
 			strerror(errno));
@@ -1746,6 +1773,7 @@ int main(int argc, char **argv)
 		 * input re-scan; 10 s there instead of 2 s is five times fewer wakeups
 		 * all night for no latency cost. Lit keeps 2 s (repaint/menu pacing). */
 		struct timeval tv = (pwr_down_ms || menu_on) ? (struct timeval){ 0, 100000 }
+					     : in_open_failed ? (struct timeval){ 1, 0 }
 					     : (!screen_on || bl_idle_dark) ? (struct timeval){ 10, 0 }
 							     : (struct timeval){ 2, 0 };
 		FD_ZERO(&rfds);
@@ -1762,7 +1790,18 @@ int main(int argc, char **argv)
 		if (r < 0 && errno != EINTR) break;
 		if (r > 0 && in_watch_fd >= 0 && FD_ISSET(in_watch_fd, &rfds)) {
 			char drain[512];
-			while (read(in_watch_fd, drain, sizeof drain) > 0) { }
+			ssize_t got;
+			int watch_lost = 0;
+			while ((got = read(in_watch_fd, drain, sizeof drain)) > 0) {
+				for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= got; ) {
+					struct inotify_event *ev = (struct inotify_event *)(drain + off);
+					if (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))
+						watch_lost = 1;
+					off += (ssize_t)sizeof(struct inotify_event) + ev->len;
+				}
+			}
+			if (watch_lost && input_watch_arm() == 0)
+				fprintf(stderr, "changxing60-screen: /dev/input watch re-armed\n");
 			if (input_scan())
 				fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
 		}
@@ -1798,8 +1837,9 @@ int main(int argc, char **argv)
 		{
 			static long last_scan_ms = 0;
 			long scan_now = mono_ms();
-			if (scan_now - last_scan_ms >= 2000) {
+			if (scan_now - last_scan_ms >= (in_open_failed ? 1000 : 2000)) {
 				last_scan_ms = scan_now;
+				if (in_watch_fd < 0) input_watch_arm();
 				if (input_scan())
 					fprintf(stderr, "changxing60-screen: %d input device(s)\n", in_n);
 			}

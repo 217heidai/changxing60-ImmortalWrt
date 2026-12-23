@@ -286,7 +286,7 @@ link_up() {
     case $_a in *' inet '*) ;; *) return 1 ;; esac
     # "unknown" is a legitimate operstate for a device that never had a carrier report: only a
     # definite "down" counts against the call.
-    read -r _op < "/sys/class/net/$IFACE/operstate" 2>/dev/null || _op=
+    read -r _op 2>/dev/null < "/sys/class/net/$IFACE/operstate" || _op=
     [ "$_op" != down ]
 }
 
@@ -294,7 +294,8 @@ link_up() {
 # Builtin read instead of grep every watch tick.
 user_down() {
     local _m=
-    read -r _m < /run/changxing60-mobile-data-down 2>/dev/null || return 1
+    # || [ -n ]: a marker without trailing newline (printf user) still counts
+    read -r _m 2>/dev/null < /run/changxing60-mobile-data-down || [ -n "$_m" ] || return 1
     case $_m in user*) return 0 ;; *) return 1 ;; esac
 }
 
@@ -327,7 +328,7 @@ wan_probes() {
         _out="$_out $_ns"
         _n=$((_n + 1))
         [ "$_n" -ge 2 ] && break
-    done < /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null || true
+    done 2>/dev/null < /tmp/resolv.conf.d/resolv.conf.auto || true
     echo "${_out# } 223.5.5.5 119.29.29.29"
 }
 
@@ -349,8 +350,8 @@ set_health() {
     local up
     # a healthy call ends the outage: a later one may CP-restart again.
     # Only fork rm when the mark is actually there.
-    if [ "$1" = ok ] && [ -e "$CP_MARK" ]; then rm -f "$CP_MARK"; fi
-    read -r up _ < /proc/uptime 2>/dev/null || up=0
+    if [ "$1" = ok ] && { [ -e "$CP_MARK" ] || [ -L "$CP_MARK" ]; }; then rm -f "$CP_MARK"; fi
+    read -r up _ 2>/dev/null < /proc/uptime || up=0
     up=${up%.*}
     # Watch calls this every healthy tick; the only consumer that cares
     # about freshness is the panel's dead-verdict window (<900 s), so an
@@ -361,9 +362,12 @@ set_health() {
        [ $((up - _HEALTH_AT)) -lt 600 ]; then
         return 0
     fi
-    printf '%s %s\n' "$1" "$up" > /tmp/.changxing60-wan-health &&
-        mv /tmp/.changxing60-wan-health /tmp/changxing60-wan-health
-    _HEALTH_LAST=$1 _HEALTH_AT=$up
+    # Cache only once published: caching a failed write suppressed the
+    # retry of an unchanged verdict for 600 s behind a stale file.
+    if printf '%s %s\n' "$1" "$up" > /tmp/.changxing60-wan-health &&
+        mv /tmp/.changxing60-wan-health /tmp/changxing60-wan-health; then
+        _HEALTH_LAST=$1 _HEALTH_AT=$up
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -538,9 +542,9 @@ wedge_cp_reset() {  # $1 = wedge redials already spent this outage
     link_up || return 1
     user_down && return 1
     local now last=0
-    read -r now _ < /proc/uptime 2>/dev/null || return 1
+    read -r now _ 2>/dev/null < /proc/uptime || return 1
     now=${now%.*}
-    read -r last _ < "$CP_RESET_STAMP" 2>/dev/null || last=0
+    read -r last _ 2>/dev/null < "$CP_RESET_STAMP" || last=0
     case ${last:-} in ''|*[!0-9]*) last=0 ;; esac
     if [ "$last" -ne 0 ] && [ $((now - last)) -lt "${CHANGXING60_CP_RESET_MIN_INTERVAL:-1800}" ]; then
         echo "sipa wedge, but CP restart rate-limited (last ${last}s, now ${now}s)" >&2
@@ -591,7 +595,7 @@ at_state() {
 bad_clock() {
     local now
     [ "${1:-0}" -ne 0 ] && { echo "$1"; return 0; }
-    read -r now _ < /proc/uptime 2>/dev/null || now=0
+    read -r now _ 2>/dev/null < /proc/uptime || now=0
     echo "${now%.*}"
 }
 
@@ -617,7 +621,7 @@ maybe_reboot() {  # $1 = bad_clock value, $2 = uptime of the repair that is (or 
     # reboot -- the holder is mid-state-machine and will finish or time out.
     user_down && return 0
     radio_busy_fresh && return 0
-    read -r now _ < /proc/uptime 2>/dev/null || return 0
+    read -r now _ 2>/dev/null < /proc/uptime || return 0
     now=${now%.*}
     age=$((now - $1))
     [ "$age" -ge "${CHANGXING60_WAN_REBOOT_AFTER:-300}" ] || return 0
@@ -731,7 +735,7 @@ watch() {
             # wedged call still retransmits and probes, so tx growth would mask a dead receiver
             # for ever and the probe below would never run.
             rx_now=0
-            read -r rx_now _ < "/sys/class/net/$IFACE/statistics/rx_packets" 2>/dev/null || true
+            read -r rx_now _ 2>/dev/null < "/sys/class/net/$IFACE/statistics/rx_packets" || true
             _cx_rx_grew=0
             [ "${rx_now:-0}" -gt "${rx_last:-0}" ] && _cx_rx_grew=1
             rx_last=$rx_now
@@ -804,7 +808,7 @@ watch() {
         # 3 min still cannot storm (netifd pending + attach lock guard the overlap), and the old
         # 10 min meant a wedged PDP session -- which one ifdown/ifup clears in seconds, measured
         # 2026-12-18 -- could sit dead long after it was diagnosed.
-        read -r now _ < /proc/uptime 2>/dev/null || now=0
+        read -r now _ 2>/dev/null < /proc/uptime || now=0
         now=${now%.*}
         # SIPA wedge: address present, probes dead, a redial already spent
         # on it, AT registered -- restart the CP now instead of waiting
@@ -897,7 +901,7 @@ RADIO_LOCK=${CHANGXING60_RADIO_LOCK:-/run/changxing60-radio.lock}
 RADIO_HELD=0
 radio_stamp() {
     local _up
-    read -r _up _ < /proc/uptime 2>/dev/null || _up=
+    read -r _up _ 2>/dev/null < /proc/uptime || _up=
     # BASHPID, not $$: a subshell holder (watch's repair) keeps fd 9
     # itself, and $$ there names the parent, which holds no such fd.
     # No uptime, no stamp field: an unreadable stamp reads as fresh.
@@ -915,10 +919,10 @@ radio_busy_fresh() {  # held, and not held past the stale limit
     radio_busy || return 1
     local _pid _since _now _fd _lock _max _mtime _wall
     _max=${CHANGXING60_RADIO_LOCK_MAX:-900}
-    read -r _pid _since < "$RADIO_LOCK" 2>/dev/null || return 0
+    read -r _pid _since 2>/dev/null < "$RADIO_LOCK" || return 0
     case ${_pid:-} in ''|*[!0-9]*) return 0 ;; esac
     case ${_since:-} in ''|*[!0-9]*) return 0 ;; esac
-    read -r _now _ < /proc/uptime 2>/dev/null || return 0
+    read -r _now _ 2>/dev/null < /proc/uptime || return 0
     _now=${_now%.*}
     # A stamp from the future is not an uptime stamp at all (an old
     # wall-clock stamp, a stepped clock), so its age proves nothing --

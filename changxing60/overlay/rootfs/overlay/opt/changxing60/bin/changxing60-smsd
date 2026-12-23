@@ -166,7 +166,7 @@ direct_off() {
 # What is on the SIM first (a message the modem stored before this started), and in the mode it is announced in;
 # then direct delivery, which a refusal of any of its commands leaves exactly as it was.
 at_ok "$STORED_CNMI" || true
-"$SMS" sync || echo "changxing60-smsd: the first sync failed, retrying later" >&2
+"$SMS" sync || { urc_seen=1; echo "changxing60-smsd: the first sync failed, retrying at the next sync interval" >&2; }
 direct_on || direct_off "the modem did not take direct delivery (or CHANGXING60_SMS_DIRECT=0)"
 
 # process_spool: every spooled PDU into the pool, oldest first, and only then one acknowledgement.
@@ -227,8 +227,12 @@ signature() {
 # actually written (any URC, not just +CMTI -- the count then decides,
 # exactly as before). The marker is refreshed before counting, so an
 # append during the grep is newer than the marker and rechecked next
-# round; a same-timestamp append the test cannot see is caught by the
-# periodic full sync.
+# round. What the test cannot see -- an append inside the marker's
+# timestamp granularity (same second on this fs), or one after the
+# wall clock stepped back (NTP) so the log is no longer newer than
+# the marker -- sets no evidence either, so only the backstop below
+# catches it, up to SYNC_BACKSTOP later; the live +CMT path and the
+# next visible append are unaffected.
 URC_MARK=${CHANGXING60_SMS_URC_MARK:-/run/changxing60-smsd.urc-mark}
 urc_written() {
     [ -e "$URC_MARK" ] || return 0   # no marker: recount every round, as before
@@ -247,15 +251,17 @@ failures=0
 # modem every SYNC_INTERVAL seconds for ever, almost always to find
 # nothing: direct +CMT delivery and the +CMTI signature above are the
 # live paths. Gate it on evidence something may be waiting -- a URC
-# was written since the last full sync (a missed/same-timestamp
-# announcement), parked long-message parts are waiting out
+# was written since the last full sync (its +CMTI count unchanged:
+# another URC, or an announcement the count missed), a sync that
+# failed (urc_seen is kept/set, below), parked long-message parts
+# waiting out
 # PARTIAL_WAIT, or the backstop below expires (direct routing
 # dropped silently, mt=0, stores on the SIM with no URC at all).
 # Worst case in those failure modes is the backstop, not
 # SYNC_INTERVAL; the live paths keep their 5 s cadence.
 SYNC_BACKSTOP=${CHANGXING60_SMS_SYNC_BACKSTOP:-300}
 case $SYNC_BACKSTOP in ''|*[!0-9]*) SYNC_BACKSTOP=300 ;; esac
-urc_seen=0
+urc_seen=${urc_seen:-0}   # a failed first sync above already set it
 since_sync=0
 echo "changxing60-smsd: pooling into $POOL (a look every ${POLL} s, a full sync on evidence or every ${SYNC_BACKSTOP} s)" >&2
 while :; do
@@ -285,10 +291,18 @@ while :; do
     if [ "$s" != "$last" ]; then
         last=$s
         sleep 2   # let the message land in the storage before listing it
-        "$SMS" sync || echo "changxing60-smsd: sync failed, retrying on the next trigger" >&2
+        # last=$s already: a failed sync will not re-trigger on the
+        # signature, so keep the evidence (urc_seen=1) and let the
+        # periodic gate retry it at the next SYNC_INTERVAL. Only a
+        # successful sync clears urc_seen/since_sync.
+        if "$SMS" sync; then
+            urc_seen=0
+            since_sync=0
+        else
+            urc_seen=1
+            echo "changxing60-smsd: sync failed, retrying at the next sync interval" >&2
+        fi
         elapsed=0
-        urc_seen=0
-        since_sync=0
         continue
     fi
     elapsed=$((elapsed + POLL))
@@ -311,9 +325,16 @@ while :; do
         [ -s "$POOL/partial" ] && full=1
         for f in "$POOL"/parts/p*; do [ -f "$f" ] && full=1; done
         [ "$full" = 1 ] || continue
-        urc_seen=0
-        since_sync=0
-        "$SMS" sync >/dev/null || true
+        # Evidence cleared only on success: a failed sync sets
+        # urc_seen so the next SYNC_INTERVAL retries it, instead of
+        # waiting out a fresh backstop with a message on the SIM.
+        if "$SMS" sync >/dev/null; then
+            urc_seen=0
+            since_sync=0
+        else
+            urc_seen=1
+            echo "changxing60-smsd: periodic sync failed, retrying at the next sync interval" >&2
+        fi
         # the modem drops direct routing by itself (mt=0: no indication at all) after an acknowledgement that never
         # came; the periodic sync above still finds such a message, and the routing is put back here. Only mt is
         # looked at: the modem says OK and then keeps a setting of its own for the rest (measured on the U30 Air:

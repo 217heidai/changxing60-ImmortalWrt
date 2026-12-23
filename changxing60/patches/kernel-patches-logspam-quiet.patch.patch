@@ -1,6 +1,6 @@
 --- a/kernel/patches/logspam-quiet.patch
 +++ b/kernel/patches/logspam-quiet.patch
-@@ -200,4 +200,71 @@
+@@ -200,4 +200,74 @@
  +			pr_debug("sprd_wdt:alarm_cancel end\n");
   		}
   	}
@@ -54,12 +54,15 @@
 + 
 +--- a/drivers/vendor/common/power/charger_policy_service.c
 ++++ b/drivers/vendor/common/power/charger_policy_service.c
-+@@ -347,7 +347,7 @@ static int charger_policy_get_prop_by_name(const char *name, enum power_supply_p
++@@ -347,7 +347,10 @@ static int charger_policy_get_prop_by_name(const char *name, enum power_supply_p
 + 
 + 	psy = power_supply_get_by_name(name);
 + 	if (!psy) {
 +-		pr_policy("get %s psy failed!!\n", name);
-++		pr_debug("policy: %s(): get %s psy failed!!\n", __func__, name);
+++		if (!strcmp(name, "dc"))
+++			pr_debug("policy: %s(): get %s psy failed!!\n", __func__, name);
+++		else
+++			pr_policy("get %s psy failed!!\n", name);
 + 		goto failed_loop;
 + 	}
 + 

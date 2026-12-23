@@ -113,6 +113,8 @@ reg() { awk -v r="Reg[$1]" '$1 == r { print $3 }' "$R" 2>/dev/null; }
 # fresh). Tokens are "Reg[xx] 0xvv" pairs, word-split safely.
 regs=$(awk '$1 == "Reg[00]" || $1 == "Reg[01]" || $1 == "Reg[02]" || $1 == "Reg[03]" || $1 == "Reg[04]" { print $1, $3 }' "$R" 2>/dev/null)
 r00= r01= r02= r03= r04=
+# set -f: Reg[00] is a glob pattern; a cwd file named Reg0 must not expand it
+set -f
 set -- $regs
 while [ $# -ge 2 ]; do
 	case $1 in
@@ -121,6 +123,7 @@ while [ $# -ge 2 ]; do
 	esac
 	shift 2
 done
+set +f
 
 # Every fix below is idempotent -- a value that is already right is left alone -- so
 # this script is safe to re-run from cron every minute.
@@ -168,7 +171,7 @@ fi
 # CHG_CONFIG cleared. soc is battery/capacity percent x10 (per-mille):
 # sc27xx-fgu/capacity reads low (948 at 99%, 2026-12-18) and disagrees with
 # the panel, so a 96% cap never tripped while the panel showed 98%.
-cap=; read -r cap < /opt/changxing60/charge-cap 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
+cap=; read -r cap 2>/dev/null < /opt/changxing60/charge-cap || true  # read keeps a no-trailing-newline value; do not clear it
 case "$cap" in
 ""|*[!0-9]*) cap="" ;;
 esac
@@ -181,7 +184,7 @@ fi
 # Resume threshold: charge-floor if valid and below cap, else cap-40.
 floor=""
 if [ -n "$cap" ]; then
-	floor=; read -r floor < /opt/changxing60/charge-floor 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
+	floor=; read -r floor 2>/dev/null < /opt/changxing60/charge-floor || true  # read keeps a no-trailing-newline value; do not clear it
 	case "$floor" in
 	""|*[!0-9]*) floor="" ;;
 	esac
@@ -202,7 +205,7 @@ if [ -z "$cap" ]; then
 		write_reg 0x01 "$new"
 	fi
 else
-	soc=; read -r soc < /sys/class/power_supply/battery/capacity 2>/dev/null || true  # read keeps a no-trailing-newline value; do not clear it
+	soc=; read -r soc 2>/dev/null < /sys/class/power_supply/battery/capacity || true  # read keeps a no-trailing-newline value; do not clear it
 	case "$soc" in
 	""|*[!0-9]*) soc="" ;;
 	*) soc=$((soc * 10)) ;;

@@ -5,7 +5,7 @@
   	return len;
   }
 -@@ -114,7 +114,7 @@ static int loopcheck_send(char *buf, unsigned int len)
-+@@ -114,7 +114,8 @@ static int loopcheck_send(char *buf, unsigned int len)
++@@ -114,7 +114,7 @@ static int loopcheck_send(char *buf, unsigned int len)
   		pub_head_rsv = PUB_HEAD_RSV;
   
 - 	WCN_INFO("%s", __wcn_get_sw_ver());

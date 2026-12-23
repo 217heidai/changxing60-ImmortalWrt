@@ -37,7 +37,7 @@ LOG=/root/cp-reset-$(date +%s).log
 
 log() { echo "$@" | tee -a "$LOG"; }
 
-uptime_s() { local u; read -r u _ < /proc/uptime 2>/dev/null || u=0; echo "${u%.*}"; }
+uptime_s() { local u; read -r u _ 2>/dev/null < /proc/uptime || u=0; echo "${u%.*}"; }
 has_addr() { ip -4 addr show "$IFACE" 2>/dev/null | grep -q "inet "; }
 addr_of() { ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{print $2; exit}'; }
 rmstate() { grep -m1 "$1" "$RMRES" 2>/dev/null | awk '{print $13}'; }

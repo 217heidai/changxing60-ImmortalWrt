@@ -47,10 +47,13 @@ upstream version against the overlay copy by hand and carry the fix over
 |---|---|
 | `android-vendor-extract-subset.sh.patch` | `android-vendor/extract-subset.sh` (7552N property neutralisation, WSL-safe pull) |
 | `android-vendor-extract-gpu-subset.sh.patch` | `android-vendor/extract-gpu-subset.sh` (path renames) |
+| `kernel-build-all.sh.patch` | `kernel/build-all.sh` |
 | `kernel-patches-bluetooth-marlin3-link-policy.patch.patch` | `kernel/patches/bluetooth-marlin3-link-policy.patch` |
+| `kernel-patches-logspam-quiet.patch.patch` | `kernel/patches/logspam-quiet.patch` |
 | `kernel-patches-of-reserved-mem-skip.patch.patch` | `kernel/patches/of-reserved-mem-skip.patch` |
 | `kernel-patches-sipa-delegate-einprogress.patch.patch` | `kernel/patches/sipa-delegate-einprogress.patch` |
 | `kernel-patches-sipa-delegate-pm-runtime.patch.patch` | `kernel/patches/sipa-delegate-pm-runtime.patch` |
+| `kernel-patches-sipa-wcn-logspam-quiet.patch.patch` | `kernel/patches/sipa-wcn-logspam-quiet.patch` |
 | `rootfs-overlay-etc-hosts.patch` | `rootfs/overlay/etc/hosts` |
 | `tools-collect-logs.sh.patch` | `tools/collect-logs.sh` |
 | `tools-display-setup.sh.patch` | `tools/display/setup.sh` |

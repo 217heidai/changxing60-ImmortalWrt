@@ -13,7 +13,9 @@
 #     has trip points), and thermal-guard caps the top frequency on kernels that do not.
 #
 # The idle panel blank is the other half of the policy and lives in the screen program (it owns the
-# backlight and the keys): /etc/changxing60/panel-idle, see tools/screen/changxing60-screen.c.
+# backlight and the keys): /etc/changxing60/panel-idle (seconds, 0 = never; do not delete the
+# file to disable it, the next menu-6 update restores the 60 s seed), see
+# tools/screen/changxing60-screen.c.
 #
 #   power-policy apply    apply the configured governor (used at boot)
 #   power-policy status    what is in effect now (and what could be)
@@ -156,7 +158,7 @@ hottest_die() {
 		# naming), known non-CPU ones do not.
 		ty=$(cat "${z%/temp}/type" 2>/dev/null)
 		case $ty in *batt*|*charg*|*virtual*|*gpu*|*GPU*|*mali*|*modem*|*pmic*|*sc27xx*) continue ;; esac
-		read -r t < "$z" 2>/dev/null || continue
+		read -r t 2>/dev/null < "$z" || continue
 		case ${t#-} in ''|*[!0-9]*) continue ;; esac
 		[ "$t" -gt -20000 ] && [ "$t" -lt 125000 ] || continue
 		[ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t

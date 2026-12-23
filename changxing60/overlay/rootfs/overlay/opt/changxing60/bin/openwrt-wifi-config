@@ -21,6 +21,16 @@ fail=0
 CONF=/etc/changxing60/hotspot.conf
 conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -1; }
 SSID=$(conf SSID); PSK=$(conf PSK); BAND=$(conf BAND); CHANNEL=$(conf CHANNEL); COUNTRY=$(conf COUNTRY)
+# Virgin config with no SSID in hotspot.conf derives the SSID suffix
+# from the wlan0 address below. If wifi-mac failed this boot that
+# address is the random one, and deriving now would freeze the wrong
+# suffix into the SSID permanently (the wifi-configured marker stops
+# any later fix). Exit unconfigured and retry next boot instead; an
+# SSID from hotspot.conf does not depend on the MAC and proceeds.
+if [ -z "$SSID" ] && [ -e /run/changxing60-wifi-mac-failed ]; then
+	echo "wireless: wifi-mac failed and SSID would be derived from a random MAC, not marking configured" >&2
+	exit 1
+fi
 [ -n "$SSID" ] || SSID="CHANGXING60-$(tr -d : < /sys/class/net/wlan0/address 2>/dev/null | tail -c 5 | tr a-f A-F)"
 [ ${#PSK} -ge 8 ] || PSK=$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 12)
 # 5 GHz defaults to VHT40, not VHT80 (user-approved 2026-12-23): narrower

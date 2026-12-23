@@ -80,20 +80,30 @@ LAN_METRIC=128
 OLD_METRIC=1024
 
 # route_state: one builtin scan of $ROUTE6 setting $lan_route_ok (the /64 is
-# already routed to the bridge at LAN_METRIC), $lan_old_present (the OLD_METRIC
+# already routed to the bridge at LAN_METRIC, on-link: nexthop all-zero and
+# source plen 00 -- a same-dest/metric route via a gateway or with a source
+# constraint is not the route lan_route() installs, and believing it left
+# replies leaving via that gateway), $lan_old_present (the OLD_METRIC
 # twin lingers) and $host_routes (colon-form /128s on the bearer inside the
 # prefix -- the odhcpd-relay blackholes learn_once removes; local-table routes,
 # flags 8xxxxxxx, are the bearer's own address and never candidates, matching
 # what `ip -6 route show` listed). Metrics in the file are hex: 128=80, 1024=400.
-lan_route_ok= lan_old_present= host_routes=
+lan_route_ok= lan_old_present= host_routes= route6_warned=
 route_state() {
     lan_route_ok= lan_old_present= host_routes=
-    [ -r "$ROUTE6" ] || return 0
+    if [ ! -r "$ROUTE6" ]; then
+        # No route table to read: lan_route() re-asserts the /64 every
+        # round (replace is idempotent) but the bearer /128 cleanup
+        # below sees nothing and is skipped. Say so once, not per round.
+        [ -n "$route6_warned" ] || { route6_warned=1; logger -t ndp-learn "$ROUTE6 unreadable; LAN route re-asserted each round, bearer /128 cleanup skipped"; }
+        return 0
+    fi
     _dest64=${prefix_hex}0000000000000000
     while read -r _dest _plen _src _splen _nh _metric _ref _use _flags _iface; do
         case $_flags in 8*) continue ;; esac
         if [ "$_dest" = "$_dest64" ] && [ "$_plen" = 40 ] && [ "$_iface" = "$LAN_IF" ]; then
-            [ "$_metric" = 00000080 ] && lan_route_ok=1
+            [ "$_metric" = 00000080 ] && [ "$_splen" = 00 ] &&
+                [ "$_nh" = 00000000000000000000000000000000 ] && lan_route_ok=1
             [ "$_metric" = 00000400 ] && lan_old_present=1
         elif [ "$_plen" = 80 ] && [ "$_iface" = "$BEARER_IF" ]; then
             case $_dest in

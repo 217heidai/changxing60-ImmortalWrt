@@ -530,9 +530,14 @@ check_part_screen() {
 check_ufi_wifi() {
     local b=$ROOT/openwrt/build-rootfs.sh hw=$ROOT/openwrt/overlay/etc/init.d/changxing60-hw
     if grep -q 'ufi hotspot band code patch' "$b" 2>/dev/null &&
+       grep -q 'ufi hotspot default band patch' "$b" &&
        grep -q 'ufi hotspot sae reject patch' "$b" &&
-       grep -q 'ufi hotspot 160mhz reject patch' "$b" &&
-       grep -q 'ufi hotspot revert patches' "$b" &&
+       grep -q 'ufi hotspot wpa3 reject patch' "$b" &&
+       grep -q 'ufi hotspot owe reject patch' "$b" &&
+       grep -q 'ufi hotspot 6g reject patch' "$b" &&
+       grep -q 'ufi hotspot bandwidth reject patch' "$b" &&
+       grep -q 'ufi hotspot band reject patch' "$b" &&
+       grep -q 'ufi hotspot channel check patch' "$b" &&
        grep -q 'ufi bandwidth keep patch' "$b"; then
         pass=$((pass + 1))
     else
@@ -603,6 +608,87 @@ check_ufi_wifi() {
         pass=$((pass + 1))
     else
         fail=$((fail + 1)); echo "FAIL smsd-sync-gate (full sync must be evidence-gated)"
+    fi
+}
+
+# Kernel logspam patches live in two layouts: CI runs this from the
+# patched mu300 tree (ROOT/kernel/build-all.sh + ROOT/kernel/patches/,
+# the inner patches), a local run from the overlay (ROOT/../patches/,
+# the patch-of-patch files, no kernel/ tree). Check what each layout
+# can see; finding neither is a failure, not a pass. A wrong inner
+# hunk count (sipa-wcn +114,8 for a 7-line body, 2026-12-23) applies
+# cleanly as an outer patch and only breaks the kernel build, so hunk
+# headers are counted against their bodies wherever reachable -- in
+# CI that covers the inner patches themselves.
+check_kernel_patches() {
+    local ba=$ROOT/kernel/build-all.sh kp=$ROOT/kernel/patches pp=$ROOT/../patches
+    local sipa= log= out st
+    if [ -f "$ba" ]; then
+        # Word-bounded: sipa-wcn-logspam-quiet alone must not satisfy
+        # the plain logspam-quiet requirement by substring.
+        if grep -Eq '^KPATCHES=.*(^|[ "])logspam-quiet([ "]|$)' "$ba" &&
+           grep -Eq '^KPATCHES=.*(^|[ "])sipa-wcn-logspam-quiet([ "]|$)' "$ba"; then
+            pass=$((pass + 1))
+        else
+            fail=$((fail + 1)); echo "FAIL kernel-patches (KPATCHES must list logspam-quiet and sipa-wcn-logspam-quiet)"
+        fi
+    fi
+    [ -f "$kp/sipa-wcn-logspam-quiet.patch" ] && sipa=$kp/sipa-wcn-logspam-quiet.patch
+    [ -z "$sipa" ] && [ -f "$pp/kernel-patches-sipa-wcn-logspam-quiet.patch.patch" ] && sipa=$pp/kernel-patches-sipa-wcn-logspam-quiet.patch.patch
+    [ -f "$kp/logspam-quiet.patch" ] && log=$kp/logspam-quiet.patch
+    [ -z "$log" ] && [ -f "$pp/kernel-patches-logspam-quiet.patch.patch" ] && log=$pp/kernel-patches-logspam-quiet.patch.patch
+    if [ -n "$sipa" ] && grep -q 'WCN_DBG.*__wcn_get_sw_ver' "$sipa" &&
+       [ -n "$log" ] && grep -q 'charger-manager-sqc-v8' "$log" &&
+       grep -q 'dev_dbg.*capacity orig' "$log"; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL kernel-patches (WCN_DBG sw_ver / sqc dev_dbg lines missing)"
+    fi
+    out=$(python3 - "$kp" "$pp" <<'PYEOF' 2>&1
+import glob, os, re, sys
+files = sorted(glob.glob(os.path.join(sys.argv[1], '*.patch'))) + \
+        sorted(glob.glob(os.path.join(sys.argv[2], '*.patch.patch')))
+if not files:
+    sys.exit('no kernel patches reachable under %s or %s' % tuple(sys.argv[1:]))
+bad = []
+for fn in files:
+    lines = open(fn, errors='replace').read().splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', lines[i])
+        if not m:
+            i += 1
+            continue
+        want = (int(m.group(2) or 1), int(m.group(4) or 1))
+        got = [0, 0]
+        i += 1
+        while i < len(lines) and (got[0] < want[0] or got[1] < want[1]):
+            line = lines[i]
+            if line.startswith('\\'):
+                i += 1
+                continue
+            c = line[:1]
+            if c == ' ' or line == '':
+                got[0] += 1; got[1] += 1
+            elif c == '-':
+                got[0] += 1
+            elif c == '+':
+                got[1] += 1
+            else:
+                break
+            i += 1
+        if tuple(got) != want:
+            bad.append('%s: hunk header wants %d/%d, body is %d/%d (near line %d)'
+                       % (fn, want[0], want[1], got[0], got[1], i))
+if bad:
+    sys.exit('\n'.join(bad))
+PYEOF
+); st=$?
+    if [ "$st" -eq 0 ]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL kernel-patches (hunk header/body count mismatch)"
+        printf '%s\n' "$out" | sed 's/^/       /'
     fi
 }
 
@@ -726,6 +812,7 @@ check_grow
 check_default_boot
 check_part_screen
 check_ufi_wifi
+check_kernel_patches
 
 echo
 echo "$pass passed, $fail failed, $skipped skipped (no host parser available), $allowlisted allowlisted (ucode/nft, no host parser)"

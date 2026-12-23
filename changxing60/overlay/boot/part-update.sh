@@ -7,7 +7,54 @@ storage_update_id() {
     fi
 }
 # Sourced by init: replace only the verified, unmounted internal or TF root.
+# Wrapper: on any failure, best-effort copy of the painter log onto the
+# root filesystem (old root before the write, new root after it) at
+# root/part-screen.log, the same place the success path puts it. The
+# failure path used to leave it only in /run and the boot_b persist
+# window, both gone after the power cycle the parked failure forces --
+# a blind failed update had no painter evidence at all. Mounting the
+# root rw here can replay its journal; that is accepted for diagnostics
+# on a root that either still boots the old system (which then holds
+# the log) or was already overwritten. If the mount or copy fails, fall
+# back to persist() when init defined it. Never masks the failure code.
 part_update_pending() {
+    part_update_run
+    rc=$?
+    [ "$rc" = 0 ] && return 0
+    if [ -s /run/part-screen.log ]; then
+        saved=
+        if grep -q ' /part-update-new ' /proc/mounts 2>/dev/null; then
+            mkdir -p /part-update-new/root 2>/dev/null &&
+                cp /run/part-screen.log /part-update-new/root/part-screen.log 2>/dev/null &&
+                sync && saved=1
+        fi
+        if [ -z "$saved" ] && grep -q ' /part-update-old ' /proc/mounts 2>/dev/null; then
+            # a failure path left the old root mounted read-only there
+            mount -o remount,rw /part-update-old 2>/dev/null &&
+                mkdir -p /part-update-old/root 2>/dev/null &&
+                cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
+                sync && saved=1
+        fi
+        if [ -z "$saved" ]; then
+            dev=$(cat /run/part-update-pending 2>/dev/null)
+            if [ -n "$dev" ] && [ -b "$dev" ] &&
+               ! grep -q "^$dev " /proc/mounts 2>/dev/null &&
+               mkdir -p /part-update-old 2>/dev/null &&
+               mount -t ext4 "$dev" /part-update-old 2>/dev/null; then
+                mkdir -p /part-update-old/root 2>/dev/null &&
+                    cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
+                    sync && saved=1
+                umount /part-update-old 2>/dev/null || true
+            fi
+        fi
+        if [ -z "$saved" ] && command -v persist >/dev/null 2>&1; then
+            persist || true
+        fi
+        log "stage=part-update part-screen.log saved=${saved:-persist-only} rc=$rc"
+    fi
+    return "$rc"
+}
+part_update_run() {
     [ ! -e /run/tf-update-conflict ] || return 1
     [ -s /run/part-update-pending ] || return 0
     local dev= node disk mp=/part-update-old ram=/run/part-update

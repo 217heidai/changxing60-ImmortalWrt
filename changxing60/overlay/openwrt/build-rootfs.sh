@@ -786,26 +786,44 @@ sed -i "s/bands: \[${q}2${q}\]/bands: [${q}1${q}]/" $hs
 sed -i "s/if (s == ${q}wpa3-transition${q}) return ${q}sae-mixed${q};/if (s == ${q}wpa3-transition${q}) return null;/" $hs
 sed -i "s/if (s == ${q}wpa3${q}) return ${q}sae${q};/if (s == ${q}wpa3${q}) return null;/" $hs
 sed -i "s/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return ${q}owe${q};/if (s == ${q}owe${q} || s == ${q}owe-transition${q}) return null;/" $hs
-sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(${q}6GHz unsupported${q}, 400); }/" $hs
-sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw == ${q}160${q}) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(${q}160MHz unsupported${q}, 400); } if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
+# Reject paths answer 400 naming the field, and nothing else: a ucode
+# cursor set only stages in the in-memory copy, commit is what writes,
+# so a bare return leaks no delta. The old c.revert calls did the
+# opposite of protecting anyone: revert discards the whole staged
+# wireless delta in /tmp/.uci, including changes another session had
+# staged and not yet committed. Band any/bridged and bandwidth
+# auto/320 used to be silently ignored (the form always submits both
+# fields, so a silent keep looked like success); they are refused
+# explicitly now, same as 6 GHz and 160 MHz, and the user picks a
+# value this radio has. Channel is range-checked against the band it
+# will run on: the submitted band when present, else the current UCI
+# band (a stored 6g band rejects every fixed channel until band 2 or
+# 5 is submitted with it). 5 GHz legal set is the standard 36..165
+# step-4 list; the frontend also offers 32/169/173/177, which this
+# rejects by name. The passphrase anchor is its 8~63 text.
+sed -i "s/else if (b == ${q}6${q}) { c.set(${q}wireless${q}, radio, ${q}band${q}, ${q}6g${q}); changed = true; }/else if (b == ${q}6${q}) return ctx.error(${q}band: 6GHz unsupported${q}, 400); else return ctx.error(${q}band: unsupported band value ${q} + b, 400);/" $hs
+sed -i "s/let ch = lc(trim(${q}${q} + body.channel));/let ch = lc(trim(${q}${q} + body.channel)); let curband = lc(c.get(${q}wireless${q}, radio, ${q}band${q}) || ${q}5g${q}); let effb = exists(body, ${q}band${q}) ? lc(${q}${q} + body.band) : (curband == ${q}2g${q} ? ${q}2${q} : (curband == ${q}6g${q} ? ${q}6${q} : ${q}5${q}));/" $hs
+sed -i "s#if (ch == ${q}auto${q} || match(ch, /\^\[0-9\]+\$/)) {#if (ch != ${q}auto${q} \&\& !(match(ch, /^[0-9]+\$/) \&\& ((effb == ${q}2${q} \&\& int(ch) >= 1 \&\& int(ch) <= 14) || (effb == ${q}5${q} \&\& ch in [${q}36${q}, ${q}40${q}, ${q}44${q}, ${q}48${q}, ${q}52${q}, ${q}56${q}, ${q}60${q}, ${q}64${q}, ${q}100${q}, ${q}104${q}, ${q}108${q}, ${q}112${q}, ${q}116${q}, ${q}120${q}, ${q}124${q}, ${q}128${q}, ${q}132${q}, ${q}136${q}, ${q}140${q}, ${q}144${q}, ${q}149${q}, ${q}153${q}, ${q}157${q}, ${q}161${q}, ${q}165${q}])))) return ctx.error(${q}channel: invalid channel ${q} + ch + ${q} for band ${q} + effb, 400); if (true) {#" $hs
+sed -i "s/let bw = lc(trim(${q}${q} + body.max_bandwidth));/let bw = lc(trim(${q}${q} + body.max_bandwidth)); if (bw == ${q}160${q} || bw == ${q}320${q}) return ctx.error(${q}max_bandwidth: ${q} + bw + ${q}MHz unsupported${q}, 400); if (!(bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])) return ctx.error(${q}max_bandwidth: unsupported value ${q} + bw, 400);/" $hs
+sed -i "s/if (bw in \[${q}20${q}, ${q}40${q}, ${q}80${q}, ${q}160${q}\])/if (bw in [${q}20${q}, ${q}40${q}, ${q}80${q}])/" $hs
+sed -i "s/if (!enc) return ctx.error(\(.*\), 400);/if (!enc) return ctx.error(${q}security: ${q} + \1, 400);/" $hs
+sed -i "s/return ctx.error(\(.*8~63.*\), 400);/return ctx.error(${q}passphrase: ${q} + \1, 400);/" $hs
+sed -i "s/else return ctx.error(\(${q}[^${q}]*${q}\), 400);/else return ctx.error(${q}country: ${q} + \1, 400);/" $hs
 sed -i "s/maxBandwidth.value = ${q}80${q}/maxBandwidth.value = maxBandwidth.value/" $R/usr/share/ufi-tools/www/script/main.js
-# Every config-handler reject after the first c.set must revert the staged
-# UCI delta: libuci writes /tmp/.uci on set, so a bare return left the
-# rejected submit (new SSID, hidden, ...) staged for the next wireless
-# commit by anyone to apply. try/catch so a cursor without revert still
-# answers 400 instead of throwing. The passphrase anchor is its 8~63 text.
-sed -i "s/if (!enc) return ctx.error(\(.*\), 400);/if (!enc) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
-sed -i "s/return ctx.error(\(.*8~63.*\), 400);/{ try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
-sed -i "s/if (mc < 1 || mc > 128) return ctx.error(\(.*\), 400);/if (mc < 1 || mc > 128) { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
-sed -i "s/else return ctx.error(\(.*\), 400);/else { try { c.revert(${q}wireless${q}); } catch (e) {} return ctx.error(\1, 400); }/" $hs
 grep -q "band_raw == ${q}6g${q} ? ${q}4${q} : ${q}1${q}" $hs || { echo "build-rootfs: ufi hotspot band code patch did not apply" >&2; exit 1; }
 grep -q "bands: \[${q}1${q}\]" $hs || { echo "build-rootfs: ufi hotspot default band patch did not apply" >&2; exit 1; }
 grep -q "wpa3-transition${q}) return null" $hs || { echo "build-rootfs: ufi hotspot sae reject patch did not apply" >&2; exit 1; }
 grep -q "wpa3${q}) return null" $hs || { echo "build-rootfs: ufi hotspot wpa3 reject patch did not apply" >&2; exit 1; }
 grep -q "owe-transition${q}) return null" $hs || { echo "build-rootfs: ufi hotspot owe reject patch did not apply" >&2; exit 1; }
-grep -q "6GHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 6g reject patch did not apply" >&2; exit 1; }
-grep -q "160MHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 160mhz reject patch did not apply" >&2; exit 1; }
-[ "$(grep -c "c.revert" $hs)" = 6 ] || { echo "build-rootfs: ufi hotspot revert patches did not all apply" >&2; exit 1; }
+grep -q "band: 6GHz unsupported" $hs || { echo "build-rootfs: ufi hotspot 6g reject patch did not apply" >&2; exit 1; }
+grep -q "band: unsupported band value" $hs || { echo "build-rootfs: ufi hotspot band reject patch did not apply" >&2; exit 1; }
+grep -q "channel: invalid channel" $hs || { echo "build-rootfs: ufi hotspot channel check patch did not apply" >&2; exit 1; }
+grep -q "MHz unsupported" $hs || { echo "build-rootfs: ufi hotspot bandwidth reject patch did not apply" >&2; exit 1; }
+grep -q "max_bandwidth: unsupported value" $hs || { echo "build-rootfs: ufi hotspot bandwidth value patch did not apply" >&2; exit 1; }
+grep -q "security: ${q} +" $hs || { echo "build-rootfs: ufi hotspot security field patch did not apply" >&2; exit 1; }
+grep -q "passphrase: ${q} +" $hs || { echo "build-rootfs: ufi hotspot passphrase field patch did not apply" >&2; exit 1; }
+grep -q "country: ${q} +" $hs || { echo "build-rootfs: ufi hotspot country field patch did not apply" >&2; exit 1; }
+grep -q "c.revert" $hs && { echo "build-rootfs: ufi hotspot must not revert staged wireless delta" >&2; exit 1; }
 grep -q "maxBandwidth.value = maxBandwidth.value" $R/usr/share/ufi-tools/www/script/main.js || { echo "build-rootfs: ufi bandwidth keep patch did not apply" >&2; exit 1; }
 # Preset charge-control panel (overlay script, defaults 80% stop / 70%
 # resume matching charge-cap/charge-floor): load it from index.html so
@@ -820,6 +838,14 @@ grep -q "cx60reboot_btn" $R/usr/share/ufi-tools/www/script/changxing60-reboot.js
 grep -q "cx60chg_floor.*value=.70" $R/usr/share/ufi-tools/www/script/changxing60-charge.js || { echo "build-rootfs: charge panel default floor missing" >&2; exit 1; }
 test "$(cat $R/opt/changxing60/charge-cap)" = 800 || { echo "build-rootfs: charge-cap default not 800" >&2; exit 1; }
 test "$(cat $R/opt/changxing60/charge-floor)" = 700 || { echo "build-rootfs: charge-floor default not 700" >&2; exit 1; }
+# Seed files whose absence or wrong content only shows up on the device:
+# panel-idle 60 is the approved auto-off default (0 means never; deleting
+# the file on the device is not off, the next menu-6 update restores this
+# seed), and lock-state mode 4g is the approved default network mode
+# (the lock wrapper writes mode=auto on reset, so a reset survives
+# upgrades; only a virgin or file-less root gets this seed back).
+test "$(cat $R/etc/changxing60/panel-idle)" = 60 || { echo "build-rootfs: panel-idle seed not 60" >&2; exit 1; }
+test "$(cat $R/etc/unisoc-modem/lock-state.d/mode)" = 4g || { echo "build-rootfs: lock mode seed not 4g" >&2; exit 1; }
 cp /in/ufi-tools/ufi-vroot $R/usr/bin/ufi-vroot; chmod 755 $R/usr/bin/ufi-vroot
 mkdir -p $R/usr/libexec/unisoc-modem $R/usr/share/unisoc-modem $R/etc/ufi-tools/uploads
 cp /in/ufi-tools/lock.real $R/usr/libexec/unisoc-modem/lock.real

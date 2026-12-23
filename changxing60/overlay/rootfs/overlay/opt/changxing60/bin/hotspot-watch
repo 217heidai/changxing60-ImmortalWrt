@@ -208,9 +208,9 @@ while :; do
 		DISABLED_NOTED=0
 		# rm/cat only when there is something to clear/read: the steady
 		# state (no mark, ladder already 0) must not fork for either.
-		[ ! -e "$REBOOT_MARK" ] || rm -f "$REBOOT_MARK"   # healthy: one-reboot budget restored
+		{ [ -e "$REBOOT_MARK" ] || [ -L "$REBOOT_MARK" ]; } && rm -f "$REBOOT_MARK"   # healthy: one-reboot budget restored (dangling link too)
 		repairs_now=0
-		{ read -r repairs_now || true; } < "$REPAIRS" 2>/dev/null || repairs_now=0
+		{ read -r repairs_now || true; } 2>/dev/null < "$REPAIRS" || repairs_now=0
 		[ "$repairs_now" = 0 ] || echo 0 > "$REPAIRS"
 	fi
 done

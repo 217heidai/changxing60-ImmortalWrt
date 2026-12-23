@@ -177,7 +177,7 @@ CMT_SPOOL=${CHANGXING60_CMT_SPOOL_BIN:-/opt/changxing60/bin/changxing60-cmt-spoo
 command -v timeout >/dev/null 2>&1 && SPOOL_TO="timeout 5" || SPOOL_TO=''
 # Deadlines on uptime, not wall clock: an NTP step at boot stretched
 # or cut every drain/collect budget by the step.
-now() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || date +%s; }
+now() { read -r _u _ 2>/dev/null < /proc/uptime && echo "${_u%.*}" || date +%s; }
 cmt_frame() {  # cmt_frame HEADER FD LOG [END]: the line after a +CMT header, from FD, with the header to the spooler
     # END, when given, is the caller's budget deadline (drain's DRAIN_MAX
     # end, collect's command end): the PDU reads and the spooler are

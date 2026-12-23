@@ -49,31 +49,40 @@ is_cpu_zone() {
     esac
 }
 
-# Zone types never change at runtime, so classify once here: hottest()
-# used to re-run is_cpu_zone (a cat fork per zone) on every 5 s tick.
-cpu_zones=0; cpu_tripped=0; cpu_zone_list=; any_zone_list=
-for z in "$THERMAL_DIR"/thermal_zone*; do
-    [ -d "$z" ] || continue
-    case $(zone_type "$z") in
-        *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) ;;
-        *) any_zone_list="$any_zone_list $z" ;;
-    esac
-    # Only a passive/hot trip at a sane temperature proves the kernel
-    # throttles: a lone critical trip (poweroff only) or a passive
-    # trip above CRIT left the CPU unguarded when we deferred to it.
-    _trip_ok=
-    if is_cpu_zone "$z"; then
-        cpu_zones=$((cpu_zones + 1)); cpu_zone_list="$cpu_zone_list $z"
-        for _tp in "$z"/trip_point_*_type; do
-            [ -e "$_tp" ] || continue
-            case $(cat "$_tp" 2>/dev/null) in passive|hot) ;; *) continue ;; esac
-            _tt=$(cat "${_tp%_type}_temp" 2>/dev/null)
-            case $_tt in ''|*[!0-9-]*) continue ;; esac
-            [ "$_tt" -gt 0 ] && [ "$_tt" -le "$HOT" ] && _trip_ok=1
-        done
-    fi
-    [ -n "$_trip_ok" ] && cpu_tripped=$((cpu_tripped + 1))
-done
+# Classify zones into cpu/any lists. hottest() used to re-run
+# is_cpu_zone (a cat fork per zone) on every 5 s tick; classifying
+# once at startup was the fix, but a zone that probes late was then
+# never seen, and a CPU zone removed at runtime left hottest() with
+# a stale list and no fallback to the any list. Reclassify every
+# 12 ticks (~60 s, see the main loop): late zones are picked up, a
+# removed CPU zone drops out and the any fallback resumes, and the
+# fork cost stays 12x below the old per-tick scan.
+classify_zones() {
+    cpu_zones=0; cpu_tripped=0; cpu_zone_list=; any_zone_list=
+    for z in "$THERMAL_DIR"/thermal_zone*; do
+        [ -d "$z" ] || continue
+        case $(zone_type "$z") in
+            *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) ;;
+            *) any_zone_list="$any_zone_list $z" ;;
+        esac
+        # Only a passive/hot trip at a sane temperature proves the kernel
+        # throttles: a lone critical trip (poweroff only) or a passive
+        # trip above CRIT left the CPU unguarded when we deferred to it.
+        _trip_ok=
+        if is_cpu_zone "$z"; then
+            cpu_zones=$((cpu_zones + 1)); cpu_zone_list="$cpu_zone_list $z"
+            for _tp in "$z"/trip_point_*_type; do
+                [ -e "$_tp" ] || continue
+                case $(cat "$_tp" 2>/dev/null) in passive|hot) ;; *) continue ;; esac
+                _tt=$(cat "${_tp%_type}_temp" 2>/dev/null)
+                case $_tt in ''|*[!0-9-]*) continue ;; esac
+                [ "$_tt" -gt 0 ] && [ "$_tt" -le "$HOT" ] && _trip_ok=1
+            done
+        fi
+        [ -n "$_trip_ok" ] && cpu_tripped=$((cpu_tripped + 1))
+    done
+}
+classify_zones
 # Every CPU zone needs a trip: one tripped zone deferring for a
 # trip-less sibling left that core unguarded.
 if [ "$cpu_zones" -gt 0 ] && [ "$cpu_tripped" -eq "$cpu_zones" ]; then
@@ -101,7 +110,7 @@ hottest() {
     else return 1; fi
     for z in $list; do
         [ -d "$z" ] || { [ "$pass" = cpu ] && _h_partial=1; continue; }
-        read -r t < "$z/temp" 2>/dev/null || { [ "$pass" = cpu ] && _h_partial=1; continue; }
+        read -r t 2>/dev/null < "$z/temp" || { [ "$pass" = cpu ] && _h_partial=1; continue; }
         case ${t#-} in ''|*[!0-9]*) [ "$pass" = cpu ] && _h_partial=1; continue ;; esac
         # Implausible reading (stuck/garbage sensor): believing a
         # 200 C zone powers the box off; ignoring it as partial
@@ -126,7 +135,7 @@ step() {
     case $name in *[!A-Za-z0-9_]*) name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9_' '_') ;; esac
     eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
     if [ -z "$ours" ] && [ -f "$STATE_DIR/$name" ]; then
-        read -r ours ceil < "$STATE_DIR/$name" 2>/dev/null || { ours=; ceil=; }
+        read -r ours ceil 2>/dev/null < "$STATE_DIR/$name" || { ours=; ceil=; }
         case $ours in ''|*[!0-9]*) ours=; ceil= ;; esac
         # Cap ok but ceil junk/empty/below the cap: keep the cap and
         # pin ceil=$ours. Voiding both (the old way) forgot the cap was
@@ -149,7 +158,7 @@ step() {
         fi
         eval "cap_$name=$ours"; eval "ceil_$name=$ceil"
     fi
-    read -r cur < "$p/scaling_max_freq" 2>/dev/null || return 0
+    read -r cur 2>/dev/null < "$p/scaling_max_freq" || return 0
     if [ "$dir" -gt 0 ]; then
         # only raise what we lowered, and only while it is still our value
         [ -n "$ours" ] && [ "$cur" = "$ours" ] || return 0
@@ -169,8 +178,8 @@ step() {
         # file used to mean "never cap"): the old
         # code silently never capped. Step by ratio within cpuinfo bounds.
         local lo= hi=
-        read -r lo < "$p/cpuinfo_min_freq" 2>/dev/null || lo=
-        read -r hi < "$p/cpuinfo_max_freq" 2>/dev/null || hi=
+        read -r lo 2>/dev/null < "$p/cpuinfo_min_freq" || lo=
+        read -r hi 2>/dev/null < "$p/cpuinfo_max_freq" || hi=
         case $lo in ''|*[!0-9]*) lo=0 ;; esac
         case $hi in ''|*[!0-9]*) hi=0 ;; esac
         if [ "$dir" -lt 0 ]; then
@@ -231,8 +240,10 @@ step() {
     fi
 }
 
-crit_n=0; hot_n=0; state=
+crit_n=0; hot_n=0; state=; tick=0
 while :; do
+    tick=$((tick + 1))
+    if [ "$tick" -ge 12 ]; then tick=0; classify_zones; fi
     if hottest; then t=$_h_max; partial=$_h_partial; else t=; partial=; fi
     if [ -z "$t" ]; then
         # no reading is not a cool reading: never raise frequencies on it

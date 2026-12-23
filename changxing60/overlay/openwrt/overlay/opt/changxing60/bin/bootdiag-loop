@@ -12,7 +12,8 @@
 # Single instance via flock (blocking: a second spawn from S13 procd
 # waits here instead of respawn-looping). Once netifd reports LAN up,
 # the direct dropbear/dnsmasq are retired so the procd ones own them.
-# Steady state (retired + uptime past bootdiag's 900 s evidence window):
+# Steady state (retired + uptime past bootdiag's 900 s evidence window;
+# the 900 below is bootdiag's MAXUPTIME, hardcoded -- change both together):
 # evidence, heartbeat and sync stop -- they were an ext4 write + sync and
 # ~10 forks every 20 s for the whole boot, and alive.log grew unbounded.
 # The 20 s self-heal checks (management IP, modem_control respawn) stay.
@@ -73,8 +74,14 @@ while :; do
 	# every 20 s was two forks to learn what /proc already says.
 	_mc=0
 	for _c in /proc/[0-9]*/comm; do
-		read _n < "$_c" 2>/dev/null || continue
-		[ "$_n" = modem_control ] && { _mc=1; break; }
+		# 2>/dev/null first: a process exiting between glob and read
+		# must not spam the log (redirections run left to right).
+		read _n 2>/dev/null < "$_c" || continue
+		[ "$_n" = modem_control ] || continue
+		# A zombie still carries the comm but disables no watchdog:
+		# only a non-Z state in stat counts as alive.
+		read _p _cm _st _ 2>/dev/null < "${_c%/comm}/stat" || continue
+		[ "$_st" = Z ] || { _mc=1; break; }
 	done
 	if [ "$_mc" = 0 ] && [ "$_up" -ge 90 ] && \
 	   { [ -e /dev/modem ] || [ -e /dev/pmsys ]; }; then

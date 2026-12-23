@@ -2,8 +2,14 @@
 # Replay the saved unisoc-modem lock settings (band/mode/cell locks the
 # ufi-tools console applied) once the AT daemon is up, when auto_apply is
 # on. The mu300 adapter itself decides: with nothing saved, or auto_apply
-# off, replay is a no-op. Backgrounded and bounded by the adapter; a lock
-# replay must never hold up boot or the hotspot.
+# off, replay is a no-op. The lock wrapper also skips the replay when the
+# saved locks already read back from the modem (the usual 4g-seed boot),
+# so a healthy WAN is not SFUN-cycled for no change; only drift or a
+# silent read-back pays the late replay. If the user has switched the
+# network off, the wrapper refuses replay outright (its SFUN restart
+# would switch the radio back on) and the retries below refuse the same
+# way until the next boot. Backgrounded and bounded by the adapter; a
+# lock replay must never hold up boot or the hotspot.
 START=96
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 
@@ -32,7 +38,7 @@ start() {
         # own for the same reason -- the defaults (90 s lock wait, T+31
         # budget) are for real commands, not a readiness check retried
         # every 2 s.
-        uptime_s() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || echo 0; }
+        uptime_s() { read -r _u _ 2>/dev/null < /proc/uptime && echo "${_u%.*}" || echo 0; }
         deadline=$(( $(uptime_s) + 240 ))
         while [ "$(uptime_s)" -lt "$deadline" ]; do
             owner=$(cat /run/changxing60-at/owner/pid 2>/dev/null || true)

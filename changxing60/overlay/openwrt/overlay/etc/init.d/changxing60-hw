@@ -60,7 +60,10 @@ boot() {
 	# before netifd starts hostapd, before the pin below reads the address back, and before
 	# openwrt-wifi-config derives the default SSID suffix from the wlan0 address: that ran first
 	# until 2026-12-23, so a virgin config froze a random pre-factory MAC suffix into the SSID
-	# (CHANGXING60-A8B0 on the test unit, factory suffix F7BA).
+	# (CHANGXING60-A8B0 on the test unit, factory suffix F7BA). If wifi-mac fails, it leaves
+	# /run/changxing60-wifi-mac-failed and a virgin derived-SSID config exits unconfigured
+	# to retry next boot instead of freezing the random suffix; configured installs and
+	# hotspot.conf SSIDs are unaffected.
 	/opt/changxing60/bin/wifi-mac >>/tmp/changxing60-wifi-start.log 2>&1
 	/opt/changxing60/bin/openwrt-wifi-config >>/tmp/changxing60-wifi-start.log 2>&1
 	# apply the country before netifd starts hostapd, otherwise 5 GHz channels are still NO-IR under world rules

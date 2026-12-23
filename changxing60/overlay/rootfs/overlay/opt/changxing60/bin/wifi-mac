@@ -22,12 +22,19 @@
 # does not survive a reload.
 NV=/dev/block/by-name/prodnv
 MNT=/mnt/vendor
+# Failure marker for openwrt-wifi-config: on a virgin install whose SSID
+# is derived from the wlan0 address, a failed wifi-mac would freeze a
+# random-MAC suffix into the SSID for ever. The marker makes that one
+# case exit unconfigured and retry next boot; every other case (SSID
+# from hotspot.conf, already configured) ignores it. Cleared on success,
+# and /run is tmpfs, so it never outlives the boot that failed.
+FAIL=/run/changxing60-wifi-mac-failed
+fail() { echo "wifi-mac: $*"; touch "$FAIL" 2>/dev/null; exit 1; }
 
-[ -e /sys/class/net/wlan0 ] || { echo "wifi-mac: no wlan0, skipped"; exit 0; }
+[ -e /sys/class/net/wlan0 ] || fail "no wlan0"
 mkdir -p "$MNT"
-grep -q " $MNT " /proc/mounts || mount -o ro "$NV" "$MNT" 2>/dev/null || {
-	echo "wifi-mac: cannot mount $NV at $MNT"
-	exit 0
-}
-[ -s "$MNT/wifimac.txt" ] || { echo "wifi-mac: $MNT/wifimac.txt is missing or empty"; exit 0; }
-exec /usr/bin/wifimac
+grep -q " $MNT " /proc/mounts || mount -o ro "$NV" "$MNT" 2>/dev/null ||
+	fail "cannot mount $NV at $MNT"
+[ -s "$MNT/wifimac.txt" ] || fail "$MNT/wifimac.txt is missing or empty"
+/usr/bin/wifimac || fail "wifimac ioctl failed"
+rm -f "$FAIL"

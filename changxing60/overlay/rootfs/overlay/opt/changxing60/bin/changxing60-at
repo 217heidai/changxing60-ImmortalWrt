@@ -135,7 +135,7 @@ fi
 # the static busybox next to us sleeps fractions of a second; the image's /bin/sleep does not (see below)
 # Deadlines on uptime, not wall clock (NTP steps); lock.until is
 # written and read in the same uptime frame.
-now_s() { read -r _u _ < /proc/uptime 2>/dev/null && echo "${_u%.*}" || date +%s; }
+now_s() { read -r _u _ 2>/dev/null < /proc/uptime && echo "${_u%.*}" || date +%s; }
 bb=${CHANGXING60_BUSYBOX:-/opt/changxing60/bin/busybox}
 nap() {  # nap SECONDS: a fraction where some sleep can do it, else a whole second
     if [ -x "$bb" ]; then "$bb" sleep "$1" 2>/dev/null || sleep 1

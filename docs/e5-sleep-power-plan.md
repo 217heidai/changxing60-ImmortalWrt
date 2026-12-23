@@ -103,7 +103,7 @@ e5-sleep 的 9 mA / 36–39 mW 不是“热点开着更省电”，而是**关�
 ## 2026-12-23 落地更新（用户改令直接 main）
 
 评估复核（结合 12-19~23 真机数据）：FGU relax 不做（校准15s一次、中断0）；musb 轮询不做（中断0）；相机/MM 域已关；cluster-pd 保持禁用（+42mA 实测且 ping 抖动）；挂起模式不做（热点在线）；DTIM/CPU封顶收益未证不做。
-只落地一项：面板60秒自动熄屏（panel-idle 默认文件，0=永不熄）。WiFi txpower 已撤：2026-12-23 真机 `iw dev wlan0 set txpower` 返回 Not supported (-95)，`iw dev wlan0 info` 也不报当前 txpower，12-19 的 -31mA 无读回证据、不能归因于功率改动；vendor 功率在 wifi_board_config 速率功率表，无运行时接口证据。先验证当前值与可调路径，再谈改动。
+只落地一项：面板60秒自动熄屏（panel-idle 默认文件，0=永不熄；关熄屏写 0，不要删文件——删文件下次 menu-6 升级会恢复 60 秒种子）。WiFi txpower 已撤：2026-12-23 真机 `iw dev wlan0 set txpower` 返回 Not supported (-95)，`iw dev wlan0 info` 也不报当前 txpower，12-19 的 -31mA 无读回证据、不能归因于功率改动；vendor 功率在 wifi_board_config 速率功率表，无运行时接口证据。先验证当前值与可调路径，再谈改动。
 
 ## 2026-12-23 确定性项（不用测电流）
 

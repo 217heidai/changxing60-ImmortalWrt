@@ -17,7 +17,7 @@
 # only its newest MAXKEEP files so that boots accumulate a bounded amount of evidence.
 D=/root/diag
 MAXDUMPS=10
-MAXUPTIME=900
+MAXUPTIME=900   # bootdiag-loop's steady-state gate hardcodes the same 900; change both together
 MAXKEEP=30      # files kept in $D across boots (see the retire block below); ~10 MB
 G=/sys/kernel/config/usb_gadget/linux
 umask 077   # dumps carry logread/dmesg/selfheal; root's alone
