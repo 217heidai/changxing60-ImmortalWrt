@@ -13,6 +13,9 @@ CRIT=${CHANGXING60_THERMAL_CRIT:-105000}
 # there anyway), or a restarted guard never raises a cap it set
 # before dying and the policy stays capped until reboot.
 STATE_DIR=${CHANGXING60_THERMAL_STATE:-/run/changxing60-thermal-guard}
+# Overridable for fake-tree tests, like power-policy's paths.
+THERMAL_DIR=${CHANGXING60_THERMAL_DIR:-/sys/class/thermal}
+LOCK_FILE=${CHANGXING60_THERMAL_LOCK:-/run/changxing60-thermal-guard.lock}
 # Thresholds must be plain integers in order, else every comparison
 # errors and the guard silently never acts.
 for _v in "$HOT" "$COOL" "$CRIT"; do
@@ -25,7 +28,7 @@ fi
 # flock applet must not silently disable the guard (flock -n failed and
 # exit 0 looked like "another instance"): warn and run unlocked instead.
 if command -v flock >/dev/null 2>&1; then
-    exec 9>>/run/changxing60-thermal-guard.lock
+    exec 9>>"$LOCK_FILE"
     flock -n 9 || exit 0
 else
     logger -t thermal-guard "flock not found; running without singleton lock"
@@ -46,15 +49,21 @@ is_cpu_zone() {
     esac
 }
 
-cpu_zones=0; cpu_tripped=0
-for z in /sys/class/thermal/thermal_zone*; do
+# Zone types never change at runtime, so classify once here: hottest()
+# used to re-run is_cpu_zone (a cat fork per zone) on every 5 s tick.
+cpu_zones=0; cpu_tripped=0; cpu_zone_list=; any_zone_list=
+for z in "$THERMAL_DIR"/thermal_zone*; do
     [ -d "$z" ] || continue
+    case $(zone_type "$z") in
+        *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) ;;
+        *) any_zone_list="$any_zone_list $z" ;;
+    esac
     # Only a passive/hot trip at a sane temperature proves the kernel
     # throttles: a lone critical trip (poweroff only) or a passive
     # trip above CRIT left the CPU unguarded when we deferred to it.
     _trip_ok=
     if is_cpu_zone "$z"; then
-        cpu_zones=$((cpu_zones + 1))
+        cpu_zones=$((cpu_zones + 1)); cpu_zone_list="$cpu_zone_list $z"
         for _tp in "$z"/trip_point_*_type; do
             [ -e "$_tp" ] || continue
             case $(cat "$_tp" 2>/dev/null) in passive|hot) ;; *) continue ;; esac
@@ -82,34 +91,29 @@ fi
 # cap/poweroff decisions. Even in the fallback, known non-CPU zones
 # (virtual, GPU, battery) are never believed.
 hottest() {
-    local max= t z pass have_cpu= partial=
-    for z in /sys/class/thermal/thermal_zone*; do
-        [ -d "$z" ] && is_cpu_zone "$z" && { have_cpu=1; break; }
+    # Sets _h_max/_h_partial instead of echoing: $(hottest) forked a
+    # subshell every tick. Reads are shell builtins, so a tick now
+    # forks nothing while cool.
+    local max= t z list pass
+    _h_max=; _h_partial=
+    if [ -n "$cpu_zone_list" ]; then list=$cpu_zone_list; pass=cpu
+    elif [ -n "$any_zone_list" ]; then list=$any_zone_list; pass=any
+    else return 1; fi
+    for z in $list; do
+        [ -d "$z" ] || { [ "$pass" = cpu ] && _h_partial=1; continue; }
+        read -r t < "$z/temp" 2>/dev/null || { [ "$pass" = cpu ] && _h_partial=1; continue; }
+        case ${t#-} in ''|*[!0-9]*) [ "$pass" = cpu ] && _h_partial=1; continue ;; esac
+        # Implausible reading (stuck/garbage sensor): believing a
+        # 200 C zone powers the box off; ignoring it as partial
+        # still blocks cool-raise below.
+        if [ "$t" -lt -40000 ] || [ "$t" -gt 150000 ]; then
+            [ "$pass" = cpu ] && _h_partial=1; continue
+        fi
+        [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
     done
-    for pass in cpu any; do
-        [ "$pass" = any ] && [ -n "$have_cpu" ] && break
-        max=
-        for z in /sys/class/thermal/thermal_zone*; do
-            [ -d "$z" ] || continue
-            if [ "$pass" = cpu ]; then is_cpu_zone "$z" || continue
-            else
-                case $(zone_type "$z") in
-                    *virtual*|*[Gg][Pp][Uu]*|*[Mm]ali*|*[Bb]att*|*[Mm]odem*|*[Cc]harger*|*[Pp][Mm][Ii][Cc]*|*sc27xx*) continue ;;
-                esac
-            fi
-            read -r t < "$z/temp" 2>/dev/null || { [ "$pass" = cpu ] && partial=1; continue; }
-            case ${t#-} in ''|*[!0-9]*) [ "$pass" = cpu ] && partial=1; continue ;; esac
-            # Implausible reading (stuck/garbage sensor): believing a
-            # 200 C zone powers the box off; ignoring it as partial
-            # still blocks cool-raise below.
-            if [ "$t" -lt -40000 ] || [ "$t" -gt 150000 ]; then
-                [ "$pass" = cpu ] && partial=1; continue
-            fi
-            [ -z "$max" ] || [ "$t" -gt "$max" ] && max=$t
-        done
-        [ -n "$max" ] && { echo "$max $partial"; return 0; }
-    done
-    return 1
+    [ -n "$max" ] || return 1
+    _h_max=$max
+    return 0
 }
 
 # step POLICY DIR (-1 lower, +1 higher): move scaling_max_freq to the neighbouring available frequency.
@@ -118,7 +122,8 @@ hottest() {
 # policy we never capped is left alone.
 step() {
     local p=$1 dir=$2 cur prev= f next= name ours ceil
-    name=$(basename "$p" | tr -c 'A-Za-z0-9_' '_')
+    name=${p##*/}
+    case $name in *[!A-Za-z0-9_]*) name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9_' '_') ;; esac
     eval "ours=\${cap_$name:-}"; eval "ceil=\${ceil_$name:-}"
     if [ -z "$ours" ] && [ -f "$STATE_DIR/$name" ]; then
         read -r ours ceil < "$STATE_DIR/$name" 2>/dev/null || { ours=; ceil=; }
@@ -228,8 +233,7 @@ step() {
 
 crit_n=0; hot_n=0; state=
 while :; do
-    _h=$(hottest) || _h=
-    t=${_h%% *}; partial=${_h#* }; [ "$partial" = "$_h" ] && partial=
+    if hottest; then t=$_h_max; partial=$_h_partial; else t=; partial=; fi
     if [ -z "$t" ]; then
         # no reading is not a cool reading: never raise frequencies on it
         [ "$state" = noread ] || logger -t thermal-guard "no CPU temperature reading; holding cpufreq limits"
