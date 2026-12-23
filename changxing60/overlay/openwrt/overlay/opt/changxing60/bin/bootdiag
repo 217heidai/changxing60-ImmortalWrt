@@ -23,6 +23,14 @@ G=/sys/kernel/config/usb_gadget/linux
 umask 077   # dumps carry logread/dmesg/selfheal; root's alone
 
 up() { cut -d. -f1 /proc/uptime; }
+# Past the evidence window this cron tick has nothing to do (usb_recover
+# and dumps are both gated on MAXUPTIME below; only prune/bisect remain,
+# and prune runs on the next boot's early ticks). Exit before the forks:
+# cron fired this every minute for the whole boot.
+read _u _ < /proc/uptime
+if [ "${_u%%.*}" -ge "$MAXUPTIME" ] && [ ! -e /etc/changxing60/vendor-bisect ]; then
+	exit 0
+fi
 log() { logger -t bootdiag "$*" 2>/dev/null; }
 
 # ---------------------------------------------------------------- USB: attach a late UDC

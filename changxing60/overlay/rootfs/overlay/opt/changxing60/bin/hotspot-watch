@@ -66,10 +66,16 @@ radio_down() {
 		echo "hostapd has no status"
 		return
 	fi
-	[ "$(echo "$st" | sed -n 's/.*"status": "\([^"]*\)".*/\1/p')" = "ENABLED" ] ||
-		{ echo "hostapd not ENABLED"; return; }
-	case "$(echo "$st" | sed -n 's/.*"bssid": "\([^"]*\)".*/\1/p')" in
-	""|00:00:00:00:00:00) echo "bssid is zero" ;;
+	# Builtin case parsing, not echo|sed twice: this runs every 30 s for
+	# the whole boot, and ubus is the only exec the healthy tick needs.
+	case $st in
+	*'"status": "ENABLED"'*) ;;
+	*) echo "hostapd not ENABLED"; return ;;
+	esac
+	case $st in
+	*'"bssid": ""'*|*'"bssid": "00:00:00:00:00:00"'*) echo "bssid is zero" ;;
+	*'"bssid": "'*) ;;
+	*) echo "bssid is zero" ;;   # no bssid field at all reads as zero, as the sed did
 	esac
 }
 
@@ -200,7 +206,11 @@ while :; do
 		# healthy: the repair ladder starts over (see repair()), and a later user-disable
 		# is worth its one log line again
 		DISABLED_NOTED=0
-		rm -f "$REBOOT_MARK"   # healthy: the one-reboot budget is restored
-		[ "$(cat "$REPAIRS" 2>/dev/null || echo 0)" = 0 ] || echo 0 > "$REPAIRS"
+		# rm/cat only when there is something to clear/read: the steady
+		# state (no mark, ladder already 0) must not fork for either.
+		[ ! -e "$REBOOT_MARK" ] || rm -f "$REBOOT_MARK"   # healthy: one-reboot budget restored
+		repairs_now=0
+		{ read -r repairs_now || true; } < "$REPAIRS" 2>/dev/null || repairs_now=0
+		[ "$repairs_now" = 0 ] || echo 0 > "$REPAIRS"
 	fi
 done

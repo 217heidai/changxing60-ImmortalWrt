@@ -571,6 +571,23 @@ check_ufi_wifi() {
     else
         fail=$((fail + 1)); echo "FAIL panel-idle (seed must be 60 in openwrt/overlay, not rootfs/overlay)"
     fi
+    # bootdiag steady-state retirement: past 900s + LAN handed to netifd,
+    # the 20s loop must stop evidence/heartbeat/sync (ext4 write + sync
+    # every 20s for the whole boot) and bootdiag must exit early on cron.
+    if grep -q 'steady=1' "$ROOT/openwrt/overlay/opt/changxing60/bin/bootdiag-loop" 2>/dev/null &&
+       grep -q 'MAXUPTIME.*vendor-bisect' "$ROOT/openwrt/overlay/opt/changxing60/bin/bootdiag" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL bootdiag-steady (loop/bootdiag must retire past 900s)"
+    fi
+    # hotspot-watch healthy tick (30 s, whole boot): ubus + sleep are the
+    # only execs; sed/cat/rm forks there were pure steady-state waste.
+    if grep -q 'Builtin case parsing' "$ROOT/rootfs/overlay/opt/changxing60/bin/hotspot-watch" 2>/dev/null &&
+       ! grep -q 'sed -n.*status' "$ROOT/rootfs/overlay/opt/changxing60/bin/hotspot-watch" 2>/dev/null; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1)); echo "FAIL hotspot-watch-fork (healthy tick must parse ubus with builtins)"
+    fi
 }
 
 check_workflow() {

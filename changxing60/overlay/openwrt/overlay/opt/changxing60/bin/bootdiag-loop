@@ -12,17 +12,24 @@
 # Single instance via flock (blocking: a second spawn from S13 procd
 # waits here instead of respawn-looping). Once netifd reports LAN up,
 # the direct dropbear/dnsmasq are retired so the procd ones own them.
+# Steady state (retired + uptime past bootdiag's 900 s evidence window):
+# evidence, heartbeat and sync stop -- they were an ext4 write + sync and
+# ~10 forks every 20 s for the whole boot, and alive.log grew unbounded.
+# The 20 s self-heal checks (management IP, modem_control respawn) stay.
 exec 9>/tmp/bootdiag-loop.lock
 flock 9 || exit 0
 
 while :; do
+	read _up _ < /proc/uptime; _up=${_up%%.*}
+	steady=0
+	[ -e /tmp/bootdiag-loop.retired ] && [ "$_up" -ge 900 ] && steady=1
 	# Self-heal FIRST, evidence after: run #89's /root/diag held only a
 	# 4.6 KB .tmp dump -- bootdiag hung mid-dump, and because it ran
 	# first in this loop the IP/DHCP/dropbear/modem_control below never
 	# ran at all (Windows bound UsbNcm but got APIPA, watchdog rebooted
 	# to Android). Evidence is backgrounded and time-boxed; bootdiag's
 	# own flock keeps dumps single.
-	( timeout 30 /opt/changxing60/bin/bootdiag >/dev/null 2>&1 ) &
+	[ "$steady" = 1 ] || ( timeout 30 /opt/changxing60/bin/bootdiag >/dev/null 2>&1 ) &
 	if [ -e /sys/class/net/br-lan ] && [ -e /sys/class/net/usb0 ] && \
 	   [ ! -e /sys/class/net/br-lan/brif/usb0 ]; then
 		ip link set br-lan up 2>/dev/null
@@ -47,20 +54,29 @@ while :; do
 	# appeared) with only a half dump at uptime 21 s, so nothing said
 	# how long it lived or what was running. One line per loop + the
 	# vendor log, synced, pins both next time.
-	mkdir -p /root/diag 2>/dev/null
-	{ echo "uptime=$(cut -d. -f1 /proc/uptime) $(date 2>/dev/null)"
-	  ps 2>/dev/null | grep -E 'modem_control|dropbear|dnsmasq|netifd|procd' | grep -v grep
-	} >> /root/diag/alive.log 2>/dev/null
-	[ -f /tmp/changxing60-vendor-early.log ] && \
-		cp /tmp/changxing60-vendor-early.log /root/diag/vendor-early.log 2>/dev/null
-	timeout 5 sync 2>/dev/null
+	if [ "$steady" = 0 ]; then
+		mkdir -p /root/diag 2>/dev/null
+		{ echo "uptime=$_up $(date 2>/dev/null)"
+		  ps 2>/dev/null | grep -E 'modem_control|dropbear|dnsmasq|netifd|procd' | grep -v grep
+		} >> /root/diag/alive.log 2>/dev/null
+		[ -f /tmp/changxing60-vendor-early.log ] && \
+			cp /tmp/changxing60-vendor-early.log /root/diag/vendor-early.log 2>/dev/null
+		timeout 5 sync 2>/dev/null
+	fi
 	# modem_control disables the PMIC watchdog; flock-guarded against
 	# the S11 procd instance (same lock there), respawned here if it dies
 	# and the queue never reaches S11. NOT at S00 though: run #89 never
 	# started it and lived the full ~290 s watchdog; run #90 (self-heal
 	# first) started it immediately and rebooted fast. Gate to 90 s --
 	# hw/vendor modules settled, still far ahead of the watchdog.
-	if [ "$(cut -d. -f1 /proc/uptime)" -ge 90 ] && \
+	# Only spawn when modem_control is actually gone: the flock attempt
+	# every 20 s was two forks to learn what /proc already says.
+	_mc=0
+	for _c in /proc/[0-9]*/comm; do
+		read _n < "$_c" 2>/dev/null || continue
+		[ "$_n" = modem_control ] && { _mc=1; break; }
+	done
+	if [ "$_mc" = 0 ] && [ "$_up" -ge 90 ] && \
 	   { [ -e /dev/modem ] || [ -e /dev/pmsys ]; }; then
 		( flock -n /tmp/changxing60-vendor.lock \
 			/opt/changxing60/bin/android-vendor-start \
