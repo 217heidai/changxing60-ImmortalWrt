@@ -172,17 +172,23 @@ part_update_pending() {
     # Android: init restores slot A unless a default-boot file says
     # linux, and settings.tar only carries the file if the old root had
     # one (a root that lost it boots Android after every shutdown).
-    # Fill linux only when BOTH locations are missing/empty -- an
-    # explicit android choice in either location is preserved.
-    if [ ! -s "$new/etc/changxing60/default-boot" ] && [ ! -s "$new/etc/e5linux/default-boot" ]; then
-        mkdir -p "$new/etc/changxing60" "$new/etc/e5linux" || return 1
-        printf 'linux\n' > "$new/etc/changxing60/default-boot" || return 1
-        printf 'linux\n' > "$new/etc/e5linux/default-boot" || return 1
-        log 'stage=part-update default-boot missing; wrote linux'
-    fi
+    # Normalize to one value in BOTH locations (init ORs them, next-boot
+    # writes both): changxing60 wins when valid, else e5linux when valid,
+    # else linux. Garbage/conflict can never pass verification below yet
+    # boot Android, and an explicit android choice is preserved.
+    db=$(cat "$new/etc/changxing60/default-boot" 2>/dev/null) || db=
+    case $db in linux|android) ;; *)
+        db=$(cat "$new/etc/e5linux/default-boot" 2>/dev/null) || db=
+        case $db in linux|android) ;; *) db=linux ;; esac ;;
+    esac
+    mkdir -p "$new/etc/changxing60" "$new/etc/e5linux" || return 1
+    printf '%s\n' "$db" > "$new/etc/changxing60/default-boot" || return 1
+    printf '%s\n' "$db" > "$new/etc/e5linux/default-boot" || return 1
+    log "stage=part-update default-boot=$db (both locations)"
     # END default-boot-ensure
     [ -x "$new/sbin/init" ] && [ -s "$new/lib/firmware/wcnmodem.bin" ] &&
-        { [ -s "$new/etc/changxing60/default-boot" ] || [ -s "$new/etc/e5linux/default-boot" ]; } &&
+        { dbv=$(cat "$new/etc/changxing60/default-boot" 2>/dev/null) || dbv=; [ "$dbv" = linux ] || [ "$dbv" = android ]; } &&
+        [ "$(cat "$new/etc/e5linux/default-boot" 2>/dev/null)" = "$dbv" ] &&
         [ "$PROFILE" = "$(cat "$new/etc/e5/device-profile")" ] || { part_fail 'restored system verification'; return 1; }
     (cd "$new" && for d in etc lib/firmware opt/e5; do [ ! -d "$d" ] || find "$d" -type f -exec sha256sum '{}' ';'; done) > "$ram/restored.sha256" || {
         part_fail 'restored file manifest'; return 1;

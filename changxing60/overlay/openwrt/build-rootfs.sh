@@ -904,7 +904,7 @@ fi
 [ -d /in/android-gpu-subset ] && cp -a /in/android-gpu-subset/. $R/opt/changxing60/android/
 # Internal-panel display stack: six external modules built by kernel/build-internal-display.sh
 # (sprd-drm, sprd-vpu-pd, pwm-sprd, unisoc-iommu, zte_lcdbl_vsp_vsn, trusty-ipc) that are NOT part
-# of the 109-module boot set, plus the status-page binary. They load at S19 from
+# of the 109-module boot set, plus the status-page binary. They load at S18 from
 # /opt/changxing60/bin/display-modules, not at boot, so a broken panel cannot stop the device booting.
 if [ -d /in/display ]; then
     # Copy exactly the four external modules, by name: copying the
@@ -1063,7 +1063,11 @@ for m in kheaders cifs nfs nfsd nfsv2 nfsv3 nfsv4 sunrpc auth_rpcgss rpcsec_gss_
          sprd_disp_pm_domain_sharkl3 sprd-top-dvfs sprd_pmic_smpl sprd_net_helper pwm_bl \
          i2c-sprd-hw core gpio pinctrl lzo lzo-rle \
          gnss_common_ctl_all gnss_dbg gnss_pmnotify_ctl; do
-    rm -f $M/$m.ko
+    # Gate, not rm -f: a typo/renamed module must fail the build here,
+    # not silently ship. Exact $M/<name>.ko path, so generic names
+    # (core/gpio/pinctrl) can only match their own file.
+    [ -f $M/$m.ko ] || { echo "slim: $m.ko not found in $M (typo or kernel rename?)" >&2; exit 1; }
+    rm $M/$m.ko
 done
 # ALSA UCM/card configs are all PC sound cards (the sprd card has no UCM profile), usb.ids only
 # names devices for lsusb, and bluetooth-start uses btattach alone out of bluez-utils.
@@ -1250,7 +1254,7 @@ if [ -n "$keys" ]; then
     exit 1
 fi
 # Display module hard gate, after the slimming pass: display-modules
-# loads exactly these six at S19 and only logs MISSING per module, so
+# loads exactly these six at S18 and only logs MISSING per module, so
 # an absent /in/display (or a short set, or a slimming entry naming
 # one) shipped a dark panel with every job green. Four come from
 # build-internal-display.sh via /in/display; unisoc-iommu and

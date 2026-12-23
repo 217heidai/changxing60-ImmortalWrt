@@ -10,6 +10,7 @@
 export PATH="${PATH:+$PATH:}/opt/changxing60/busybox-bin"
 set -eu
 CONF=/etc/changxing60/default-boot
+CONF2=/etc/e5linux/default-boot # init ORs both; always write both, never leave a stale opposite
 BC_A=/run/changxing60/misc-bc-slot-a.bin
 BC_B=/run/changxing60/misc-bc-slot-b-trial.bin
 MISC=$(cat /run/changxing60/misc-dev 2>/dev/null || readlink -f /dev/block/by-name/misc)
@@ -59,8 +60,8 @@ slot_state() {
 }
 
 case "${1:-status}" in
-    linux)   write_bc "$BC_B"; mkdir -p /etc/changxing60; echo linux > "$CONF"; echo "default boot: linux (slot b armed)" ;;
-    android) write_bc "$BC_A"; mkdir -p /etc/changxing60; echo android > "$CONF"; echo "next boot: android (slot a)" ;;
+    linux)   write_bc "$BC_B"; mkdir -p /etc/changxing60 /etc/e5linux; echo linux > "$CONF"; echo linux > "$CONF2"; echo "default boot: linux (slot b armed)" ;;
+    android) write_bc "$BC_A"; mkdir -p /etc/changxing60 /etc/e5linux; echo android > "$CONF"; echo android > "$CONF2"; echo "next boot: android (slot a)" ;;
     --rearm)
         # Boot-ok health gate: re-arming slot b declares this boot good, so
         # require the system to have actually stayed up and root to be

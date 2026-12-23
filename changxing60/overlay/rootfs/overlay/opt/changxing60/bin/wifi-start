@@ -28,7 +28,10 @@ for m in pcie-sprd-misc pcie-sprd wcn_bsp sprd_wlan_combo; do
         echo "wifi-start: missing $m.ko" >&2
     fi
 done
-for n in $(seq 1 150); do [ -e /sys/class/net/wlan0 ] && break; sleep 0.2 2>/dev/null || sleep 1; done
+# Deadline-based, not count-based: a sleep without fractional support
+# must not stretch the 30s wait 5x.
+dl=$(( $(cut -d. -f1 /proc/uptime) + 30 ))
+while [ ! -e /sys/class/net/wlan0 ] && [ "$(cut -d. -f1 /proc/uptime)" -lt "$dl" ]; do sleep 0.2 2>/dev/null || sleep 1; done
 # wcn_bsp turns the Marlin3 firmware (ARM) log on at boot; every firmware log packet is printed to the kernel log
 [ -w /proc/mdbg/at_cmd ] && printf 'at+armlog=0\r' > /proc/mdbg/at_cmd 2>/dev/null || true
 ls /sys/class/net

@@ -479,34 +479,24 @@ check_default_boot() {
     # log() is init's; stub it for the extracted block.
     printf 'log() { :; }\n' > "$tmp/run.sh"
     cat "$tmp/block.sh" >> "$tmp/run.sh"
-    # Case 1: both missing -> linux in both.
-    mkdir -p "$tmp/c1"
-    out=$(new="$tmp/c1" sh -eu "$tmp/run.sh" 2>&1)
-    if [ "$(cat "$tmp/c1/etc/changxing60/default-boot" 2>/dev/null)" = linux ] &&
-       [ "$(cat "$tmp/c1/etc/e5linux/default-boot" 2>/dev/null)" = linux ]; then
-        pass=$((pass + 1))
-    else
-        fail=$((fail + 1)); echo "FAIL default-boot (missing not filled with linux: $out)"
-    fi
-    # Case 2: explicit android in one location -> preserved, other untouched.
-    mkdir -p "$tmp/c2/etc/changxing60"
-    printf 'android\n' > "$tmp/c2/etc/changxing60/default-boot"
-    out=$(new="$tmp/c2" sh -eu "$tmp/run.sh" 2>&1)
-    if [ "$(cat "$tmp/c2/etc/changxing60/default-boot")" = android ] &&
-       [ ! -e "$tmp/c2/etc/e5linux/default-boot" ]; then
-        pass=$((pass + 1))
-    else
-        fail=$((fail + 1)); echo "FAIL default-boot (explicit android overwritten: $out)"
-    fi
-    # Case 3: existing linux in one location -> preserved.
-    mkdir -p "$tmp/c3/etc/e5linux"
-    printf 'linux\n' > "$tmp/c3/etc/e5linux/default-boot"
-    out=$(new="$tmp/c3" sh -eu "$tmp/run.sh" 2>&1)
-    if [ "$(cat "$tmp/c3/etc/e5linux/default-boot")" = linux ]; then
-        pass=$((pass + 1))
-    else
-        fail=$((fail + 1)); echo "FAIL default-boot (existing linux lost: $out)"
-    fi
+    # Cases: missing/garbage -> linux both; explicit android (either
+    # location) -> android both; conflict -> changxing60 wins, both synced.
+    # Init ORs the two files, so any disagreement is a bug.
+    for spec in "c1|||linux" "c2|android||android" "c3||linux|linux" \
+                "c4|garbage||linux" "c5|android|linux|android" "c6||android|android" \
+                "c7|linux |android|android"; do
+        c=${spec%%|*}; rest=${spec#*|}; a=${rest%%|*}; rest=${rest#*|}; b=${rest%%|*}; want=${rest#*|}
+        mkdir -p "$tmp/$c/etc/changxing60" "$tmp/$c/etc/e5linux"
+        [ -n "$a" ] && printf '%s\n' "$a" > "$tmp/$c/etc/changxing60/default-boot"
+        [ -n "$b" ] && printf '%s\n' "$b" > "$tmp/$c/etc/e5linux/default-boot"
+        out=$(new="$tmp/$c" sh -eu "$tmp/run.sh" 2>&1)
+        if [ "$(cat "$tmp/$c/etc/changxing60/default-boot" 2>/dev/null)" = "$want" ] &&
+           [ "$(cat "$tmp/$c/etc/e5linux/default-boot" 2>/dev/null)" = "$want" ]; then
+            pass=$((pass + 1))
+        else
+            fail=$((fail + 1)); echo "FAIL default-boot ($spec: $out)"
+        fi
+    done
     rm -rf "$tmp"
 }
 
