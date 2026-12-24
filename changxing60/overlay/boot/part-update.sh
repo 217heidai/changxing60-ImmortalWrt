@@ -17,41 +17,7 @@ part_status_stage() {
         'FAILED stage='[1-5]*) printf '%s' "$cur" | cut -c14 ;;
     esac
 }
-# Bounded wait for the painter's log to reach its verdict before a copy
-# snapshots it: a copy taken during the 30 s DRM retry or the FAILED
-# hold predates the very lines that say why the panel was blind.
-# $1=verdict: return once a present/blind verdict is logged or the
-# painter exits. $1=exit: wait for the painter to exit (FAILED hold).
-# Either way at most 35 s, and only while the painter is actually alive.
-part_screen_settle() {
-    [ -s /run/part-screen.log ] || return 0
-    local pid i=0
-    pid=$(cat /run/part-screen.pid 2>/dev/null)
-    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
-    while [ "$i" -lt 35 ]; do
-        kill -0 "$pid" 2>/dev/null || return 0
-        if [ "$1" = verdict ] &&
-           grep -q 'presenting via\|present SETCRTC failed\|update continues blind\|FAILED shown' /run/part-screen.log 2>/dev/null; then
-            return 0
-        fi
-        sleep 1
-        i=$((i + 1))
-    done
-    log "stage=part-update part-screen settle timed out mode=$1"
-}
 # Sourced by init: replace only the verified, unmounted internal or TF root.
-# Wrapper: on any failure, best-effort copy of the painter log onto the
-# root filesystem (old root before the write, new root after it) at
-# root/part-screen.log, the same place the success path puts it. The
-# failure path used to leave it only in /run and the boot_b persist
-# window, both gone after the power cycle the parked failure forces --
-# a blind failed update had no painter evidence at all. Mounting the
-# old root rw here can replay its journal; that is accepted for
-# diagnostics only once the root was verified and not yet overwritten
-# (it still boots the old system, which then holds the log) -- an
-# unverified or half-written root is never rw-mounted for a log copy.
-# If the mount or copy fails, fall
-# back to persist() when init defined it. Never masks the failure code.
 part_update_pending() {
     local st
     part_update_run
@@ -74,61 +40,6 @@ part_update_pending() {
         touch /run/stay
         command -v part_stop >/dev/null 2>&1 && part_stop
         log "stage=part-update FAILED verdict written by wrapper rc=$rc"
-    fi
-    if [ -s /run/part-screen.log ]; then
-        # Let the painter finish its FAILED hold / DRM retry first
-        # (bounded 35 s) so the copy and persist carry its verdict,
-        # not a snapshot from before it. A 5/5 status keeps the
-        # painter running by design: verdict-wait only there.
-        if grep -q '^FAILED' /run/part-status 2>/dev/null; then
-            part_screen_settle exit
-        else
-            part_screen_settle verdict
-        fi
-        saved=
-        if grep -q ' /part-update-new ' /proc/mounts 2>/dev/null; then
-            mkdir -p /part-update-new/root 2>/dev/null &&
-                cp /run/part-screen.log /part-update-new/root/part-screen.log 2>/dev/null &&
-                sync && saved=1
-        fi
-        if [ -z "$saved" ] && [ -n "${PART_UPDATE_VERIFIED:-}" ] && [ -z "${PART_UPDATE_WRITTEN:-}" ] &&
-           grep -q ' /part-update-old ' /proc/mounts 2>/dev/null; then
-            # A failure path left the old root mounted read-only there.
-            # Same gate as the fresh mount below: remounting rw replays
-            # the journal, and a path that failed before verification
-            # (e.g. the disk lookup) can leave an unverified -- possibly
-            # wrong-device -- root mounted here. Unverified or already
-            # overwritten roots get persist() only, never a rw remount
-            # for a log copy.
-            mount -o remount,rw /part-update-old 2>/dev/null &&
-                mkdir -p /part-update-old/root 2>/dev/null &&
-                cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
-                sync && saved=1
-        fi
-        # Fresh rw mount only of a root that was verified AND not
-        # yet overwritten: verification failure means this may not
-        # even be the target device, and after the write starts the
-        # fs may be half-written or known-corrupt -- rw-mounting
-        # either for a log copy risks journal replay damage in
-        # initramfs with no rescue. Those cases persist only.
-        if [ -z "$saved" ] && [ -n "${PART_UPDATE_VERIFIED:-}" ] && [ -z "${PART_UPDATE_WRITTEN:-}" ]; then
-            dev=$(cat /run/part-update-pending 2>/dev/null)
-            if [ -n "$dev" ] && [ -b "$dev" ] &&
-               ! grep -q "^$dev " /proc/mounts 2>/dev/null &&
-               mkdir -p /part-update-old 2>/dev/null &&
-               mount -t ext4 "$dev" /part-update-old 2>/dev/null; then
-                mkdir -p /part-update-old/root 2>/dev/null &&
-                    cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
-                    sync && saved=1
-                umount /part-update-old 2>/dev/null || true
-            fi
-        fi
-        # Persist regardless: the root copy may predate the
-        # painter's final verdict (30 s DRM retry / FAILED hold).
-        if command -v persist >/dev/null 2>&1; then
-            persist || true
-        fi
-        log "stage=part-update part-screen.log saved=${saved:-persist-only} rc=$rc"
     fi
     return "$rc"
 }
@@ -154,8 +65,7 @@ part_update_run() {
     # Animated panel page (best-effort): without it the bootloader logo
     # sits there for minutes and the update looks hung.
     if [ -x /bin/part-screen.sh ]; then
-        /bin/part-screen.sh >/run/part-screen.log 2>&1 &
-        echo $! > /run/part-screen.pid
+        /bin/part-screen.sh >/dev/null 2>&1 &
     fi
     echo '1/5 checking offline update' > /run/part-status
     node=${dev##*/}; disk=$(e5_storage_root_disk "$node") || return 1
@@ -185,7 +95,6 @@ part_update_run() {
        [ ! -f "$mp/etc/e5/$KIND-root" ] || [ "$RAW_BYTES" -le 0 ] || [ "$RAW_BYTES" -gt "$ROOT_BYTES" ]; then
         umount "$mp"; part_fail 'update device/geometry verification'; return 1
     fi
-    PART_UPDATE_VERIFIED=1
     # Copy EVERY payload off the old root before unmounting/overwriting it.
     if [ "$NV_POLICY" = original ]; then
         actual=$(du -k "$mp/.e5-update/"* 2>/dev/null | awk '{s+=$1} END {print s}')
@@ -244,7 +153,6 @@ part_update_run() {
     # partition's sector counter in the shared heartbeat in that case.
     printf '%s %s\n' "$node" "$(awk '{print $7}' "/sys/class/block/$node/stat" 2>/dev/null)" > /run/part-disk
     gzip -dc openwrt.ext4.gz > image.pipe & producer=$!
-    PART_UPDATE_WRITTEN=1
     dd if=image.pipe of="$dev" bs=1048576 conv=fsync 2>/run/part-dd.err & writer=$!
     echo "$writer $RAW_BYTES" > /run/part-worker
     wait "$writer"; rc1=$?
@@ -330,17 +238,6 @@ part_update_run() {
     (cd "$new" && for d in etc lib/firmware opt/e5; do [ ! -d "$d" ] || find "$d" -type f -exec sha256sum '{}' ';'; done) > "$ram/restored.sha256" || {
         part_fail 'restored file manifest'; return 1;
     }
-    # Painter evidence into the new root: /run dies at reboot and the
-    # persist window is overwritten every 15 s by the next boot, so a
-    # blind update left no part-screen log to diagnose (2026-12-23).
-    # Snapshot as late as the mount allows (the painter may still be in
-    # its 30 s DRM retry at 4/5; copying then would miss the outcome),
-    # after the manifest so /root is not part of the readback check.
-    # Best-effort: never fail the update over diagnostics. Settle first
-    # (bounded 35 s, usually instant once a present verdict is logged)
-    # so the snapshot does not predate the painter's verdict.
-    part_screen_settle verdict
-    mkdir -p "$new/root" && cp /run/part-screen.log "$new/root/part-screen.log" 2>/dev/null || true
     sync
     umount "$new" || { part_fail 'new root unmount'; return 1; }
     blockdev --flushbufs "$dev" || { part_fail 'root flush'; return 1; }

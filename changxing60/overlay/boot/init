@@ -57,8 +57,6 @@ persist() {
         tail -c 400000 /run/logcat.txt 2>&1
         echo "--- modem_control"
         cat /run/modem_control.log 2>&1 | tail -c 200000
-        echo "--- part-screen"
-        tail -c 65536 /run/part-screen.log 2>&1
         echo "--- deferred"
         cat /sys/kernel/debug/devices_deferred 2>&1
         echo "--- dmesg"
