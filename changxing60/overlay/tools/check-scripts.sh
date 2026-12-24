@@ -508,7 +508,7 @@ check_default_boot() {
 check_part_screen() {
     local c=$ROOT/boot/part-screen.c upd=$ROOT/boot/part-update.sh
     if grep -q 'DRM not ready, retrying up to 30s' "$c" 2>/dev/null &&
-       grep -q 'i >= 30' "$c"; then
+       grep -q 'setup_deadline = mono_ms() + 30000' "$c"; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1)); echo "FAIL part-screen (painter 30s DRM retry missing)"

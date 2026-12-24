@@ -7,12 +7,20 @@
 # before netifd, which is why the split is here rather than a reordering of changxing60-hw.
 #
 # By the time this runs the AP is normally up -- hostapd ENABLED on the MAC changxing60-hw wrote to uci.
-# This catches the two ways it can still be beaconing nothing:
+# This catches the ways it can still be beaconing nothing:
 #   - hostapd never came up (no ubus object, or a state other than ENABLED)
 #   - it came up with the chip's all-zero BSSID, which OpenWrt derives from the phy address; a zero
 #     BSSID leaves hostapd "ENABLED" in ubus while nothing goes out on air
 [ -e /sys/class/net/wlan0 ] || exit 0        # chip did not init at all; a restart will not help
 [ -e /sys/class/ieee80211/phy0 ] || exit 0
+# The panel closed the network (changxing60-net-toggle): the AP is off on
+# purpose, whatever UCI says. Never repair it back up.
+NET_CLOSED=${CHANGXING60_NET_CLOSED_FLAG:-/run/changxing60-net-closed}
+[ -e "$NET_CLOSED" ] && exit 0
+WIFI_TIMEOUT=${CHANGXING60_WIFI_TIMEOUT:-30}
+case $WIFI_TIMEOUT in ''|*[!0-9]*) WIFI_TIMEOUT=30 ;; esac
+WIFI_FIX_WAIT=${CHANGXING60_WIFI_FIX_WAIT:-6}
+case $WIFI_FIX_WAIT in ''|*[!0-9]*) WIFI_FIX_WAIT=6 ;; esac
 # Wifi the user turned off in uci (disabled='1' on the radio, or on every AP iface) is not
 # beaconing on purpose: restarting it here would undo their choice at every boot. One disabled
 # iface among others is not that. Same test as hotspot-watch's wifi_disabled().
@@ -37,6 +45,38 @@ wifi_disabled() {
 		}' 
 }
 wifi_disabled && exit 0
+# AP really beaconing: hostapd ENABLED with a nonzero BSSID. Sets bssid
+# (empty when hostapd has no status) for the log line. Bounded ubus: a
+# wedged netifd must not hang the boot's one repair pass.
+ap_healthy() {
+	if command -v timeout >/dev/null 2>&1; then
+		st=$(timeout 5 ubus call hostapd.wlan0 get_status 2>/dev/null)
+	else
+		st=$(ubus call hostapd.wlan0 get_status 2>/dev/null)
+	fi
+	bssid=$(printf '%s' "$st" | sed -n 's/.*"bssid": "\([^"]*\)".*/\1/p')
+	case $st in
+	*'"status": "ENABLED"'*) ;;
+	*) return 1 ;;
+	esac
+	case $bssid in
+	''|00:00:00:00:00:00) return 1 ;;
+	esac
+	return 0
+}
+# Bounded wifi down/up, same reasoning as hotspot-watch's wifi_cmd: the
+# rc is advisory, ap_healthy() afterwards is the verdict.
+wifi_cmd() {
+	rc=0
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$WIFI_TIMEOUT" wifi "$1" 9<&- || rc=$?
+	else
+		wifi "$1" 9<&- || rc=$?
+	fi
+	[ "$rc" -eq 0 ] ||
+		logger -t changxing60-post "wifi: wifi $1 rc=$rc (judging by AP state)"
+	return 0
+}
 # Same repair, same lock. hotspot-watch can also be firing `wifi down; wifi up` (its own first pass
 # comes after a 50 s grace, but a slow boot puts this past it -- a timed grace is a guess, a lock is
 # not, and a second concurrent down/up on top of the first is exactly the stacked-restart pattern
@@ -44,29 +84,54 @@ wifi_disabled && exit 0
 # leaves the radio to the holder: both repair the same failure the same way. An flock on the file
 # (fd 9): a holder that dies releases it, where the old mkdir lock needed its pid second-guessed.
 WIFI_LOCK=/var/run/changxing60-wifi.lock
-bssid=$(ubus call hostapd.wlan0 get_status 2>/dev/null | sed -n 's/.*"bssid": "\([^"]*\)".*/\1/p')
-case "$bssid" in
-    ""|00:00:00:00:00:00)
+if ! ap_healthy; then
         # A directory here is the pre-flock lock left by an older version: a live owner still
-        # wins, a dead one is cleared so the flock file can take its place.
+        # wins, a dead one is renamed aside atomically (never rm -rf in place, which races a
+        # peer clearing the same stale dir) so the flock file can take its place.
         if [ -d "$WIFI_LOCK" ]; then
             p=$(cat "$WIFI_LOCK/pid" 2>/dev/null) || p=
+            if [ -z "$p" ]; then
+                # The old code wrote the pid just after mkdir; one
+                # re-read before treating the dir as abandoned.
+                sleep 1
+                p=$(cat "$WIFI_LOCK/pid" 2>/dev/null) || p=
+            fi
             if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
                 logger -t changxing60-post "wifi: AP not beaconing but a repair already runs (pid $p); leaving it to them"
                 exit 0
             fi
-            rm -rf "$WIFI_LOCK"
+            trash=$WIFI_LOCK.trash.$$
+            rm -rf "$trash"
+            if mv "$WIFI_LOCK" "$trash" 2>/dev/null; then
+                rm -rf "$trash"
+            elif [ -d "$WIFI_LOCK" ]; then
+                logger -t changxing60-post "wifi: legacy wifi lock dir cannot be cleared; leaving it"
+                exit 0
+            fi
         fi
         ( exec 9>>"$WIFI_LOCK" ) 2>/dev/null || exit 0
         exec 9>>"$WIFI_LOCK"
         flock -n 9 || exit 0
         echo $$ > "$WIFI_LOCK"
-        # Re-check under the lock, as hotspot-watch does: the check at the
+        # Re-check under the lock, as hotspot-watch does: the checks at the
         # top ran before it, and a net-toggle close in between turned the
         # AP off on purpose.
+        [ -e "$NET_CLOSED" ] && exit 0
         wifi_disabled && exit 0
         logger -t changxing60-post "wifi: AP not beaconing (bssid=${bssid:-missing}), restarting"
-        wifi down
-        wifi up
-        ;;
-esac
+        wifi_cmd down
+        wifi_cmd up
+        # Judge by state, not by the wifi script's rc: give hostapd a
+        # bounded moment to come back ENABLED with a real BSSID, and
+        # say plainly if it did not (hotspot-watch keeps trying).
+        i=0
+        while ! ap_healthy && [ "$i" -lt "$WIFI_FIX_WAIT" ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if ap_healthy; then
+            logger -t changxing60-post "wifi: AP beaconing again (bssid $bssid)"
+        else
+            logger -t changxing60-post "wifi: AP still not beaconing after restart (bssid ${bssid:-missing}); hotspot-watch will retry"
+        fi
+fi

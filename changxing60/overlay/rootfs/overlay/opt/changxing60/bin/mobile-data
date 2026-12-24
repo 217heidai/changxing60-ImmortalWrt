@@ -151,6 +151,14 @@ up() {
         echo "network switched off by user (down marker present)" >&2
         exit 3
     fi
+    # Re-check at the last moment: a switch-off intercept that landed
+    # after the check above wrote a user marker this rm must not erase
+    # (the generation-tagged off-helper would still ifdown wan, but
+    # watch would then see no marker and redial against the user).
+    if user_down && [ "${CX60_FORCE_UP:-}" != 1 ]; then
+        echo "network switched off by user (down marker present)" >&2
+        exit 3
+    fi
     rm -f /run/changxing60-mobile-data-down
     # some tty flags are not supported by the modem tty; only while this script owns it (see own_tty)
     if own_tty; then stty -F "$DEV" raw -echo 2>/dev/null || true; fi
@@ -247,7 +255,11 @@ NFT
 }
 
 down() {
-    touch /run/changxing60-mobile-data-down   # tells watch not to reconnect
+    # Tells watch not to reconnect -- but never overwrite a user marker:
+    # touch truncates, and the empty teardown marker would erase the
+    # user-off choice the at intercept recorded (its helper rewrites it,
+    # but only if it is still the current generation).
+    [ -e /run/changxing60-mobile-data-down ] || touch /run/changxing60-mobile-data-down
     [ -w /sys/class/leds/sc27xx:blue/brightness ] && echo 0 > /sys/class/leds/sc27xx:blue/brightness
     nft delete table ip changxing60_nat 2>/dev/null || true
     ip route del default dev "$IFACE" 2>/dev/null || true

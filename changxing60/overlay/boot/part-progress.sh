@@ -3,10 +3,16 @@
 # loader -- the ramdisk has no /usr/sbin/resize2fs, so the bare path failed every
 # menu-6 update at 3/5 and the root stayed at the 2 GiB image size. Upstream
 # re-sync must carry it or the fix is lost.
+# Local divergence 2026-12-23: part_progress_start records /run/part-start
+# (uptime) for the painter's elapsed clock, and part_fail carries the stage
+# in the FAILED line; upstream re-sync must carry both or they are lost.
 # Shared installation progress. No fabricated percentage for filesystem work.
 part_seconds() { cut -d. -f1 /proc/uptime; }
 part_progress_start() {
     part_start=$(part_seconds)
+    # Painter's elapsed base (same /proc/uptime clock); the heartbeat
+    # never rewrites part-status, so "| elapsed" never reached it.
+    echo "$part_start" > /run/part-start
     touch /run/part-install.running
     echo 'Preparing installation' > /run/part-status
     (
@@ -58,7 +64,17 @@ part_stop() {
     return 0
 }
 part_fail() {
-    echo "FAILED: $* (logs retained; do not retry blindly)" > /run/part-status
+    # Carry the stage in the verdict: the painter must not guess it from
+    # the last status it happened to read (torn/empty reads at the
+    # failure moment marked the wrong stage). Keep an earlier FAILED
+    # line's stage when init re-fails over an already-parked update.
+    local cur st=
+    cur=$(cat /run/part-status 2>/dev/null)
+    case "$cur" in
+        [1-5]/5*) st=${cur%%/*} ;;
+        'FAILED stage='[1-5]*) st=$(printf '%s' "$cur" | cut -c14) ;;
+    esac
+    echo "FAILED${st:+ stage=$st/5}: $* (logs retained; do not retry blindly)" > /run/part-status
     log "stage=part-install FAILED: $*"
     touch /run/stay
     part_stop

@@ -5,8 +5,9 @@
  * part-screen.sh insmods the display modules (only on the update path) and
  * execs this: raw DRM dumb buffer like changxing60-screen, redrawn twice a
  * second. It only reads /run/part-status (written by part-update.sh as
- * "N/5 ..." stage lines, "FAILED: ..." on failure; part-progress.sh's
- * heartbeat may append "| elapsed Ns"); any failure exits quietly and the
+ * "N/5 ..." stage lines, "FAILED stage=N/5: ..." on failure) and
+ * /run/part-start (uptime at update start, for the elapsed clock);
+ * any failure exits quietly and the
  * update proceeds blind exactly as before. On success the update reboots
  * under it. On failure the FAILED frame is held ~30 s so it is seen, then
  * the painter exits and releases DRM master instead of covering the panel
@@ -54,12 +55,31 @@ static int fb_w, fb_h, fb_pitch;
  * ever reached the panel -- #118/#120/#122 menu-6 updates showed a
  * changed background / black screen and no Updating page, while the
  * log proved SETCRTC itself succeeded (480x854 on card0). */
-static int drm_fd = -1, scan_buf, flip_mode = 1, present_logged;
-static u32 *fb_buf[2], fb_id_buf[2];
+static int drm_fd = -1, scan_buf, flip_mode = 1, nbuf = 2;
+static u32 *fb_buf[2], fb_id_buf[2], fb_handle_buf[2];
+static size_t fb_size_buf[2];
+static int fb_pitch_buf[2];
 static u32 crtc_saved, con_saved;
 static struct drm_mode_modeinfo mode_saved;
 static int dump_mode;
 static int disp10;		/* displayed percent x10, only ever rises */
+
+/* All painter deadlines run on CLOCK_MONOTONIC: the wall clock can step
+ * (NTP/RTC fixup in the ramdisk) and must not fire or defer the 1800 s
+ * verdict cap or the FAILED hold. */
+static long mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Draw target follows the buffer: pitch is per-buffer, not assumed equal. */
+static void set_fb(int i)
+{
+	fb = fb_buf[i];
+	fb_pitch = fb_pitch_buf[i];
+}
 
 static void fill_rect(int x, int y, int w, int h, u32 color)
 {
@@ -421,9 +441,80 @@ static void render(int stage, int failed, int failed_step, long elapsed,
 	}
 }
 
+/* Setup failure evidence: the retry loop below runs for 30 s, so log a
+ * step+errno only when it changes -- the log must distinguish "no sprd
+ * card", "no connected connector", "buffer alloc" and "SETCRTC" as the
+ * blind cause without 30 copies of the same line. */
+static const char *setup_fail_step;
+static int setup_fail_errno;
+static void setup_fail(const char *step, int e)
+{
+	if (setup_fail_step && !strcmp(setup_fail_step, step) &&
+	    setup_fail_errno == e)
+		return;
+	setup_fail_step = step;
+	setup_fail_errno = e;
+	fprintf(stderr, "part-screen: setup %s failed (%s)\n",
+		step, e ? strerror(e) : "no device");
+}
+
+/* Release a partially built buffer (mapping, fb, dumb handle). */
+static void drop_buf(int fd, int i)
+{
+	if (fb_buf[i]) { munmap(fb_buf[i], fb_size_buf[i]); fb_buf[i] = NULL; }
+	if (fb_id_buf[i]) {
+		u32 id = fb_id_buf[i];
+		ioctl(fd, DRM_IOCTL_MODE_RMFB, &id);
+		fb_id_buf[i] = 0;
+	}
+	if (fb_handle_buf[i]) {
+		struct drm_mode_create_dumb cd;
+		memset(&cd, 0, sizeof cd);
+		cd.handle = fb_handle_buf[i];
+		ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &cd);
+		fb_handle_buf[i] = 0;
+	}
+	fb_size_buf[i] = 0;
+}
+
+/* Build dumb buffer i. Returns 0 or -errno; partial state is dropped. */
+static int make_buf(int fd, int i)
+{
+	struct drm_mode_create_dumb cd;
+	memset(&cd, 0, sizeof cd);
+	cd.width = fb_w; cd.height = fb_h; cd.bpp = 32;
+	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) return -errno;
+	fb_handle_buf[i] = cd.handle;
+	fb_pitch_buf[i] = cd.pitch;
+	fb_size_buf[i] = cd.size;
+	struct drm_mode_fb_cmd fc;
+	memset(&fc, 0, sizeof fc);
+	fc.width = fb_w; fc.height = fb_h; fc.pitch = cd.pitch;
+	fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fc) < 0) {
+		int e = errno; drop_buf(fd, i); return -e;
+	}
+	fb_id_buf[i] = fc.fb_id;
+	struct drm_mode_map_dumb md;
+	memset(&md, 0, sizeof md);
+	md.handle = cd.handle;
+	if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) {
+		int e = errno; drop_buf(fd, i); return -e;
+	}
+	void *m = mmap(NULL, cd.size, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, fd, md.offset);
+	if (m == MAP_FAILED) {
+		int e = errno; drop_buf(fd, i); return -e;
+	}
+	fb_buf[i] = m;
+	for (size_t k = 0; k < cd.size / 4; k++) fb_buf[i][k] = BG;
+	return 0;
+}
+
 /* Find the sprd card (card0 may be the GPU), set its preferred mode. */
 static int drm_setup(void)
 {
+	int saw_sprd = 0;
 	for (int n = 0; n < 4; n++) {
 		char path[32], link[256], syspath[64];
 		snprintf(path, sizeof path, "/dev/dri/card%d", n);
@@ -432,13 +523,16 @@ static int drm_setup(void)
 		if (k < 0) continue;
 		link[k] = 0;
 		if (!strstr(link, "sprd")) continue;
+		saw_sprd = 1;
 		int fd = open(path, O_RDWR);
-		if (fd < 0) continue;
+		if (fd < 0) { setup_fail("open sprd card", errno); continue; }
 
 		struct drm_mode_card_res res;
 		u32 connectors[16], crtcs[16], encoders[16];
 		memset(&res, 0, sizeof res);
-		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) { close(fd); continue; }
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+			setup_fail("getresources", errno); close(fd); continue;
+		}
 		int ncon = res.count_connectors < 16 ? (int)res.count_connectors : 16;
 		int ncrtc = res.count_crtcs < 16 ? (int)res.count_crtcs : 16;
 		int nenc = res.count_encoders < 16 ? (int)res.count_encoders : 16;
@@ -449,7 +543,11 @@ static int drm_setup(void)
 		res.count_crtcs = ncrtc;
 		res.count_encoders = nenc;
 		res.count_fbs = 0;
-		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || !ncrtc || !ncon) {
+		if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+			setup_fail("getresources", errno); close(fd); continue;
+		}
+		if (!ncrtc || !ncon) {
+			setup_fail("getresources: no crtc/connector", 0);
 			close(fd); continue;
 		}
 
@@ -478,47 +576,38 @@ static int drm_setup(void)
 				if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &e) == 0 && e.crtc_id)
 					crtc_id = e.crtc_id;
 			}
-			if (!crtc_id) crtc_id = crtcs[0];
+			/* The encoder's CRTC must be one the card reported;
+			 * a stale/foreign id would flip and modeset blind. */
+			int crtc_ok = 0;
+			for (int j = 0; j < ncrtc; j++)
+				if (crtcs[j] == crtc_id) crtc_ok = 1;
+			if (!crtc_ok) crtc_id = crtcs[0];
 			con_id = c.connector_id;
 			mode = modes[0];
 		}
-		if (!con_id) { close(fd); continue; }
+		if (!con_id) {
+			setup_fail("no connected connector", 0);
+			close(fd); continue;
+		}
 
 		fb_w = mode.hdisplay;
 		fb_h = mode.vdisplay;
-		size_t fb_size = 0;
-		int ok = 1;
-		for (int i = 0; i < 2 && ok; i++) {
-			struct drm_mode_create_dumb cd;
-			memset(&cd, 0, sizeof cd);
-			cd.width = fb_w; cd.height = fb_h; cd.bpp = 32;
-			if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0) { ok = 0; break; }
-			fb_pitch = cd.pitch;
-			fb_size = cd.size;
-			struct drm_mode_fb_cmd fc;
-			memset(&fc, 0, sizeof fc);
-			fc.width = fb_w; fc.height = fb_h; fc.pitch = fb_pitch;
-			fc.bpp = 32; fc.depth = 24; fc.handle = cd.handle;
-			if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fc) < 0) { ok = 0; break; }
-			fb_id_buf[i] = fc.fb_id;
-			struct drm_mode_map_dumb md;
-			memset(&md, 0, sizeof md);
-			md.handle = cd.handle;
-			if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0) { ok = 0; break; }
-			void *m = mmap(NULL, cd.size, PROT_READ | PROT_WRITE,
-				       MAP_SHARED, fd, md.offset);
-			if (m == MAP_FAILED) { ok = 0; break; }
-			fb_buf[i] = m;
-			for (size_t k = 0; k < cd.size / 4; k++) fb_buf[i][k] = BG;
+		int rc = make_buf(fd, 0);
+		if (rc < 0) {
+			setup_fail("create buffer 0", -rc);
+			close(fd); continue;
 		}
-		if (!ok) {
-			/* Retry loop: closing fd frees the dumb buffers but
-			 * not these mappings, and leaked framebuffers are
-			 * real RAM in the update ramdisk. */
-			for (int i = 0; i < 2; i++)
-				if (fb_buf[i]) { munmap(fb_buf[i], fb_size); fb_buf[i] = NULL; }
-			close(fd);
-			continue;
+		/* Second buffer is an optimisation, not a requirement: if it
+		 * fails (RAM pressure mid-update is real) present the single
+		 * scanned buffer via SETCRTC instead of going blind. */
+		nbuf = 2;
+		flip_mode = 1;
+		rc = make_buf(fd, 1);
+		if (rc < 0) {
+			fprintf(stderr, "part-screen: second buffer failed (%s), single-buffer SETCRTC present\n",
+				strerror(-rc));
+			nbuf = 1;
+			flip_mode = 0;
 		}
 
 		struct drm_mode_crtc cr;
@@ -530,8 +619,9 @@ static int drm_setup(void)
 		cr.mode = mode;
 		cr.mode_valid = 1;
 		if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &cr) < 0) {
-			for (int i = 0; i < 2; i++)
-				{ munmap(fb_buf[i], fb_size); fb_buf[i] = NULL; }
+			setup_fail("initial SETCRTC", errno);
+			drop_buf(fd, 0);
+			drop_buf(fd, 1);
 			close(fd);
 			continue;
 		}
@@ -540,103 +630,342 @@ static int drm_setup(void)
 		con_saved = con_id;
 		mode_saved = mode;
 		scan_buf = 0;
-		fb = fb_buf[1];	/* draw off-screen, present() flips it in */
-		fprintf(stderr, "part-screen: %dx%d on card%d\n", fb_w, fb_h, n);
+		set_fb(nbuf == 2 ? 1 : 0); /* draw off-screen, present() flips it in */
+		fprintf(stderr, "part-screen: %dx%d on card%d (%d buffer%s)\n",
+			fb_w, fb_h, n, nbuf, nbuf == 2 ? "s" : "");
 		return 0;	/* fd stays open: closing it frees the fb */
 	}
+	if (!saw_sprd)
+		setup_fail("no sprd DRM card", 0);
 	return -1;
 }
 
-/* Present the finished frame (in fb_buf[scan_buf ^ 1]). Page flip is
- * the path changxing60-screen uses on this panel; if the flip ioctl
- * fails or never completes, re-issue SETCRTC on the drawn buffer --
- * a modeset is the one transfer already proven to reach the panel
- * (the BG fill showed on #118-#122). Log the path once so the next
- * update's part-screen.log says which one carried the page. */
-static void present(void)
+/* ---------- backlight ----------
+ * The panel device must be identified, not just any backlight node:
+ * button/keyboard backlights also live in /sys/class/backlight, and
+ * writing max to one of those while the panel stays dark used to count
+ * as success and stop all retries. Pick the best-scoring candidate
+ * (panel-like name, raw/platform type, max > 0), save its original
+ * brightness, verify the write by readback, and restore/dim it when
+ * the painter exits on FAILED/timeout instead of leaving full blast. */
+static char bl_path[256];	/* .../brightness of the chosen device */
+static int bl_max_val, bl_orig = -1, bl_done, bl_fail_logged;
+static int bl_reapply_failed;
+
+static int read_int_file(const char *path, int *out)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) return -errno;
+	char buf[32];
+	char *got = fgets(buf, sizeof buf, f);
+	int e = errno;
+	fclose(f);
+	if (!got) return e ? -e : -EIO;
+	char *endp;
+	long v = strtol(buf, &endp, 10);
+	if (endp == buf) return -EINVAL;
+	*out = (int)v;
+	return 0;
+}
+
+static int write_int_file(const char *path, int v)
+{
+	int fd = open(path, O_WRONLY);
+	if (fd < 0) return -errno;
+	char buf[32];
+	int len = snprintf(buf, sizeof buf, "%d\n", v);
+	ssize_t w = write(fd, buf, len);
+	int e = errno;
+	if (close(fd) < 0 && w == len) { w = -1; e = errno; }
+	if (w != len) return e ? -e : -EIO;
+	return 0;
+}
+
+static int bl_pick(void)
+{
+	DIR *d = opendir("/sys/class/backlight");
+	if (!d) return -errno;
+	struct dirent *e;
+	int best_score = -1, best_max = 0, best_orig = -1;
+	char best_path[256] = "";
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		if (strstr(e->d_name, "button") || strstr(e->d_name, "kbd") ||
+		    strstr(e->d_name, "keyboard"))
+			continue;	/* not the panel */
+		char p[256];
+		int maxv, orig;
+		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/max_brightness",
+			 e->d_name);
+		if (read_int_file(p, &maxv) < 0 || maxv <= 0) continue;
+		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/brightness",
+			 e->d_name);
+		if (access(p, W_OK) != 0) continue;
+		if (read_int_file(p, &orig) < 0) orig = -1;
+		int score = 0;
+		if (strstr(e->d_name, "lcd") || strstr(e->d_name, "panel") ||
+		    strstr(e->d_name, "sprd") || strstr(e->d_name, "display"))
+			score += 2;
+		char type[32] = "";
+		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/type", e->d_name);
+		FILE *f = fopen(p, "r");
+		if (f) {
+			if (fgets(type, sizeof type, f))
+				type[strcspn(type, "\n")] = 0;
+			fclose(f);
+		}
+		if (!strcmp(type, "raw") || !strcmp(type, "platform")) score += 1;
+		if (score > best_score) {
+			best_score = score;
+			best_max = maxv;
+			best_orig = orig;
+			snprintf(best_path, sizeof best_path,
+				 "/sys/class/backlight/%.60s/brightness", e->d_name);
+		}
+	}
+	closedir(d);
+	if (best_score < 0) return -ENODEV;
+	snprintf(bl_path, sizeof bl_path, "%s", best_path);
+	bl_max_val = best_max;
+	if (bl_orig < 0) bl_orig = best_orig;
+	return 0;
+}
+
+/* Drive the panel to full brightness, verified. Returns 1 when done;
+ * failure is logged once (the tick loop retries with backoff, the node
+ * can probe after the DRM card). */
+static int backlight_max(void)
+{
+	if (bl_done) return 1;
+	int rc = bl_path[0] ? 0 : bl_pick();
+	if (rc == 0) rc = write_int_file(bl_path, bl_max_val);
+	int back = -1;
+	if (rc == 0) {
+		/* Readback: actual_brightness when the driver has it,
+		 * else the brightness node itself. A write the driver
+		 * silently dropped must not count as lit. */
+		char actual[280];
+		snprintf(actual, sizeof actual, "%s", bl_path);
+		char *slash = strrchr(actual, '/');
+		if (slash)
+			snprintf(slash + 1, sizeof actual - (slash + 1 - actual),
+				 "actual_brightness");
+		if (read_int_file(actual, &back) < 0 &&
+		    read_int_file(bl_path, &back) < 0)
+			back = -1;
+		if (back == 0) rc = -EIO;
+	}
+	if (rc < 0) {
+		if (!bl_fail_logged) {
+			bl_fail_logged = 1;
+			fprintf(stderr, "part-screen: backlight %s failed (%s), retrying\n",
+				bl_path[0] ? bl_path : "(none found)", strerror(-rc));
+		}
+		if (rc == -ENODEV || rc == -ENOENT) { bl_path[0] = 0; bl_orig = -1; }
+		return 0;
+	}
+	bl_done = 1;
+	fprintf(stderr, "part-screen: backlight %s %d -> %d (readback %d)\n",
+		bl_path, bl_orig, bl_max_val, back);
+	return 1;
+}
+
+/* A SETCRTC modeset can re-init the panel and drop the backlight;
+ * re-assert max after each one. Log only the failure transition. */
+static void backlight_reapply(void)
+{
+	if (!bl_done) return;
+	int rc = write_int_file(bl_path, bl_max_val);
+	if (rc < 0 && !bl_reapply_failed) {
+		bl_reapply_failed = 1;
+		fprintf(stderr, "part-screen: backlight reapply failed (%s)\n",
+			strerror(-rc));
+	} else if (rc == 0) {
+		bl_reapply_failed = 0;
+	}
+}
+
+/* FAILED/timeout exit: hand the panel back at its original brightness
+ * (or a dim level if it started dark, so rescue text stays readable
+ * without full blast for ever). */
+static void backlight_restore(void)
+{
+	if (!bl_done) return;
+	int target = bl_orig > 0 ? bl_orig : bl_max_val / 4;
+	if (target < 1) target = 1;
+	int rc = write_int_file(bl_path, target);
+	fprintf(stderr, "part-screen: backlight restore to %d %s\n", target,
+		rc < 0 ? strerror(-rc) : "ok");
+	bl_done = 0;
+}
+
+/* ---------- presenting a finished frame ----------
+ * Invariant: with two buffers fb is the buffer the CRTC is not showing,
+ * except while a flip is pending -- then fb IS the flip's target and
+ * must not be drawn into or SETCRTC'd until the flip completes (or the
+ * 2 s grace expires and flips are declared dead): a late completion
+ * would otherwise swap scanout to a half-drawn frame and desync which
+ * buffer scan_buf names. Ported from changxing60-screen flip_wait/
+ * flip_drain, plus crtc/user_data validation so a stale event from a
+ * grace-expired flip cannot complete a later one.
+ * SETCRTC present (flip unavailable/dead, or single buffer) is a full
+ * modeset: rate-limited to one per 2 s instead of 2 Hz, backlight
+ * re-asserted after it. Transient flip errors (EBUSY/EINTR/EAGAIN)
+ * retry for several frames; only EINVAL/EOPNOTSUPP/ENOSYS -- the
+ * driver saying flips do not exist -- downgrade at once. */
+static int flip_pending, flip_err_streak;
+static long flip_since_ms, last_present_ms;
+static unsigned flip_gen, flip_pending_gen;
+static int present_logged_flip, present_logged_setcrtc;
+static long present_fail_log_ms;
+static int present_fail_suppressed;
+
+static int flip_wait(int ms)
+{
+	long deadline = mono_ms() + ms;
+	for (;;) {
+		long left = deadline - mono_ms();
+		if (left < 0) left = 0;
+		fd_set rfds;
+		struct timeval tv = { left / 1000, (left % 1000) * 1000 };
+		FD_ZERO(&rfds);
+		FD_SET(drm_fd, &rfds);
+		int r = select(drm_fd + 1, &rfds, NULL, NULL, &tv);
+		if (r < 0 && errno == EINTR) {
+			if (mono_ms() >= deadline) return -1;
+			continue;
+		}
+		if (r <= 0) return -1;
+		char buf[256];
+		ssize_t n = read(drm_fd, buf, sizeof buf);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+			if (mono_ms() >= deadline) return -1;
+			continue;
+		}
+		if (n <= 0) return -1;
+		for (ssize_t off = 0;
+		     off + (ssize_t)sizeof(struct drm_event) <= n; ) {
+			struct drm_event *e = (struct drm_event *)(buf + off);
+			if (e->length < sizeof(struct drm_event)) break;
+			if (e->type == DRM_EVENT_FLIP_COMPLETE &&
+			    e->length >= sizeof(struct drm_event_vblank) &&
+			    off + (ssize_t)sizeof(struct drm_event_vblank) <= n) {
+				struct drm_event_vblank *v =
+					(struct drm_event_vblank *)(buf + off);
+				if (v->crtc_id == crtc_saved &&
+				    v->user_data == flip_pending_gen)
+					return 0;
+				/* stale/foreign flip: keep waiting */
+			}
+			off += e->length;
+		}
+		if (mono_ms() >= deadline) return -1;
+		/* another event (vblank) first: keep waiting to the deadline */
+	}
+}
+
+static void present_setcrtc(void);
+
+static int flip_drain(int ms)
+{
+	if (!flip_pending) return 1;
+	if (flip_wait(ms) == 0) {
+		flip_pending = 0;
+		flip_err_streak = 0;
+		scan_buf ^= 1;
+		set_fb(scan_buf ^ 1);
+		last_present_ms = mono_ms();
+		if (!present_logged_flip) {
+			present_logged_flip = 1;
+			fprintf(stderr, "part-screen: presenting via page flip\n");
+		}
+		return 1;
+	}
+	if (mono_ms() - flip_since_ms < 2000) return 0;	/* still in flight */
+	/* Grace expired: the flip is dead. Downgrade for good and latch
+	 * the (untouched, fully drawn) pending target with SETCRTC. A
+	 * flip event arriving after this carries the old user_data and
+	 * is ignored by flip_wait. */
+	fprintf(stderr, "part-screen: page flip never completed, switching to SETCRTC present\n");
+	flip_pending = 0;
+	flip_mode = 0;
+	present_setcrtc();
+	return 1;
+}
+
+static void present_setcrtc(void)
+{
+	struct drm_mode_crtc cr;
+	memset(&cr, 0, sizeof cr);
+	cr.crtc_id = crtc_saved;
+	cr.fb_id = fb_id_buf[nbuf == 2 ? scan_buf ^ 1 : 0];
+	cr.set_connectors_ptr = (u64)(uintptr_t)&con_saved;
+	cr.count_connectors = 1;
+	cr.mode = mode_saved;
+	cr.mode_valid = 1;
+	int rc = ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr);
+	int e = errno;
+	last_present_ms = mono_ms();	/* pace retries too: no 2 Hz modeset hammer */
+	if (rc == 0) {
+		if (nbuf == 2) {
+			scan_buf ^= 1;
+			set_fb(scan_buf ^ 1);
+		}
+		if (!present_logged_setcrtc) {
+			present_logged_setcrtc = 1;
+			fprintf(stderr, "part-screen: presenting via SETCRTC\n");
+		}
+		backlight_reapply();
+	} else if (!present_fail_log_ms ||
+		   mono_ms() - present_fail_log_ms >= 30000) {
+		fprintf(stderr, "part-screen: present SETCRTC failed (%s)%s, page may stay blind\n",
+			strerror(e),
+			present_fail_suppressed ? " (repeats suppressed)" : "");
+		present_fail_log_ms = mono_ms();
+		present_fail_suppressed = 0;
+	} else {
+		present_fail_suppressed++;
+	}
+}
+
+static void present(int force)
 {
 	if (drm_fd < 0) return;
-	if (flip_mode) {
+	if (flip_pending) {	/* main gates drawing on flip_drain; stay safe */
+		flip_drain(500);
+		return;
+	}
+	if (flip_mode && nbuf == 2) {
 		struct drm_mode_crtc_page_flip pf;
 		memset(&pf, 0, sizeof pf);
 		pf.crtc_id = crtc_saved;
 		pf.fb_id = fb_id_buf[scan_buf ^ 1];
 		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		pf.user_data = ++flip_gen;
 		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
-			/* Wait for completion before drawing into the
-			 * other buffer again (500 ms >> one vblank). */
-			fd_set rfds;
-			struct timeval tv = { 0, 500000 };
-			FD_ZERO(&rfds);
-			FD_SET(drm_fd, &rfds);
-			if (select(drm_fd + 1, &rfds, NULL, NULL, &tv) > 0) {
-				char buf[256];
-				ssize_t n = read(drm_fd, buf, sizeof buf);
-				for (ssize_t off = 0;
-				     n > 0 && off + (ssize_t)sizeof(struct drm_event) <= n; ) {
-					struct drm_event *e = (struct drm_event *)(buf + off);
-					if (e->type == DRM_EVENT_FLIP_COMPLETE) {
-						scan_buf ^= 1;
-						fb = fb_buf[scan_buf ^ 1];
-						if (!present_logged) {
-							present_logged = 1;
-							fprintf(stderr, "part-screen: presenting via page flip\n");
-						}
-						return;
-					}
-					if (e->length < sizeof(struct drm_event)) break;
-					off += e->length;
-				}
-			}
-			fprintf(stderr, "part-screen: page flip never completed, switching to SETCRTC present\n");
-		} else {
-			fprintf(stderr, "part-screen: page flip unavailable (%s), switching to SETCRTC present\n",
-				strerror(errno));
+			flip_pending = 1;
+			flip_pending_gen = flip_gen;
+			flip_since_ms = mono_ms();
+			flip_drain(500); /* usually completes at next vblank */
+			return;
 		}
+		int e = errno;
+		if ((e == EBUSY || e == EINTR || e == EAGAIN) &&
+		    ++flip_err_streak <= 10) {
+			if (flip_err_streak == 1)
+				fprintf(stderr, "part-screen: page flip transient error (%s), retrying\n",
+					strerror(e));
+			return;	/* frame stays drawn; redrawn and retried next tick */
+		}
+		fprintf(stderr, "part-screen: page flip unavailable (%s after %d transient), switching to SETCRTC present\n",
+			strerror(e), flip_err_streak);
 		flip_mode = 0;
+		force = 1;	/* latch this frame now, then pace at 2 s */
 	}
-	struct drm_mode_crtc cr;
-	memset(&cr, 0, sizeof cr);
-	cr.crtc_id = crtc_saved;
-	cr.fb_id = fb_id_buf[scan_buf ^ 1];
-	cr.set_connectors_ptr = (u64)(uintptr_t)&con_saved;
-	cr.count_connectors = 1;
-	cr.mode = mode_saved;
-	cr.mode_valid = 1;
-	if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr) == 0) {
-		scan_buf ^= 1;
-		fb = fb_buf[scan_buf ^ 1];
-		if (!present_logged) {
-			present_logged = 1;
-			fprintf(stderr, "part-screen: presenting via SETCRTC\n");
-		}
-	} else if (!present_logged) {
-		present_logged = 1;
-		fprintf(stderr, "part-screen: present SETCRTC failed (%s), page may stay blind\n",
-			strerror(errno));
-	}
-}
-
-static int backlight_max(void)
-{
-	int done = 0;
-	DIR *d = opendir("/sys/class/backlight");
-	if (!d) return 0;
-	struct dirent *e;
-	while ((e = readdir(d))) {
-		if (e->d_name[0] == '.') continue;
-		char p[256], buf[32];
-		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/max_brightness", e->d_name);
-		FILE *f = fopen(p, "r");
-		if (!f) continue;
-		if (!fgets(buf, sizeof buf, f)) { fclose(f); continue; }
-		fclose(f);
-		snprintf(p, sizeof p, "/sys/class/backlight/%.60s/brightness", e->d_name);
-		f = fopen(p, "w");
-		if (f) { fputs(buf, f); fclose(f); done = 1; }
-	}
-	closedir(d);
-	return done;
+	if (!force && last_present_ms &&
+	    mono_ms() - last_present_ms < 2000)
+		return;		/* modeset pacing; next tick redraws fresher */
+	present_setcrtc();
 }
 
 /* Stage -> percent target. Displayed value eases toward it per frame and
@@ -644,18 +973,47 @@ static int backlight_max(void)
  * and the bar never jumps. */
 static const int stage_target[6] = { 0, 10, 35, 55, 80, 100 };
 
-static void parse_status(const char *status, int *stage, int *failed, long *elapsed)
+/* Status lines: "N/5 ...", "FAILED stage=N/5: ...", legacy "FAILED: ...".
+ * The FAILED line carries its stage so the painter need not guess from
+ * whatever stage it last happened to see (a torn/empty read at the
+ * failure moment used to mark the wrong stage). */
+static void parse_status(const char *status, int *stage, int *failed,
+			 int *failed_stage, long *elapsed)
 {
 	*failed = strncmp(status, "FAILED", 6) == 0;
 	*stage = 0;
+	*failed_stage = 0;
 	if (status[0] >= '1' && status[0] <= '5' && status[1] == '/')
 		*stage = status[0] - '0';
+	if (*failed && !strncmp(status + 6, " stage=", 7) &&
+	    status[13] >= '1' && status[13] <= '5')
+		*failed_stage = status[13] - '0';
 	*elapsed = -1;
 	const char *e = strstr(status, "| elapsed ");
 	if (e) {
 		long v = strtol(e + 10, NULL, 10);
 		if (v >= 0) *elapsed = v;
 	}
+}
+
+/* Elapsed since the update started, from /run/part-start (uptime
+ * seconds, written by part_progress_start) against /proc/uptime --
+ * same clock base, monotonic, and true even though the painter starts
+ * after the update. -1 when unavailable. */
+static long part_elapsed(void)
+{
+	double start, up;
+	FILE *f = fopen("/run/part-start", "r");
+	if (!f) return -1;
+	int ok = fscanf(f, "%lf", &start) == 1;
+	fclose(f);
+	if (!ok) return -1;
+	f = fopen("/proc/uptime", "r");
+	if (!f) return -1;
+	ok = fscanf(f, "%lf", &up) == 1;
+	fclose(f);
+	if (!ok || up < start) return -1;
+	return (long)(up - start);
 }
 
 static int dump_main(int argc, char **argv)
@@ -668,13 +1026,15 @@ static int dump_main(int argc, char **argv)
 	fb_pitch = fb_w * 4;
 	fb = calloc((size_t)fb_w * fb_h, 4);
 	if (!fb) return 1;
-	int stage, failed;
+	int stage, failed, failed_stage;
 	long elapsed;
-	parse_status(argv[3], &stage, &failed, &elapsed);
+	parse_status(argv[3], &stage, &failed, &failed_stage, &elapsed);
 	if (elapsed < 0) elapsed = 84;
 	unsigned tick = argc > 4 ? (unsigned)atoi(argv[4]) : 0;
 	disp10 = argc > 5 ? atoi(argv[5]) * 10 : stage_target[stage] * 10;
-	render(stage, failed, failed ? (stage ? stage : 3) : 0, elapsed, tick, argv[3]);
+	render(stage, failed,
+	       failed ? (failed_stage ? failed_stage : stage ? stage : 3) : 0,
+	       elapsed, tick, argv[3]);
 	FILE *f = fopen(argv[2], "wb");
 	if (!f) return 1;
 	fprintf(f, "P6\n%d %d\n255\n", fb_w, fb_h);
@@ -711,33 +1071,54 @@ int main(int argc, char **argv)
 	 * with the panel still on the bootloader logo (2026-12-23 menu-6
 	 * update: backlight/background changed, no Updating page). The
 	 * normal screen survives this via procd respawn; the painter has
-	 * no respawn, so retry here for 30 s like the shell card wait. */
-	for (int i = 0;; i++) {
+	 * no respawn, so retry here for 30 s like the shell card wait --
+	 * with backoff, not a 1 Hz hammer, and setup_fail() logs each
+	 * distinct step+errno once. */
+	long setup_deadline = mono_ms() + 30000;
+	long setup_start = mono_ms();
+	int backoff_ms = 250;
+	for (;;) {
 		if (drm_setup() == 0) {
-			if (i)
-				fprintf(stderr, "part-screen: DRM ready after %ds\n", i);
+			if (mono_ms() - setup_start >= 1000)
+				fprintf(stderr, "part-screen: DRM ready after %lds\n",
+					(mono_ms() - setup_start) / 1000);
 			break;
 		}
-		if (i >= 30) {
-			fprintf(stderr, "part-screen: no sprd DRM card after 30s, update continues blind\n");
+		long left = setup_deadline - mono_ms();
+		if (left <= 0) {
+			fprintf(stderr, "part-screen: no usable DRM after 30s (last: %s: %s), update continues blind\n",
+				setup_fail_step ? setup_fail_step : "?",
+				setup_fail_errno ? strerror(setup_fail_errno) : "no device");
 			return 1;
 		}
-		if (!i)
+		if (backoff_ms == 250)
 			fprintf(stderr, "part-screen: DRM not ready, retrying up to 30s\n");
-		sleep(1);
+		usleep((backoff_ms < left ? backoff_ms : left) * 1000);
+		if (backoff_ms < 4000) backoff_ms *= 2;
 	}
 	/* The backlight node can probe after the DRM card: retry in
-	 * the tick loop until it lands, or the panel stays dark with
-	 * the Updating page drawn on it. */
-	int bl_done = backlight_max();
+	 * the tick loop (2 s cadence) until it lands, or the panel
+	 * stays dark with the Updating page drawn on it. */
+	int bl_lit = backlight_max();
+	long next_bl_try = mono_ms() + 2000;
 
-	time_t start = time(NULL);
-	time_t failed_since = 0;
+	long start_ms = mono_ms();
+	long failed_since_ms = 0;
+	int timeout_fired = 0;
 	int last_stage = 0;
+	int present_force = 0;
 	long elapsed_shown = 0;
+	char last_status[160] = "";
 
 	for (unsigned tick = 0;; tick++) {
-		if (!bl_done) bl_done = backlight_max();
+		if (!bl_lit && mono_ms() >= next_bl_try) {
+			bl_lit = backlight_max();
+			next_bl_try = mono_ms() + 2000;
+		}
+		/* Status writers truncate-then-write, so a read can land
+		 * in the empty/torn window: keep the last non-empty,
+		 * recognisable line instead of flashing "preparing" or
+		 * losing the stage at the failure moment. */
 		char status[160] = "";
 		FILE *f = fopen("/run/part-status", "r");
 		if (f) {
@@ -745,10 +1126,19 @@ int main(int argc, char **argv)
 			fclose(f);
 			status[strcspn(status, "\n")] = 0;
 		}
-		int stage, failed;
+		int recognisable =
+			(status[0] >= '1' && status[0] <= '5' && status[1] == '/') ||
+			!strncmp(status, "FAILED", 6) ||
+			!strncmp(status, "Preparing", 9);
+		if (recognisable)
+			snprintf(last_status, sizeof last_status, "%s", status);
+		else
+			snprintf(status, sizeof status, "%s", last_status);
+		int stage, failed, failed_stage;
 		long elapsed_file;
-		parse_status(status, &stage, &failed, &elapsed_file);
+		parse_status(status, &stage, &failed, &failed_stage, &elapsed_file);
 		if (stage) last_stage = stage;
+		if (failed_stage) last_stage = failed_stage;
 		/* Total cap, the painter's own fallback: part-update writes
 		 * FAILED on its known failure paths (and the wrapper now
 		 * covers the bare returns), but a wedged writer/dd/fsck
@@ -757,20 +1147,25 @@ int main(int argc, char **argv)
 		 * 30 min with no verdict is a failure, shown as one. The
 		 * status file's mtime cannot be the test -- it only
 		 * changes per stage, and the write stage alone runs for
-		 * minutes with no rewrite. */
-		if (!failed && time(NULL) - start >= 1800) {
-			failed = 1;
+		 * minutes with no rewrite. Latched and logged once. */
+		if (!failed && !timeout_fired && mono_ms() - start_ms >= 1800000) {
+			timeout_fired = 1;
 			fprintf(stderr, "part-screen: no verdict after 1800s, treating as FAILED\n");
 		}
-		if (failed && !failed_since) {
-			failed_since = time(NULL);
+		if (timeout_fired) failed = 1;
+		if (failed && !failed_since_ms) {
+			failed_since_ms = mono_ms();
+			present_force = 1;	/* latch past a pending flip */
 			fprintf(stderr, "part-screen: FAILED status seen at stage %d: %.100s\n",
 				last_stage, status);
 		}
 
-		/* elapsed: trust the file when it carries one, else self-time;
-		 * either way the shown value never goes backwards */
-		long elapsed = (long)(time(NULL) - start);
+		/* elapsed: /run/part-start is the truth, the status line's
+		 * "| elapsed" and self-timing are fallbacks; either way
+		 * the shown value never goes backwards */
+		long elapsed = (mono_ms() - start_ms) / 1000;
+		long pe = part_elapsed();
+		if (pe > elapsed) elapsed = pe;
 		if (elapsed_file > elapsed) elapsed = elapsed_file;
 		if (elapsed > elapsed_shown) elapsed_shown = elapsed;
 
@@ -784,14 +1179,24 @@ int main(int argc, char **argv)
 			}
 		}
 
-		render(stage, failed, last_stage ? last_stage : 1,
-		       elapsed_shown, tick, status);
-		present();
+		/* Never draw into (or SETCRTC) a pending flip's target:
+		 * skip this tick's frame until it completes or the grace
+		 * in flip_drain declares it dead. Status/backlight/
+		 * FAILED timing above still advance. */
+		if (flip_drain(0)) {
+			render(stage, failed, last_stage ? last_stage : 1,
+			       elapsed_shown, tick, status);
+			present(present_force);
+			present_force = 0;
+		}
 
 		/* FAILED held long enough to read, then yield the panel:
-		 * exiting closes the DRM fd and drops master. */
-		if (failed && time(NULL) - failed_since >= 30) {
+		 * exiting closes the DRM fd and drops master. Restore
+		 * the backlight first so the rescue console is neither
+		 * dark nor full-blast. */
+		if (failed && mono_ms() - failed_since_ms >= 30000) {
 			fprintf(stderr, "part-screen: FAILED shown 30s, releasing panel\n");
+			backlight_restore();
 			return 0;
 		}
 		usleep(500000);

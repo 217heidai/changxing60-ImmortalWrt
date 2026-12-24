@@ -184,7 +184,7 @@ static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
 	size_t len = 0;
 	long deadline = mono_ms() + 3000;
 	int eof = 0, timed_out = 0;
-	while (!eof) {
+	while (!eof && !stop_flag) {
 		if (first_line && memchr(out, '\n', len)) break;
 		if (len + 1 >= n) break;
 		long left = deadline - mono_ms();
@@ -208,7 +208,12 @@ static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
 	/* Already have what we came for (first line / full buffer): only a
 	 * short grace for a clean exit, then kill -- waiting out the whole
 	 * deadline would stall the panel on a command that already answered. */
-	if ((first_line && memchr(out, '\n', len)) || len + 1 >= n) {
+	/* Satisfied early (first line complete, or buffer full): the bytes we
+	 * have are usable even if the child then has to be killed for
+	 * blocking on the pipe -- requiring exit 0 there threw away good
+	 * data (truncated hostapd/ubus output read as total failure). */
+	int satisfied = (first_line && memchr(out, '\n', len)) || len + 1 >= n;
+	if (satisfied) {
 		long grace = mono_ms() + 100;
 		if (grace < deadline) deadline = grace;
 	}
@@ -222,12 +227,17 @@ static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
 		kill(-pid, SIGKILL);
 		kill(pid, SIGKILL);
 		while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-		if (!eof && !(first_line && memchr(out, '\n', len))) timed_out = 1;
+		if (!eof && !satisfied) timed_out = 1;
 	}
+	if (stop_flag && !satisfied) { out[0] = 0; return 0; }
 	if (timed_out) { out[0] = 0; return 0; }
 	if (first_line) {
 		char *nl = strchr(out, '\n');
 		if (nl) *nl = 0;
+	}
+	if (satisfied && len > 0) {
+		if (first_line) { char *nl = strchr(out, '\n'); if (nl) *nl = 0; }
+		return out[0] != 0;
 	}
 	return out[0] != 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
@@ -476,6 +486,8 @@ static int flip_wait(int ms)
 
 static int flip_pending = 0;
 static long flip_since_ms = 0;       /* a flip ioctl succeeded but its event has not landed yet */
+static int flip_fails = 0;           /* consecutive flip failures; copy mode only after several */
+static long flip_retry_ms = 0;       /* in copy mode, when to try flipping again */
 
 /* Drain a pending flip. Returns 1 when no flip is outstanding (scan_buf/fb
  * are then consistent again), 0 when it is still in flight -- the caller
@@ -487,16 +499,21 @@ static int flip_drain(int ms)
 	if (flip_wait(ms) != 0) {
 		/* A flip that never completes froze the panel for good:
 		 * render() kept refusing to draw into the pending target.
-		 * After 2 s give up on flips and copy the finished frame
-		 * over the still-scanned buffer; stay in copy mode. */
+		 * After 2 s give up on this flip and copy the finished
+		 * frame over the still-scanned buffer. */
 		if (mono_ms() - flip_since_ms < 2000) return 0;
-		fprintf(stderr, "changxing60-screen: page flip never completed, switching to buffer copy\n");
+		/* One stuck flip may be transient (mode change, DPMS): copy
+		 * this frame over the scanned buffer and keep flipping;
+		 * only repeated failures demote to copy mode, and even
+		 * then present() retries flips periodically. */
+		fprintf(stderr, "changxing60-screen: page flip never completed (%d)\n", ++flip_fails);
 		flip_pending = 0;
-		flip_mode = 0;
+		if (flip_fails >= 3) { flip_mode = 0; flip_retry_ms = mono_ms() + 30000; }
 		memcpy(fb_buf[scan_buf], fb_buf[scan_buf ^ 1], fb_size);
 		return 1;
 	}
 	flip_pending = 0;
+	flip_fails = 0;
 	scan_buf ^= 1;
 	fb = fb_buf[scan_buf ^ 1];
 	return 1;
@@ -511,7 +528,20 @@ static void present(void)
 		flip_drain(500);
 		return;
 	}
+	if (!flip_mode && mono_ms() >= flip_retry_ms) {
+		flip_mode = 1; flip_fails = 0;   /* copy mode is a fallback, not a life sentence */
+	}
 	if (flip_mode) {
+		/* Discard stale flip-complete events (from a flip we gave up
+		 * on): flip_wait() would otherwise credit one to the flip
+		 * below and toggle scan_buf for a swap that has not happened. */
+		int fl = fcntl(drm_fd, F_GETFL);
+		if (fl >= 0) {
+			fcntl(drm_fd, F_SETFL, fl | O_NONBLOCK);
+			char junk[256];
+			while (read(drm_fd, junk, sizeof junk) > 0) {}
+			fcntl(drm_fd, F_SETFL, fl);
+		}
 		struct drm_mode_crtc_page_flip pf;
 		memset(&pf, 0, sizeof pf);
 		pf.crtc_id = crtc_saved;
@@ -523,8 +553,12 @@ static void present(void)
 			flip_drain(500);   /* usually completes at the next vblank */
 			return;
 		}
-		flip_mode = 0;
-		fprintf(stderr, "changxing60-screen: page flip unavailable, switching to buffer copy\n");
+		/* Transient refusals (EBUSY while a flip is queued elsewhere)
+		 * must not demote for good: copy this frame, retry next
+		 * frame, demote only after repeated failures. */
+		fprintf(stderr, "changxing60-screen: page flip refused: %s (%d)\n",
+			strerror(errno), ++flip_fails);
+		if (flip_fails >= 5) { flip_mode = 0; flip_retry_ms = mono_ms() + 30000; }
 	}
 	memcpy(fb_buf[scan_buf], fb_buf[scan_buf ^ 1], fb_size);
 }
@@ -532,6 +566,7 @@ static void present(void)
 /* ---------- backlight ---------- */
 static char bl_brightness[128], bl_max[128];
 static int bl_max_val = 255;
+static int bl_discovery_armed = 0;  /* main() tried once: writes may re-discover (tests must not) */
 
 static int backlight_find(void)
 {
@@ -575,6 +610,10 @@ static int screen_on = 1;
 static int menu_on = 0, menu_sel = 0, menu_busy = 0, pwr_long_fired = 0;
 static int menu_was_dark = 0, menu_was_screen_on = 1;  /* menu opened from dark: timeout/Cancel go back dark */
 static long menu_until_ms = 0, pwr_down_ms = 0;
+static long action_until_ms = 0;   /* a menu action is in flight until then, menu open or not */
+static long action_started_ms = 0;
+static int action_is_toggle = 0;   /* toggle busy follows its progress file, not a fixed guess */
+static int closed_seen = 0;        /* net-closed marker state last acted on (edge tracker) */
 
 /* The step is remembered across reboots: asking for a dim page is asking for it to stay dim, and
  * this panel is the device's only display. /etc sits on the persistent ext4 rootfs, not a tmpfs.
@@ -611,12 +650,29 @@ static void backlight_load(void)
  * changing what the next key press or the next boot will restore. */
 static void backlight_write_pct(int pct)
 {
-	if (bl_brightness[0] == 0) return;
-	int v = bl_max_val * pct / 100;
-	FILE *f = fopen(bl_brightness, "w");
-	if (!f) return;
-	fprintf(f, "%d\n", v);
-	fclose(f);
+	/* Discovery was one-shot at startup: a backlight that registers
+	 * late (or a node that moves) left the panel uncontrollable for
+	 * the whole run. Re-discover on a missing/failed write, throttled,
+	 * and re-read max_brightness each write (it can change with the
+	 * driver). */
+	static long last_find_ms = 0;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (bl_brightness[0] == 0) {
+			long now = mono_ms();
+			if (!bl_discovery_armed || now - last_find_ms < 1000) return;
+			last_find_ms = now;
+			if (backlight_find() != 0) return;
+		}
+		long mx = read_file_ll(bl_max);
+		if (mx > 0) bl_max_val = (int)mx;
+		FILE *f = fopen(bl_brightness, "w");
+		if (f) {
+			fprintf(f, "%d\n", bl_max_val * pct / 100);
+			fclose(f);
+			return;
+		}
+		bl_brightness[0] = 0;   /* stale node: re-discover and retry once */
+	}
 }
 
 static void backlight_apply(void)
@@ -745,6 +801,27 @@ static int net_closed(void)
 	return ux_force_closed || access("/run/changxing60-net-closed", F_OK) == 0;
 }
 
+/* External close (ssh/UFI/script running net-toggle, not the menu): the
+ * marker appearing is the edge, and the panel blanks on it like a menu
+ * close does. Edge, not level: a power press while closed wakes to look
+ * and is not re-blanked. Sampled before input is drained as well as
+ * after: while dark the loop has no timeout, so the first wake key
+ * after an external close was processed before the edge was seen and
+ * the post-input check then re-blanked the wake it had just lit. */
+static void closed_edge_tick(void)
+{
+	int closed_now = net_closed();
+	if (closed_now && !closed_seen) {
+		menu_on = 0;
+		menu_busy = 0;
+		screen_on = 0;
+		bl_idle_dark = 1;
+		backlight_apply();
+		fprintf(stderr, "changxing60-screen: network closed externally, backlight off\n");
+	}
+	closed_seen = closed_now;
+}
+
 /* The whole file, not the first line: read_file_str() stops at a newline and the state is eight
  * key=value lines. Returns the length, or -1. */
 static int read_file_all(const char *path, char *buf, size_t n)
@@ -811,8 +888,48 @@ static void menu_page(int sc, int portrait)
 	}
 }
 
-/* Run the chosen action detached, the double-fork: the screen
- * program must not block on a shutdown sequence that waits for the cable to be unplugged. */
+/* Busy truth: shutdown/reboot have no completion signal, so they keep
+ * their deadline. The network toggle writes a progress file for exactly
+ * its lifetime (removed on exit) -- a fixed 30 s deadline kept showing
+ * "working..." long after a ~9 s toggle had finished (2026-12-24).
+ * Grace covers spawn->progress-file; the cap covers a wedged toggle. */
+static int action_busy(long now)
+{
+	if (now >= action_until_ms) return 0;
+	if (!action_is_toggle) return 1;
+	if (access("/run/changxing60-net-toggle.inprogress", F_OK) == 0) return 1;
+	return now - action_started_ms < 2000;
+}
+
+/* Run a command detached (double-fork): the screen program must not
+ * block on a shutdown sequence that waits for the cable to be
+ * unplugged. The intermediate child is reaped here -- it exits as soon
+ * as it has forked, so this never waits on the action itself -- which
+ * both avoids a zombie per menu action and lets a fork failure be
+ * reported to the caller for rollback instead of leaving the menu
+ * "working..." on an action that never started. Returns 0 on spawn. */
+static int spawn_detached(const char *cmd)
+{
+	pid_t pid = fork();
+	if (pid < 0) return -1;
+	if (pid == 0) {
+		pid_t pid2 = fork();
+		if (pid2 > 0) _exit(0);      /* grandchild carries on; parent reaps us */
+		if (pid2 < 0) _exit(127);    /* second fork failed: tell the parent */
+		setsid();
+		int fd = open("/dev/null", O_RDWR);
+		if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+	/* The intermediate exits 0 only if the second fork succeeded; a
+	 * grandchild that then fails to exec is indistinguishable here,
+	 * which is what the busy deadline below is for. */
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
 static void menu_exec(void)
 {
 	static const char *cmds[MENU_N] = {  /* index 0 is dynamic, Cancel (4) runs no command */
@@ -831,16 +948,43 @@ static void menu_exec(void)
 	};
 	fprintf(stderr, "changxing60-screen: power menu: %s\n", menu_item_label(menu_sel));
 	if (menu_sel == MENU_N - 1) { menu_on = 0; menu_busy = 0; menu_restore_dark(); return; }  /* Cancel */
+	/* One action at a time, across menu open/close: the busy menu
+	 * timing out must not let a second power-off/reboot/toggle start
+	 * while the first is still running (changxing60-off waits up to
+	 * 180 s for the cable). */
+	long now = mono_ms();
+	if (action_busy(now)) {
+		menu_busy = 1;
+		menu_until_ms = now + MENU_TIMEOUT_MS;
+		fprintf(stderr, "changxing60-screen: action already in flight, ignoring\n");
+		return;
+	}
 	if (menu_sel == 0) {
 		/* Network toggle: net-toggle owns the radio/WiFi/CPU work and the
 		 * /run/changxing60-net-closed marker. Closing blanks the panel at
 		 * once (that is the point of the mode); opening stays lit and
 		 * falls back to the main page, which picks the marker up on its
 		 * next repaint. Detached like the other actions: the toggle can
-		 * take seconds and must not freeze the key path. */
+		 * take seconds and must not freeze the key path. Spawn first:
+		 * on fork failure the panel state must not change for a toggle
+		 * that never ran. */
 		int closing = !net_closed();
 		const char *cmd = closing ? "/opt/changxing60/bin/changxing60-net-toggle close"
 					  : "/opt/changxing60/bin/changxing60-net-toggle open";
+		/* Closing: claim the edge now, so the marker appearing (and
+		 * the wake key after it) is not treated as an external
+		 * close that re-blanks. Opening keeps closed_seen=1 until
+		 * the marker actually goes, for the same reason. */
+		if (closing) closed_seen = 1;
+		if (spawn_detached(cmd) != 0) {
+			fprintf(stderr, "changxing60-screen: spawn failed: %s\n", strerror(errno));
+			closed_seen = net_closed();
+			menu_until_ms = now + MENU_TIMEOUT_MS;   /* stay open, retry or cancel */
+			return;
+		}
+		action_is_toggle = 1;
+		action_started_ms = now;
+		action_until_ms = now + 180000;   /* cap only; progress file is the truth */
 		menu_on = 0;
 		menu_busy = 0;
 		menu_was_dark = 0;      /* the toggle sets the panel state itself */
@@ -853,23 +997,22 @@ static void menu_exec(void)
 			bl_idle_dark = 0;
 			backlight_apply();
 		}
-		if (fork() != 0) return;
-		if (fork() != 0) _exit(0);
-		setsid();
-		int fd = open("/dev/null", O_RDWR);
-		if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-		_exit(127);
+		return;
+	}
+	if (spawn_detached(cmds[menu_sel]) != 0) {
+		fprintf(stderr, "changxing60-screen: spawn failed: %s\n", strerror(errno));
+		menu_until_ms = now + MENU_TIMEOUT_MS;
+		return;
 	}
 	menu_busy = 1;
-	menu_until_ms = mono_ms() + 10000;  /* if it failed, the menu closes itself again */
-	if (fork() != 0) return;
-	if (fork() != 0) _exit(0);
-	setsid();
-	int fd = open("/dev/null", O_RDWR);
-	if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-	execl("/bin/sh", "sh", "-c", cmds[menu_sel], (char *)NULL);
-	_exit(127);
+	/* Power-off waits up to 180 s for cable removal (plus settle and
+	 * the shutdown itself): a 10 s busy deadline closed the menu and
+	 * invited a second action mid-shutdown. Reboot either happens
+	 * quickly or its guard failed; 30 s covers sync+reboot. */
+	action_is_toggle = 0;
+	action_started_ms = now;
+	action_until_ms = now + (menu_sel == 1 ? 200000 : 30000);
+	menu_until_ms = action_until_ms;
 }
 
 /* Called every loop tick: opens the menu once power has been held long enough, and closes
@@ -877,19 +1020,30 @@ static void menu_exec(void)
 static void menu_tick(void)
 {
 	long now = mono_ms();
+	/* Lost release (device dropped, event swallowed): without a cap
+	 * pwr_down_ms pinned the loop at its 100 ms tick for ever while
+	 * dark. The menu has long since fired by 5 s; forget the press
+	 * but keep pwr_long_fired, so a late release still confirms
+	 * nothing. input_drop() clears it sooner when the device goes. */
+	if (pwr_down_ms && now - pwr_down_ms > 5000) pwr_down_ms = 0;
 	if (pwr_down_ms && !pwr_long_fired && now - pwr_down_ms >= MENU_HOLD_MS) {
 		pwr_long_fired = 1;
 		if (!menu_on) {
-			menu_on = 1; menu_sel = 0; menu_busy = 0;
+			menu_on = 1; menu_sel = 0;
+			menu_busy = action_busy(now);
 			menu_was_dark = panel_dark();
 			menu_was_screen_on = screen_on;
 		}
-		menu_until_ms = now + MENU_TIMEOUT_MS;
+		/* Never shorten a busy deadline: holding power again while
+		 * an action runs must not reset its 200 s to the 15 s
+		 * idle-menu timeout. */
+		if (!menu_busy) menu_until_ms = now + MENU_TIMEOUT_MS;
 		bl_idle_dark = 0;
 		screen_on = 1;
 		backlight_apply();
 		fprintf(stderr, "changxing60-screen: power menu open\n");
 	}
+	if (menu_on) menu_busy = action_busy(now);   /* working... clears the tick the toggle ends */
 	if (menu_on && now > menu_until_ms) {
 		menu_on = 0;
 		menu_busy = 0;
@@ -1059,9 +1213,14 @@ static void read_wifi_config(void)
 	 * truncated -- and the QR built from it joined nothing. ubus returns the values as
 	 * JSON strings, escapes and all, which json_get_str above undoes. The channel is not
 	 * read here: read_wifi() takes the live one from iw, which is the one that matters. */
-	char b[2048], new_ssid[sizeof ssid], new_psk[sizeof psk];
+	static char b[16384]; char new_ssid[sizeof ssid], new_psk[sizeof psk];
 	if (run_cmd_all("ubus call uci get '{\"config\":\"wireless\",\"section\":\"ap0\"}' 2>/dev/null",
 	                b, sizeof b)) {
+		/* Truncated JSON must not read as "no key = open AP":
+		 * only a document that actually ends is trusted. */
+		size_t bl = strlen(b);
+		while (bl && (b[bl - 1] == '\n' || b[bl - 1] == ' ' || b[bl - 1] == '\t')) bl--;
+		if (!bl || b[bl - 1] != '}') goto wifi_addr;
 		int rs = json_get_str(b, "ssid", new_ssid, sizeof new_ssid);
 		int rk = json_get_str(b, "key", new_psk, sizeof new_psk);
 		/* Both or neither: a half-read pair would paint a QR for an AP that does not
@@ -1072,6 +1231,7 @@ static void read_wifi_config(void)
 			snprintf(psk, sizeof psk, "%s", rk == 1 ? new_psk : "-");
 		}
 	}
+wifi_addr:;
 	char a[32];
 	if (read_file_str("/sys/class/net/wlan0/address", a, sizeof a) == 0)
 		snprintf(wifi_addr, sizeof wifi_addr, "%.17s", a);
@@ -1189,7 +1349,7 @@ static int lan_take(const char *out)
 
 static void read_wan(void)
 {
-	char b[512], p[200], all[2048];
+	char b[512], p[200]; static char all[8192];
 	snprintf(p, sizeof p, "/sys/class/net/%.15s/operstate", wan_if);
 	if (read_file_str(p, b, sizeof b) == 0) snprintf(wan_state, sizeof wan_state, "%.11s", b);
 	else snprintf(wan_state, sizeof wan_state, "absent");
@@ -1245,9 +1405,15 @@ static void read_wan(void)
 
 static void read_wifi(void)
 {
-	char b[4096];   /* one client record with its capability and rate tables runs ~500 bytes */
-	wifi_clients = 0;
-	sta_n = 0;
+	static char b[32768];   /* one client record runs ~500 bytes; many clients overflowed 4 KiB */
+	static long clients_ok_ms = 0, iw_ok_ms = 0;
+	/* A failed round keeps the cached clients/channel (blanking to
+	 * "0 clients" on one ubus hiccup was wrong), but not for ever:
+	 * past 60 s without a good round the cache ages out. */
+	if (clients_ok_ms && mono_ms() - clients_ok_ms > 60000) { wifi_clients = 0; sta_n = 0; }
+	if (iw_ok_ms && mono_ms() - iw_ok_ms > 60000) {
+		snprintf(wifi_ch, sizeof wifi_ch, "-"); wifi_band[0] = 0; wifi_width[0] = 0;
+	}
 	/* Ask hostapd, not iw. On this driver `iw dev wlan0 station dump` is always empty -- it was
 	 * measured on 2026-10-13 with a client associated, authorized and passing traffic, which is
 	 * why the page used to say "no clients" while a phone was on the AP. hostapd keeps its own
@@ -1255,6 +1421,9 @@ static void read_wifi(void)
 	 * station with "assoc": true. Count MAC-looking keys once each, and require the assoc flag so
 	 * a half-open association is not counted as a client. */
 	if (run_cmd_all("ubus call hostapd.wlan0 get_clients 2>/dev/null", b, sizeof b)) {
+		clients_ok_ms = mono_ms();
+		wifi_clients = 0;
+		sta_n = 0;
 		char *q = b;
 		while ((q = strstr(q, "\": {"))) {
 			char *key = q;
@@ -1279,6 +1448,7 @@ static void read_wifi(void)
 	 * channel row degrades to just the channel; a failed iw keeps the
 	 * previous reading rather than blanking the row. */
 	if (run_cmd_all("iw dev wlan0 info 2>/dev/null", b, sizeof b)) {
+		iw_ok_ms = mono_ms();
 		char *cp = strstr(b, "channel ");
 		int ch = 0, freq = 0, width = 0;
 		if (cp && sscanf(cp, "channel %d (%d MHz), width: %d MHz", &ch, &freq, &width) >= 1 && ch > 0) {
@@ -1347,11 +1517,12 @@ static unsigned long long traffic_bucket(const char *json, const char *key)
 
 static void read_traffic(void)
 {
-	static char buf[65536];
-	traffic_today_gb = 0;
-	traffic_month_gb = 0;
+	static char buf[131072];
 	/* /run only exists once the console daemon has polled the rpcd object
-	 * this boot; the /etc copy is the same ledger synced every 10 min. */
+	 * this boot; the /etc copy is the same ledger synced every 10 min.
+	 * Neither readable: keep the cached figures, do not reset to 0.00
+	 * (a missing key in a readable ledger still reads 0, as it should
+	 * at day/month rollover). */
 	if (read_file_all("/run/unisoc-traffic.json", buf, sizeof buf) <= 0 &&
 	    read_file_all("/etc/unisoc-modem/traffic/state.json", buf, sizeof buf) <= 0)
 		return;
@@ -1374,12 +1545,21 @@ static void read_traffic(void)
  * (nonzero exit, timeout) keeps the cached reading. */
 static void read_net_status(void)
 {
-	static char buf[32768];
+	static char buf[65536];
+	static long sig_ok_ms = 0;
 	if (!run_cmd_t("/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null",
-		       buf, sizeof buf, 1))
+		       buf, sizeof buf, 1) ||
+	    !strstr(buf, "\"sig\":{")) {
+		/* Keep the cache through a hiccup, age it out past 60 s:
+		 * stale bars forever are worse than no bars. */
+		if (sig_ok_ms && mono_ms() - sig_ok_ms > 60000) {
+			sig_valid = 0;
+			sig_rat[0] = 0;
+		}
 		return;
+	}
+	sig_ok_ms = mono_ms();
 	const char *sig = strstr(buf, "\"sig\":{");
-	if (!sig) return;   /* not the snapshot shape: keep the cache */
 	char rat[4] = "";
 	if (strstr(buf, "\"nr\":{\"rat\"")) snprintf(rat, sizeof rat, "5G");
 	else if (strstr(buf, "\"lte\":{\"rat\"")) snprintf(rat, sizeof rat, "4G");
@@ -2072,6 +2252,7 @@ static int in_watch_fd = -1;             /* inotify on /dev/input: a device appe
 					  * watch armed the dark select() has no timeout, so
 					  * this is what keeps a new device's first presses
 					  * from being lost on a device nobody reads */
+static unsigned in_skip_mask = 0;        /* event<N> opened but has none of our keys: not drained */
 static int in_rescan_needed = 0;         /* a device was dropped (EOF/ENODEV): re-scan at once,
 					  * its node may still exist with no inotify event */
 static int in_open_failed = 0;           /* a listed event node failed to open on the last
@@ -2087,6 +2268,10 @@ static int in_open_failed = 0;           /* a listed event node failed to open o
  * rest of the run with nothing in the log to say why. */
 static void input_drop(int i)
 {
+	/* A press whose release died with the device must not look held
+	 * for ever (10 Hz dark wakeups). Keep pwr_long_fired: a release
+	 * that somehow still arrives confirms nothing. */
+	pwr_down_ms = 0;
 	close(in_fd[i]);
 	in_mask &= ~(1u << in_ev[i]);
 	for (int j = i + 1; j < in_n; j++) {
@@ -2129,6 +2314,7 @@ static int input_scan(void)
 	for (int k = 0; k < nnums && in_n < MAX_IN; k++) {
 		int i = nums[k];
 		if (in_mask & (1u << i)) continue;
+		if (in_skip_mask & (1u << i)) continue;
 		snprintf(p, sizeof p, "/dev/input/event%d", i);
 		int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) {
@@ -2138,6 +2324,33 @@ static int input_scan(void)
 			if (d) failed = 1;
 			continue;
 		}
+		/* Capability filter: only devices that can send our keys
+		 * are drained. Touch/accel/etc. streams otherwise wake
+		 * select() continuously for events we throw away.
+		 * keyinject's uinput device declares its key bit
+		 * (UI_SET_KEYBIT) and gpio-keys declares all three, so
+		 * both pass. An ioctl failure fails open: losing the
+		 * power key is worse than draining a noisy device. */
+		unsigned long keybits[(KEY_MAX + 8 * sizeof(long)) / (8 * sizeof(long))];
+		memset(keybits, 0, sizeof keybits);
+		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keybits), keybits) >= 0) {
+			int ours = 0;
+			const int codes[3] = { KEY_POWER, KEY_VOLUMEUP, KEY_VOLUMEDOWN };
+			for (int c = 0; c < 3; c++)
+				ours |= (keybits[codes[c] / (8 * sizeof(long))] >>
+					 (codes[c] % (8 * sizeof(long)))) & 1ul;
+			if (!ours) {
+				close(fd);
+				in_skip_mask |= 1u << i;
+				continue;
+			}
+		}
+		/* Event timestamps on the monotonic clock, so a press queued
+		 * behind seconds of sync data commands is timed from when
+		 * it happened, not from when we got to it. Best effort:
+		 * handle_key_at() sanity-clamps whatever arrives. */
+		int clk = CLOCK_MONOTONIC;
+		ioctl(fd, EVIOCSCLOCKID, &clk);
 		in_fd[in_n] = fd;
 		in_ev[in_n] = i;
 		in_n++;
@@ -2175,22 +2388,31 @@ static int input_watch_arm(void)
 	return 0;
 }
 
-static void handle_key(__u16 code, __s32 value)
+/* ev_ms is the event's own monotonic timestamp (0 = unknown): a hold
+ * queued behind slow sync commands must still read as a hold, not as
+ * the short press it looks like when press+release are drained back to
+ * back. Idle/menu deadlines run from processing time (now), not ev_ms. */
+static void handle_key_at(__u16 code, __s32 value, long ev_ms)
 {
 	long now = mono_ms();
+	if (ev_ms <= 0 || ev_ms > now || now - ev_ms > 3600000) ev_ms = now;
 	if (code == KEY_POWER) {
 		if (value == 1) {               /* press: act on release, so a hold can open the menu */
-			pwr_down_ms = now;
+			pwr_down_ms = ev_ms;
 			pwr_long_fired = 0;
 			bl_idle_seen = now / 1000;
 			return;
 		}
 		if (value != 0) return;         /* autorepeat */
-		long held = pwr_down_ms ? now - pwr_down_ms : 0;
+		long held = pwr_down_ms ? ev_ms - pwr_down_ms : 0;
+		if (held < 0) held = 0;
 		pwr_down_ms = 0;
 		if (pwr_long_fired) return;     /* the hold opened the menu; this release confirms nothing */
 		if (menu_on) {
-			if (!menu_busy) menu_exec();
+			/* menu_exec() itself guards in-flight actions;
+			 * Cancel must stay reachable while busy (a 200 s
+			 * power-off wait must not trap the user in the menu). */
+			menu_exec();
 			return;
 		}
 		if (held >= MENU_HOLD_MS) return;   /* menu_tick should have fired; never blank on a hold */
@@ -2212,11 +2434,10 @@ static void handle_key(__u16 code, __s32 value)
 	bl_idle_seen = now / 1000;
 
 	if (menu_on) {
-		if (menu_busy) return;
 		if (code == KEY_VOLUMEUP) menu_sel = (menu_sel + MENU_N - 1) % MENU_N;
 		else if (code == KEY_VOLUMEDOWN) menu_sel = (menu_sel + 1) % MENU_N;
 		else return;
-		menu_until_ms = now + MENU_TIMEOUT_MS;
+		if (!menu_busy) menu_until_ms = now + MENU_TIMEOUT_MS;
 		return;
 	}
 
@@ -2235,6 +2456,9 @@ static void handle_key(__u16 code, __s32 value)
 		backlight_save();
 	}
 }
+
+static void handle_key(__u16 code, __s32 value) __attribute__((unused));
+static void handle_key(__u16 code, __s32 value) { handle_key_at(code, value, 0); }
 
 /* ---------- offline frame dump (--dump FILE, used to check the layout without a panel) ---------- */
 static void mock_data(void)
@@ -2363,7 +2587,6 @@ int main(int argc, char **argv)
 	 * close's immediate blank on every screen restart. A power press
 	 * still wakes it to look (handle_key), and the edge tracker in the
 	 * main loop starts from closed so that wake is not re-blanked. */
-	static int closed_seen;
 	if (!once && !shot && net_closed()) {
 		closed_seen = 1;
 		screen_on = 0;
@@ -2371,11 +2594,15 @@ int main(int argc, char **argv)
 	}
 
 	if (drm_init() < 0) return 1;
-	if (backlight_find() == 0) {
-		backlight_load();       /* the step the last boot was left at, if it was ever set */
+	/* Idle config and the saved step are read unconditionally: gating
+	 * them on the first backlight discovery meant a late-registering
+	 * backlight also lost the idle blank for the whole run. Writes
+	 * re-discover (backlight_write_pct) until one lands. */
+	bl_discovery_armed = 1;
+	backlight_load();       /* the step the last boot was left at, if it was ever set */
+	idle_config();
+	if (backlight_find() == 0)
 		backlight_apply();
-		idle_config();
-	}
 
 	input_watch_arm();
 	if (input_scan() == 0)
@@ -2395,9 +2622,9 @@ int main(int argc, char **argv)
 	(void)!write(1, "\n", 1);  /* flush line-buffered logs when attached to a terminal */
 	render();
 	if (shot) return dump_ppm(shot) == 0 ? 0 : 1;
-	if (once) return 0;
+	if (once) { flip_drain(1000); return 0; }   /* do not abandon a pending flip */
 
-	long tv_last_ms = 0;
+	long vol_last_ms[2] = { 0, 0 };   /* per-key debounce: VOLUP, VOLDOWN */
 	int wake_refresh = 0;   /* first lit tick after dark: re-read WiFi at once */
 	while (!stop_flag) {
 		fd_set rfds;
@@ -2410,7 +2637,8 @@ int main(int argc, char **argv)
 		 * found. Lit keeps 2 s (repaint/menu pacing). */
 		struct timeval tv;
 		struct timeval *tvp = &tv;
-		if (pwr_down_ms || menu_on) tv = (struct timeval){ 0, 100000 };
+		if (pwr_down_ms && !pwr_long_fired) tv = (struct timeval){ 0, 100000 };
+		else if (menu_on) tv = (struct timeval){ 0, 250000 };   /* menu timeout/1 s repaint pacing */
 		else if (in_open_failed) tv = (struct timeval){ 1, 0 };
 		else if (panel_dark() && in_watch_fd >= 0) tvp = NULL;
 		else tv = panel_dark() ? (struct timeval){ 10, 0 } : (struct timeval){ 2, 0 };
@@ -2426,6 +2654,8 @@ int main(int argc, char **argv)
 		}
 		int r = select(maxfd + 1, &rfds, NULL, NULL, tvp);
 		if (r < 0 && errno != EINTR) break;
+		int was_dark = panel_dark();
+		closed_edge_tick();   /* before input: see closed_edge_tick() */
 		if (r > 0 && in_watch_fd >= 0 && FD_ISSET(in_watch_fd, &rfds)) {
 			char drain[512];
 			ssize_t got;
@@ -2438,6 +2668,11 @@ int main(int argc, char **argv)
 					off += (ssize_t)sizeof(struct inotify_event) + ev->len;
 				}
 			}
+			/* A node may have been replaced by a different device
+			 * (touch out, keyinject in on the same event<N>):
+			 * re-check capability-filtered nodes once per
+			 * /dev/input change instead of skipping for ever. */
+			in_skip_mask = 0;
 			if (watch_lost && input_watch_arm() == 0)
 				fprintf(stderr, "changxing60-screen: /dev/input watch re-armed\n");
 			if (input_scan())
@@ -2452,13 +2687,27 @@ int main(int argc, char **argv)
 			 * the repaint (and spun this loop). */
 			for (int budget = 64; budget > 0 &&
 			     (got = read(in_fd[i], &ev, sizeof ev)) == (ssize_t)sizeof ev; budget--) {
-				if (ev.type == EV_KEY && ev.value <= 1) {
-					/* Presses are debounced (monotonic); releases always pass --
-					 * the power key acts on release, and a swallowed release would
-					 * leave it looking held for ever. */
-					long now_ms = mono_ms();
-					if (ev.value == 0) handle_key(ev.code, ev.value);
-					else if (now_ms - tv_last_ms >= 150) { tv_last_ms = now_ms; handle_key(ev.code, ev.value); }
+				if (ev.type == EV_KEY && ev.value <= 1 &&
+				    (ev.code == KEY_POWER || ev.code == KEY_VOLUMEUP ||
+				     ev.code == KEY_VOLUMEDOWN)) {
+					/* Volume presses debounced per key (a shared
+					 * window let a volume press swallow the power
+					 * press right after it); power is exempt and
+					 * releases always pass -- power acts on
+					 * release, and a swallowed release would
+					 * leave it looking held for ever. Timing
+					 * from the event timestamp, not drain time. */
+					long ev_ms = (long)ev.time.tv_sec * 1000 +
+						     ev.time.tv_usec / 1000;
+					if (ev.value == 0 || ev.code == KEY_POWER)
+						handle_key_at(ev.code, ev.value, ev_ms);
+					else {
+						int vi = ev.code == KEY_VOLUMEUP ? 0 : 1;
+						if (ev_ms - vol_last_ms[vi] >= 150) {
+							vol_last_ms[vi] = ev_ms;
+							handle_key_at(ev.code, ev.value, ev_ms);
+						}
+					}
 				}
 			}
 			/* ENODEV is a device that has been removed (a driver unbound, the injector gone).
@@ -2491,30 +2740,25 @@ int main(int argc, char **argv)
 		}
 		menu_tick();                                    /* long-hold opens the menu; timeout closes it */
 		idle_tick();                                    /* darken once the panel has been idle */
-		/* External close (ssh/UFI/script running net-toggle, not the
-		 * menu): the marker appearing is the edge, and the panel
-		 * blanks on it like a menu close does -- otherwise it stayed
-		 * lit until the idle timer. Edge, not level: a power press
-		 * while closed wakes to look and is not re-blanked. While
-		 * dark this loop has no timeout, so the check costs no
-		 * periodic wakeup; it runs on the lit 2 s tick and on keys. */
-		{
-			int closed_now = net_closed();
-			if (closed_now && !closed_seen) {
-				menu_on = 0;
-				menu_busy = 0;
-				screen_on = 0;
-				bl_idle_dark = 1;
-				backlight_apply();
-				fprintf(stderr, "changxing60-screen: network closed externally, backlight off\n");
-			}
-			closed_seen = closed_now;
-		}
+		closed_edge_tick();
+		/* Wake: paint the cached frame (clock current) at once,
+		 * before the slow data commands below -- otherwise the
+		 * first thing seen is a stale frame for seconds. The
+		 * refresh that follows repaints with fresh data. */
+		if (was_dark && !panel_dark() && !menu_on) render();
 		if (menu_on) {
+			/* Static menu: repaint on change (selection, busy,
+			 * network label) and at most 1 Hz for clock/battery,
+			 * not 5 fps for a page that is not moving. */
 			static long last_menu_ms = 0;
+			static int last_sig = -1;
 			long mnow = mono_ms();
+			int sig = menu_sel | (menu_busy << 3) | (net_closed() << 4) |
+				  (batt_cap + 1) << 5;
 			rates_reset();          /* menu time is not a rate sample */
-			if (mnow - last_menu_ms >= 200) { last_menu_ms = mnow; render(); }
+			if (sig != last_sig || mnow - last_menu_ms >= 1000) {
+				last_sig = sig; last_menu_ms = mnow; render();
+			}
 			continue;
 		}
 		if (panel_dark()) {
@@ -2534,8 +2778,14 @@ int main(int argc, char **argv)
 		if (now_ms - last_refresh_ms < 500) continue;
 		last_refresh_ms = now_ms;
 		tz++;
+		if (bl_brightness[0] == 0) backlight_apply();   /* late backlight: pick it up, apply state */
 		read_system();
-		if (now_ms - last_wan_ms >= 4000) { last_wan_ms = now_ms; read_wan(); read_traffic(); }
+		if (stop_flag) break;
+		if (now_ms - last_wan_ms >= 4000) {
+			last_wan_ms = now_ms; read_wan();
+			if (stop_flag) break;
+			read_traffic();
+		}
 		read_counters();
 		update_rates();
 		/* Signal snapshot at most every 15 s, only while lit (this branch
@@ -2544,7 +2794,7 @@ int main(int argc, char **argv)
 		 * last_net_ms starts at 0, so the first lit tick fetches at once,
 		 * after the first frame is already on the panel. */
 		static long last_net_ms = 0;
-		if (!net_closed() && now_ms - last_net_ms >= 15000) {
+		if (!net_closed() && now_ms - last_net_ms >= 15000 && !stop_flag) {
 			last_net_ms = now_ms;
 			read_net_status();
 		}
@@ -2556,12 +2806,12 @@ int main(int argc, char **argv)
 			char was_ssid[sizeof ssid], was_psk[sizeof psk];
 			snprintf(was_ssid, sizeof was_ssid, "%s", ssid);
 			snprintf(was_psk, sizeof was_psk, "%s", psk);
-			read_wifi();                            /* iw is the expensive one */
+			if (!stop_flag) read_wifi();            /* iw is the expensive one */
 			/* Re-read the AP credentials on the same slow tick. The QR is a join code, so it
 			 * is only useful while it still matches what hostapd is serving -- and the key can
 			 * change under us: LuCI's own Wireless page writes /etc/config/wireless and reloads
 			 * hostapd without ever restarting this program. One ubus call. */
-			read_wifi_config();
+			if (!stop_flag) read_wifi_config();
 			/* Say so when the code on the panel has just become wrong (it is repainted below,
 			 * on this same tick). The key itself stays out of the log -- the SSID is enough to
 			 * see that the change was noticed, and this log is world-readable in syslog. */
@@ -2571,6 +2821,7 @@ int main(int argc, char **argv)
 		}
 		render();
 	}
+	flip_drain(1000);   /* let a pending flip land before the fd goes away */
 	fprintf(stderr, "changxing60-screen: exiting\n");
 	return 0;
 }

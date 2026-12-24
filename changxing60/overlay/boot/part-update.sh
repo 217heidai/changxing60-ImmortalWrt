@@ -6,6 +6,39 @@ storage_update_id() {
         e5_storage_identity "$1"
     fi
 }
+# Stage named by the current status line ("N/5 ..." or an earlier
+# "FAILED stage=N/5 ..."), empty when unknown. FAILED verdicts carry it
+# so the painter marks the right stage without guessing.
+part_status_stage() {
+    local cur
+    cur=$(cat /run/part-status 2>/dev/null)
+    case "$cur" in
+        [1-5]/5*) printf '%s' "${cur%%/*}" ;;
+        'FAILED stage='[1-5]*) printf '%s' "$cur" | cut -c14 ;;
+    esac
+}
+# Bounded wait for the painter's log to reach its verdict before a copy
+# snapshots it: a copy taken during the 30 s DRM retry or the FAILED
+# hold predates the very lines that say why the panel was blind.
+# $1=verdict: return once a present/blind verdict is logged or the
+# painter exits. $1=exit: wait for the painter to exit (FAILED hold).
+# Either way at most 35 s, and only while the painter is actually alive.
+part_screen_settle() {
+    [ -s /run/part-screen.log ] || return 0
+    local pid i=0
+    pid=$(cat /run/part-screen.pid 2>/dev/null)
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    while [ "$i" -lt 35 ]; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        if [ "$1" = verdict ] &&
+           grep -q 'presenting via\|present SETCRTC failed\|update continues blind\|FAILED shown' /run/part-screen.log 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    log "stage=part-update part-screen settle timed out mode=$1"
+}
 # Sourced by init: replace only the verified, unmounted internal or TF root.
 # Wrapper: on any failure, best-effort copy of the painter log onto the
 # root filesystem (old root before the write, new root after it) at
@@ -18,6 +51,7 @@ storage_update_id() {
 # the log) or was already overwritten. If the mount or copy fails, fall
 # back to persist() when init defined it. Never masks the failure code.
 part_update_pending() {
+    local st
     part_update_run
     rc=$?
     [ "$rc" = 0 ] && return 0
@@ -32,12 +66,22 @@ part_update_pending() {
     if [ -s /run/part-status ] &&
        ! grep -q '^FAILED' /run/part-status 2>/dev/null &&
        ! grep -q '^5/5' /run/part-status 2>/dev/null; then
-        echo "FAILED: update aborted rc=$rc (logs retained; do not retry blindly)" > /run/part-status
+        st=$(part_status_stage)
+        echo "FAILED${st:+ stage=$st/5}: update aborted rc=$rc (logs retained; do not retry blindly)" > /run/part-status
         touch /run/stay
         command -v part_stop >/dev/null 2>&1 && part_stop
         log "stage=part-update FAILED verdict written by wrapper rc=$rc"
     fi
     if [ -s /run/part-screen.log ]; then
+        # Let the painter finish its FAILED hold / DRM retry first
+        # (bounded 35 s) so the copy and persist carry its verdict,
+        # not a snapshot from before it. A 5/5 status keeps the
+        # painter running by design: verdict-wait only there.
+        if grep -q '^FAILED' /run/part-status 2>/dev/null; then
+            part_screen_settle exit
+        else
+            part_screen_settle verdict
+        fi
         saved=
         if grep -q ' /part-update-new ' /proc/mounts 2>/dev/null; then
             mkdir -p /part-update-new/root 2>/dev/null &&
@@ -90,9 +134,19 @@ part_update_run() {
     [ -f "$mp/.e5-update/request" ] || { umount "$mp"; return 0; }
     . /etc/part-progress.sh
     part_progress_start
+    # A confirmed update request is being acted on: the initramfs 300 s
+    # safety timer must not reboot mid-update (verify+write+fsck can
+    # exceed it), mirroring part-prepare. Safe here because every
+    # return-to-normal-boot path (no pending file, unmountable root, no
+    # request file) is above this point; from here the run only returns
+    # 1 (parked failure, part_fail also touches stay) or reboots.
+    touch /run/stay
     # Animated panel page (best-effort): without it the bootloader logo
     # sits there for minutes and the update looks hung.
-    [ ! -x /bin/part-screen.sh ] || /bin/part-screen.sh >/run/part-screen.log 2>&1 &
+    if [ -x /bin/part-screen.sh ]; then
+        /bin/part-screen.sh >/run/part-screen.log 2>&1 &
+        echo $! > /run/part-screen.pid
+    fi
     echo '1/5 checking offline update' > /run/part-status
     node=${dev##*/}; disk=$(e5_storage_root_disk "$node") || return 1
     for kv in $(cat "$mp/.e5-update/request"); do
@@ -272,7 +326,10 @@ part_update_run() {
     # Snapshot as late as the mount allows (the painter may still be in
     # its 30 s DRM retry at 4/5; copying then would miss the outcome),
     # after the manifest so /root is not part of the readback check.
-    # Best-effort: never fail the update over diagnostics.
+    # Best-effort: never fail the update over diagnostics. Settle first
+    # (bounded 35 s, usually instant once a present verdict is logged)
+    # so the snapshot does not predate the painter's verdict.
+    part_screen_settle verdict
     mkdir -p "$new/root" && cp /run/part-screen.log "$new/root/part-screen.log" 2>/dev/null || true
     sync
     umount "$new" || { part_fail 'new root unmount'; return 1; }

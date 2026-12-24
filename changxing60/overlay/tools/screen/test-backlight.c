@@ -70,6 +70,11 @@ static void reset(void)
 	menu_busy = 0;
 	menu_was_dark = 0;
 	menu_was_screen_on = 1;
+	action_until_ms = 0;
+	action_started_ms = 0;
+	action_is_toggle = 0;
+	closed_seen = 0;
+	ux_force_closed = 0;
 	pwr_down_ms = 0;
 	pwr_long_fired = 0;
 	bl_idle_dark = 0;
@@ -350,6 +355,79 @@ int main(void)
 	wan_rx += 125000000;          /* traffic that passed while dark */
 	update_rates();
 	expect(rate_down_mbps, 0, "rate: dark traffic not averaged in");
+
+	/* --- review44 regressions ------------------------------------------- */
+	/* Queued events keep their own timing: a 1 s hold drained late is
+	 * a hold (no blank), a 100 ms press drained late is a press. */
+	reset();
+	handle_key_at(KEY_POWER, 1, mono_ms() - 2000);
+	handle_key_at(KEY_POWER, 0, mono_ms() - 1000);
+	expect(bl_idle_dark, 0, "queued long hold does not blank");
+	handle_key_at(KEY_POWER, 1, mono_ms() - 2000);
+	handle_key_at(KEY_POWER, 0, mono_ms() - 1900);
+	expect(bl_idle_dark, 1, "queued short press still toggles");
+
+	/* Lost release: the press is forgotten after the cap, but a late
+	 * release still confirms nothing. */
+	reset();
+	long_power();
+	pwr_down_ms = mono_ms() - 6000;
+	menu_tick();
+	expect(pwr_down_ms == 0, 1, "lost release: press forgotten");
+	expect(pwr_long_fired, 1, "lost release: long_fired retained");
+
+	/* In-flight action: confirming again spawns nothing, busy shown,
+	 * menu keeps its normal 15 s timeout (not the action deadline);
+	 * Cancel still closes. */
+	reset();
+	long_power();
+	action_until_ms = mono_ms() + 200000;
+	menu_sel = 1;                   /* Power off */
+	short_power();
+	expect(menu_busy, 1, "in-flight: confirm blocked, busy shown");
+	expect(menu_until_ms > mono_ms() && menu_until_ms <= mono_ms() + MENU_TIMEOUT_MS, 1, "in-flight: menu timeout normal");
+	menu_sel = MENU_N - 1;
+	short_power();
+	expect(menu_on, 0, "in-flight: Cancel still closes menu");
+
+	/* Toggle busy: no progress file and grace past = done, even though
+	 * the cap deadline is far away (working... must not linger). */
+	reset();
+	action_is_toggle = 1;
+	action_started_ms = mono_ms() - 10000;
+	action_until_ms = mono_ms() + 170000;
+	expect(action_busy(mono_ms()), 0, "toggle done: not busy");
+	action_started_ms = mono_ms();
+	expect(action_busy(mono_ms()), 1, "toggle grace: busy");
+
+	/* External close edge sampled before the wake key: wake is not
+	 * re-blanked by the edge that was already there. */
+	reset();
+	ux_force_closed = 1;
+	closed_edge_tick();
+	expect(bl_idle_dark, 1, "external close blanks");
+	short_power();                  /* wake to look */
+	expect(bl_idle_dark, 0, "wake after external close lights");
+	closed_edge_tick();
+	expect(bl_idle_dark, 0, "wake not re-blanked by old edge");
+	ux_force_closed = 0;
+	closed_seen = 0;
+
+	/* Truncated command output is data, not failure. */
+	{
+		char buf[16];
+		int ok = run_cmd_all("printf abc; printf 'xxxxxxxxxxxxxxxxxxxx'; sleep 2",
+				     buf, sizeof buf);
+		expect(ok, 1, "truncated output accepted");
+		expect((int)strlen(buf), 15, "truncated output fills buffer");
+	}
+
+	/* Traffic cache survives an unreadable ledger. */
+	traffic_today_gb = 1.23;
+	traffic_month_gb = 4.56;
+	read_traffic();
+	expect(traffic_today_gb == 1.23 || traffic_today_gb != 0, 1,
+	       "traffic not reset on missing ledger");
 
 	if (fails) fprintf(stderr, "%d FAILED\n", fails);
 	else fprintf(stderr, "all passed\n");
