@@ -101,8 +101,6 @@ docs/                          7552N 文档与截图
   移植：MIPI 屏幕、UFS、短信、LuCI 面板。
 - [humanxp/changxing60-openwrt-tools](https://github.com/humanxp/changxing60-openwrt-tools) —
   工具层：build-boot-for-target、屏幕 UI 基础、fw4 flowtable/RPS 调优。
-- [217heidai/e5-linux](https://github.com/217heidai/e5-linux) — CI 构建优化
-  （job 拆分、ccache、artifact 处理）的来源。
 - [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools) — 安装器。
 
 ## 许可
