@@ -1,0 +1,48 @@
+--- a/tty-sdio/tty.c
++++ b/tty-sdio/tty.c
+@@ -243,6 +243,7 @@
+                               "mtty over load cut channel: %d\n",
+                               rx->channel);
+             kfree(rx->head->buf);
++            kfree(rx->head);
+             kfree(rx);
+ 
+         } while (1);
+@@ -259,7 +260,13 @@
+     struct rx_data *rx;
+ 
+     bt_wakeup_host();
++    if (!head || !head->buf || head->len < BT_SDIO_HEAD_LEN)
++        return -1;
+     block_size = ((head->buf[2] & 0x7F) << 9) + (head->buf[1] << 1) + (head->buf[0] >> 7);
++    if (block_size < 0 || block_size > head->len - BT_SDIO_HEAD_LEN) {
++        sprdwcn_bus_push_list(chn, head, tail, num);
++        return -1;
++    }
+ 
+     /*{
+         dev_unisoc_bt_info(ttyBT_dev,
+@@ -311,15 +318,21 @@
+             return -ENOMEM;
+         }
+ 
+-        rx->head = head;
+-        rx->tail = tail;
+         rx->channel = chn;
+         rx->num = num;
++        rx->head = kmalloc(sizeof(struct mbuf_t), GFP_KERNEL);
++        if (rx->head == NULL) {
++            kfree(rx);
++            sprdwcn_bus_push_list(chn, head, tail, num);
++            return -ENOMEM;
++        }
++        rx->tail = rx->head;
+         rx->head->len = (block_size) - ret;
+         rx->head->buf = kmalloc(rx->head->len, GFP_KERNEL);
+         if (rx->head->buf == NULL) {
+             dev_unisoc_bt_err(ttyBT_dev,
+                               "mtty low memory!\n");
++            kfree(rx->head);
+             kfree(rx);
+             sprdwcn_bus_push_list(chn, head, tail, num);
+             return -ENOMEM;

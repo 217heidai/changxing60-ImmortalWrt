@@ -3,6 +3,11 @@
 @@ -70 +70 @@
 -    local sum; sum=$(cat /work/patches/$3 | sha256sum | cut -d" " -f1)
 +    local sum; sum=$({ printf "%s\n" "$MODULES_REV"; cat /work/patches/$3; } | sha256sum | cut -d" " -f1)
+@@ -86,3 +86,3 @@
+ make O=/src/out-linux ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld -j"$(nproc)" M=/src/ext-sprdbt \
+-  BSP_BOARD_UNISOC_WCN_SOCKET=pcie modules >/dev/null
++  BSP_BOARD_UNISOC_WCN_SOCKET=sdio modules >/dev/null
+ bash /work/build-mali.sh >/dev/null
 @@ -95,0 +96,10 @@
 +echo "==> internal display modules (changxing60 panel)"
 +# phy-sprd-dummy (7552N usb3 dummy PHY) has no in-tree symbol; build-dummyphy.sh

@@ -663,6 +663,7 @@ set --
 docker run --rm --platform linux/arm64 \
   -v "$TOP/rootfs/overlay/opt/changxing60":/in/opt-changxing60:ro -v "$TOP/openwrt/overlay":/in/overlay:ro \
   -v "$TOP/tools":/in/tools:ro \
+  -v "$TOP/openwrt/musegadget":/in/musegadget:ro \
   -v "$TOP/openwrt/patches/fw4-sipa-offload.patch":/in/fw4-sipa-offload.patch:ro \
   -v "$TOP/openwrt/patches/fw4-old-kernel-flowtable.patch":/in/fw4-old-kernel-flowtable.patch:ro \
   -v "$TOP/openwrt/patches/wifi-scripts-no-dfs.patch":/in/wifi-scripts-no-dfs.patch:ro \
@@ -728,6 +729,32 @@ ln -sf util-linux-flock /usr/bin/flock
 test -x /usr/bin/flock
 # No interpreter, no python3 -- that has cost time twice now (a one-off check with no way to run it).
 apk_retry add python3-light >/dev/null
+# Muse Gadget SDK (latest, pinned): full python3 + cryptography + dbus-fast
+# from the feed, SDK + websockets vendored at build time with sha256 pins.
+# ble_server.py is our dbus-fast port (overlay/openwrt/musegadget/), replacing
+# the SDK dbus-python/GLib original -- ImmortalWrt has no python3-dbus/gi.
+# Pairing uses its own Bluetooth; state in /etc/musegadget (kept
+# across menu-6 via sysupgrade.conf). Commands run as root by owner choice.
+apk_retry add python3 python3-cryptography python3-dbus-fast >/dev/null
+MUSE_SDK_REV=cfb626ae3accf8a4318f892ef7febc1e2c67dc26
+MUSE_SDK_SHA256=689e8fb732be66c7aa55b8b78752468edd1f1cf24ce9ae0102ebd573fc016010
+WEBSOCKETS_SHA256=f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f
+mkdir -p /usr/lib/musegadget /etc/musegadget/commands.d
+chmod 700 /etc/musegadget
+curl -fsL -o /tmp/muse-sdk.tar.gz "https://github.com/meta/muse-gadget-sdk/archive/$MUSE_SDK_REV.tar.gz" || { echo "build-rootfs: muse sdk download failed" >&2; exit 1; }
+echo "$MUSE_SDK_SHA256  /tmp/muse-sdk.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: muse sdk sha256 mismatch" >&2; exit 1; }
+tar -xzf /tmp/muse-sdk.tar.gz -C /tmp "muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" || { echo "build-rootfs: muse sdk extract failed" >&2; exit 1; }
+cp -r "/tmp/muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" /usr/lib/musegadget/
+cp /in/musegadget/ble_server.py /usr/lib/musegadget/musegadget/ble_server.py
+curl -fsL -o /tmp/websockets.whl "https://files.pythonhosted.org/packages/py3/w/websockets/websockets-15.0.1-py3-none-any.whl" || { echo "build-rootfs: websockets download failed" >&2; exit 1; }
+echo "$WEBSOCKETS_SHA256  /tmp/websockets.whl" | sha256sum -c - >/dev/null || { echo "build-rootfs: websockets sha256 mismatch" >&2; exit 1; }
+python3 -m zipfile -e /tmp/websockets.whl /usr/lib/musegadget/
+rm -rf /tmp/muse-sdk.tar.gz /tmp/websockets.whl "/tmp/muse-gadget-sdk-$MUSE_SDK_REV"
+printf "#!/bin/sh\nexport PYTHONPATH=/usr/lib/musegadget\nexport MUSEGADGET_STATE_DIR=/etc/musegadget\nexec python3 -m musegadget \"\$@\"\n" > /usr/bin/musegadget
+chmod +x /usr/bin/musegadget
+# BlueZ GATT MTU: Android pairing fails at the Wi-Fi step without 256.
+sed -i "s/^#ExchangeMTU = 517/ExchangeMTU = 256/" /etc/bluetooth/main.conf
+grep -qx "ExchangeMTU = 256" /etc/bluetooth/main.conf || { echo "build-rootfs: ExchangeMTU not set" >&2; exit 1; }
 # ujail drops CAP_PERFMON (38), which this 5.4 kernel does not know: jailed services (dnsmasq, ntpd) crash-loop.
 # Online firmware upgrades flash whole-disk armsr images: that would overwrite the eMMC, so remove them.
 # Delete one package at a time: a single apk del naming a package that is not installed (owut) or is
@@ -1436,7 +1463,8 @@ grep -qx "changxing60-overlay v1 $MU300_REV $FLAVOUR $VER $OVERLAY_SHA" $R/etc/c
   grep -qx "/opt/changxing60/charge-cap" $R/etc/sysupgrade.conf &&
   grep -qx "/opt/changxing60/charge-floor" $R/etc/sysupgrade.conf &&
   grep -qx "/etc/changxing60/bdaddr" $R/etc/sysupgrade.conf &&
-  grep -qx "/etc/changxing60/bluetooth.conf" $R/etc/sysupgrade.conf; } 2>/dev/null || { echo "build-rootfs: etc/sysupgrade.conf missing or incomplete" >&2; exit 1; }
+  grep -qx "/etc/changxing60/bluetooth.conf" $R/etc/sysupgrade.conf &&
+  grep -qx "/etc/musegadget/" $R/etc/sysupgrade.conf; } 2>/dev/null || { echo "build-rootfs: etc/sysupgrade.conf missing or incomplete" >&2; exit 1; }
 # ufi-tools hard gate: runtime, console, init and the backend shims must ship.
 test -x $R/usr/bin/ufi-vroot || { echo "build-rootfs: ufi-vroot missing" >&2; exit 1; }
 test -e $R/usr/share/ufi-tools/www/index.html || { echo "build-rootfs: ufi-tools console missing" >&2; exit 1; }
