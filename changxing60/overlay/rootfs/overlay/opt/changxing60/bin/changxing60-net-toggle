@@ -131,7 +131,10 @@ WDT_DISABLE=${CHANGXING60_NET_TOGGLE_WDT_DISABLE:-/proc/sprd_hang_debug/wdt_disa
 POWER_STATE=${CHANGXING60_NET_TOGGLE_POWER_STATE:-/sys/power/state}
 RTC_WAKEALARM=${CHANGXING60_NET_TOGGLE_RTC_WAKEALARM:-/sys/class/rtc/rtc0/wakealarm}
 SELF=${CHANGXING60_NET_TOGGLE_SELF:-$0}
-for _v in WIFI_TIMEOUT AT_TIMEOUT OPEN_VERIFY LOCK_WAIT WIFI_LOCK_WAIT STANDBY_SLEEP; do
+STANDBY_SETTLE=${CHANGXING60_NET_TOGGLE_STANDBY_SETTLE:-15}
+STANDBY_BACKOFF=${CHANGXING60_NET_TOGGLE_STANDBY_BACKOFF:-300}
+PROC=${CHANGXING60_NET_TOGGLE_PROC:-/proc}
+for _v in WIFI_TIMEOUT AT_TIMEOUT OPEN_VERIFY LOCK_WAIT WIFI_LOCK_WAIT STANDBY_SLEEP STANDBY_SETTLE STANDBY_BACKOFF; do
 	eval "_n=\$$_v"
 	case $_n in ''|*[!0-9]*) eval "$_v=30" ;; esac
 done
@@ -852,12 +855,25 @@ governors_powersave() {
 # 1 s slices: a TERM (open stopping us) is only acted on between
 # foreground children, so one long sleep would delay the stop -- and
 # open -- by its whole length.
-standby_wait() { # $1 = seconds
-	_i=0
-	while [ "$_i" -lt "$1" ]; do
+standby_wait() { # $1 = seconds; own counter name: callers loop on theirs
+	_sw=0
+	while [ "$_sw" -lt "$1" ]; do
 		sleep 1 9<&-
-		_i=$((_i + 1))
+		_sw=$((_sw + 1))
 	done
+}
+
+# A pidfile number alone is not identity: after a kill -9/OOM the pid
+# can be reused by a long-lived daemon, and open must never TERM/KILL
+# it (nor close skip launching because it "already runs"). Require a
+# sane pid whose cmdline is this script's standby loop.
+standby_pid_alive() { # $1 = pid
+	case $1 in ''|*[!0-9]*|0|1) return 1 ;; esac
+	kill -0 "$1" 2>/dev/null || return 1
+	case $(tr '\0' ' ' < "$PROC/$1/cmdline" 2>/dev/null) in
+	*changxing60-net-toggle*standby*) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 usb_online() {
@@ -881,15 +897,34 @@ screen_lit() {
 # on loop exit: a lengthened/disabled watchdog must never leak into
 # normal operation, where it is the hang self-rescue.
 wdf_restore() {
-	echo 0 > "$WDT_DISABLE" 2>/dev/null
+	# Timeout first, then re-enable: enabling first would reload the
+	# counter at the lengthened value. Verify both readbacks; a
+	# failed restore must be loud, not leak silently.
 	echo 40 > "$WDF_TIMEOUT" 2>/dev/null
-	return 0
+	echo 0 > "$WDT_DISABLE" 2>/dev/null
+	_bad=0
+	if [ -e "$WDF_TIMEOUT" ]; then
+		case $(cat "$WDF_TIMEOUT" 2>/dev/null) in
+		*"timeout=40 "*) ;;
+		*) _bad=1 ;;
+		esac
+	fi
+	if [ -e "$WDT_DISABLE" ] && [ "$(cat "$WDT_DISABLE" 2>/dev/null)" != 0 ]; then
+		_bad=1
+	fi
+	[ "$_bad" = 0 ] || log "standby: wdf_restore FAILED (watchdog may stay lengthened/disabled)"
+	return "$_bad"
 }
 
 standby_cleanup() {
-	wdf_restore
-	rm -f "$STANDBY_MARKER"
-	[ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$$" ] && rm -f "$STANDBY_PID"
+	# Only the loop that owns the pidfile restores the watchdog: a
+	# duplicate loop exiting must not cut a sleeping peer's lengthened
+	# timeout back to 40 s and reset the box mid-mem.
+	_owner=$(cat "$STANDBY_PID" 2>/dev/null)
+	if [ -z "$_owner" ] || [ "$_owner" = "$$" ]; then
+		wdf_restore
+		rm -f "$STANDBY_MARKER" "$STANDBY_PID"
+	fi
 	return 0
 }
 
@@ -902,13 +937,19 @@ standby_sleep_once() {
 	# show the new timeout; a refused write falls back to full
 	# disable (hung resume then needs a long power press).
 	_want=$((STANDBY_SLEEP + 300))
-	_disabled=0
 	echo "$_want" > "$WDF_TIMEOUT" 2>/dev/null
 	case $(cat "$WDF_TIMEOUT" 2>/dev/null) in
-	*"timeout=$_want"*) log "standby: wdf_timeout lengthened to $_want" ;;
+	*"timeout=$_want "*) log "standby: wdf_timeout lengthened to $_want" ;;
 	*)
+		# Protection must be verified before mem: an unverified
+		# fallback is the measured ~25 s watchdog reset.
 		log "standby: wdf_timeout=$_want refused, falling back to wdt_disable"
-		echo 1 > "$WDT_DISABLE" 2>/dev/null && _disabled=1
+		echo 1 > "$WDT_DISABLE" 2>/dev/null
+		if [ "$(cat "$WDT_DISABLE" 2>/dev/null)" != 1 ]; then
+			log "standby: wdt_disable unverified, NOT entering mem"
+			wdf_restore
+			return 1
+		fi
 		;;
 	esac
 	_attempt=0
@@ -917,8 +958,13 @@ standby_sleep_once() {
 		[ -e "$FLAG" ] || break
 		usb_online && break
 		_attempt=$((_attempt + 1))
+		_alarm=$(($(date +%s) + STANDBY_SLEEP))
 		echo 0 > "$RTC_WAKEALARM" 2>/dev/null
-		echo $(($(date +%s) + STANDBY_SLEEP)) > "$RTC_WAKEALARM" 2>/dev/null
+		echo "$_alarm" > "$RTC_WAKEALARM" 2>/dev/null
+		if [ "$(cat "$RTC_WAKEALARM" 2>/dev/null)" != "$_alarm" ]; then
+			log "standby: wakealarm unverified, NOT entering mem"
+			break
+		fi
 		sync
 		_t0=$(date +%s)
 		if echo mem > "$POWER_STATE" 2>/dev/null; then
@@ -935,12 +981,17 @@ standby_sleep_once() {
 
 standby() {
 	_old=$(cat "$STANDBY_PID" 2>/dev/null)
-	if [ -n "$_old" ] && [ "$_old" != "$$" ] && kill -0 "$_old" 2>/dev/null; then
+	if [ -n "$_old" ] && [ "$_old" != "$$" ] && standby_pid_alive "$_old"; then
 		log "standby: already running (pid $_old)"
 		return 0
 	fi
 	printf '%s\n' "$$" > "$STANDBY_PID" 2>/dev/null
 	: > "$STANDBY_MARKER" 2>/dev/null
+	# A predecessor killed -9 (EXIT trap never ran) may have leaked a
+	# lengthened/disabled watchdog and a stale wakealarm: clear both
+	# before this loop can sleep. Safe here: no peer loop is alive.
+	wdf_restore
+	echo 0 > "$RTC_WAKEALARM" 2>/dev/null
 	trap standby_cleanup EXIT
 	trap 'exit 0' INT TERM
 	log "standby: loop start (sleep ${STANDBY_SLEEP}s/round)"
@@ -953,7 +1004,7 @@ standby() {
 			continue
 		fi
 		# Let the SIPA release alarm expire before suspend.
-		standby_wait 15
+		standby_wait "$STANDBY_SETTLE"
 		[ -e "$FLAG" ] || break
 		if usb_online || screen_lit; then
 			continue
@@ -961,11 +1012,11 @@ standby() {
 		if ! standby_sleep_once; then
 			# Refused 5 times: back off awake-closed a while
 			# instead of spinning on EBUSY.
-			log "standby: mem refused, backing off 300s awake-closed"
-			_i=0
-			while [ "$_i" -lt 60 ] && [ -e "$FLAG" ]; do
+			log "standby: mem refused, backing off ${STANDBY_BACKOFF}s awake-closed"
+			_bo=0
+			while [ "$_bo" -lt "$STANDBY_BACKOFF" ] && [ -e "$FLAG" ]; do
 				standby_wait 5
-				_i=$((_i + 1))
+				_bo=$((_bo + 5))
 			done
 		fi
 	done
@@ -976,28 +1027,53 @@ standby() {
 launch_standby() {
 	[ "$STANDBY" = 1 ] || return 0
 	_old=$(cat "$STANDBY_PID" 2>/dev/null)
-	if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
+	if [ -n "$_old" ] && standby_pid_alive "$_old"; then
 		return 0
 	fi
 	nohup "$SELF" standby >>"$LOG" 2>&1 8<&- 9<&- &
-	log "standby: launched (pid $!)"
+	_new=$!
+	# Handshake: close releases the toggle lock on return, so the
+	# pidfile must name the new loop before that -- otherwise an
+	# immediate open reads an empty/stale pid, misses the loop, and
+	# the loop can mem-suspend the box after open completed.
+	_i=0
+	while [ "$_i" -lt 20 ]; do
+		[ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$_new" ] && break
+		kill -0 "$_new" 2>/dev/null || break
+		nap 0.1
+		_i=$((_i + 1))
+	done
+	if [ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$_new" ]; then
+		log "standby: launched (pid $_new)"
+	else
+		log "standby: launch unconfirmed (pid $_new, pidfile '$(cat "$STANDBY_PID" 2>/dev/null)')"
+	fi
 	return 0
 }
 
 stop_standby() {
 	_old=$(cat "$STANDBY_PID" 2>/dev/null)
-	[ -n "$_old" ] || return 0
-	if kill -0 "$_old" 2>/dev/null; then
+	if [ -n "$_old" ] && standby_pid_alive "$_old"; then
 		kill "$_old" 2>/dev/null
 		_i=0
-		while [ "$_i" -lt 50 ] && kill -0 "$_old" 2>/dev/null; do
+		while [ "$_i" -lt 50 ] && standby_pid_alive "$_old"; do
 			nap 0.1
 			_i=$((_i + 1))
 		done
-		kill -9 "$_old" 2>/dev/null
-		log "standby: stopped (pid $_old)"
+		# Re-verify identity before KILL: the loop may have exited
+		# and its pid been reused inside the wait.
+		if standby_pid_alive "$_old"; then
+			kill -9 "$_old" 2>/dev/null
+			log "standby: stopped (pid $_old, SIGKILL)"
+		else
+			log "standby: stopped (pid $_old)"
+		fi
+	elif [ -n "$_old" ]; then
+		log "standby: stale pidfile ($_old not a standby loop), not signalling it"
 	fi
 	rm -f "$STANDBY_PID" "$STANDBY_MARKER"
+	# Always, even with no pidfile: a kill -9'd loop's lengthened or
+	# disabled watchdog must not leak into normal operation.
 	wdf_restore
 	return 0
 }
@@ -1178,6 +1254,12 @@ open() {
 # wifi restore (with wifi up/down) runs instead. Not a mid-boot
 # recovery -- that is `open`.
 reconcile() {
+	# Boot only: no standby loop runs yet this boot, so a watchdog a
+	# previous boot's loop leaked (kill -9, then reboot) and its
+	# wakealarm are safe -- and necessary -- to clear here rather
+	# than assuming the driver resets them on warm reboot.
+	wdf_restore
+	echo 0 > "$RTC_WAKEALARM" 2>/dev/null
 	if [ -e "$FLAG" ]; then
 		log "reconcile: closed this boot, nothing to do"
 		return 0
