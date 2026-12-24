@@ -1,5 +1,5 @@
 #!/bin/sh
-# changxing60-net-toggle close|open|status|reconcile -- extreme power saving
+# changxing60-net-toggle close|open|status|reconcile|standby -- extreme power saving
 # from the panel: hotspot off, modem radio off, CPU governors at powersave;
 # and back.
 #
@@ -10,6 +10,14 @@
 #              failures aggregated; flag/state cleared only when all three
 #              verifiably landed, so a retry still knows the saved values
 #   status     print closed|open; exit 0 = closed, 1 = open, 2 = usage error
+#   standby    deep-standby loop, launched detached by a successful close
+#              (never by hand): while closed, unplugged and dark, sleep
+#              mem in 1 h RTC-heartbeat rounds (~26 mA measured 2026-12-24
+#              vs ~56 mA awake-closed). Key wake lights the panel and the
+#              loop waits for dark before re-sleeping; USB/charge wake (or
+#              being plugged in at all) holds it awake-closed so ssh/UFI
+#              stay reachable. open stops it first. It does NOT hold the
+#              toggle lock -- open must never queue behind a sleeping loop.
 #   reconcile  boot only (changxing60-hw S12, before netifd): a state file
 #              with no /run flag means the box rebooted (or was upgraded)
 #              while closed -- put the wifi UCI back so this boot comes up
@@ -108,7 +116,22 @@ LOCK_WAIT=${CHANGXING60_NET_TOGGLE_LOCK_WAIT:-900}
 # Worst wifi-lock holder is a hotspot-watch repair: down+up under their
 # 30 s timeouts, the 2 s gap and the 15 s settle.
 WIFI_LOCK_WAIT=${CHANGXING60_NET_TOGGLE_WIFI_LOCK_WAIT:-120}
-for _v in WIFI_TIMEOUT AT_TIMEOUT OPEN_VERIFY LOCK_WAIT WIFI_LOCK_WAIT; do
+# Deep standby (see header). The AP watchdog (sprd-wdt-fiq) has no
+# /dev/watchdog and procd's ubus timeout never reaches it: freeze/mem
+# stop its feeder hrtimers and it resets the box ~25 s in (measured
+# 2026-12-24, bootcause "ap watchdog"). wdf_timeout lengthens it past
+# one sleep round so a hung resume still self-resets; wdt_disable is
+# the fallback if the lengthen write is refused.
+STANDBY=${CHANGXING60_NET_TOGGLE_STANDBY:-1}
+STANDBY_SLEEP=${CHANGXING60_NET_TOGGLE_STANDBY_SLEEP:-3600}
+STANDBY_PID=${CHANGXING60_NET_TOGGLE_STANDBY_PID:-/run/changxing60-standby.pid}
+STANDBY_MARKER=${CHANGXING60_NET_TOGGLE_STANDBY_MARKER:-/run/changxing60-standby}
+WDF_TIMEOUT=${CHANGXING60_NET_TOGGLE_WDF_TIMEOUT:-/proc/sprd_hang_debug/wdf_timeout}
+WDT_DISABLE=${CHANGXING60_NET_TOGGLE_WDT_DISABLE:-/proc/sprd_hang_debug/wdt_disable}
+POWER_STATE=${CHANGXING60_NET_TOGGLE_POWER_STATE:-/sys/power/state}
+RTC_WAKEALARM=${CHANGXING60_NET_TOGGLE_RTC_WAKEALARM:-/sys/class/rtc/rtc0/wakealarm}
+SELF=${CHANGXING60_NET_TOGGLE_SELF:-$0}
+for _v in WIFI_TIMEOUT AT_TIMEOUT OPEN_VERIFY LOCK_WAIT WIFI_LOCK_WAIT STANDBY_SLEEP; do
 	eval "_n=\$$_v"
 	case $_n in ''|*[!0-9]*) eval "$_v=30" ;; esac
 done
@@ -824,6 +847,161 @@ governors_powersave() {
 	return 0
 }
 
+# --- deep standby ----------------------------------------------------------
+
+# 1 s slices: a TERM (open stopping us) is only acted on between
+# foreground children, so one long sleep would delay the stop -- and
+# open -- by its whole length.
+standby_wait() { # $1 = seconds
+	_i=0
+	while [ "$_i" -lt "$1" ]; do
+		sleep 1 9<&-
+		_i=$((_i + 1))
+	done
+}
+
+usb_online() {
+	for _f in /sys/class/power_supply/usb/online \
+		/sys/class/power_supply/ac/online \
+		/sys/class/power_supply/bq2560x_charger/online; do
+		[ "$(cat "$_f" 2>/dev/null)" = 1 ] && return 0
+	done
+	return 1
+}
+
+screen_lit() {
+	for _f in /sys/class/backlight/*/brightness; do
+		_v=$(cat "$_f" 2>/dev/null)
+		case $_v in ''|*[!0-9]*) ;; *) [ "$_v" -gt 0 ] && return 0 ;; esac
+	done
+	return 1
+}
+
+# Restore the AP watchdog to its stock 40 s. Called on every wake and
+# on loop exit: a lengthened/disabled watchdog must never leak into
+# normal operation, where it is the hang self-rescue.
+wdf_restore() {
+	echo 0 > "$WDT_DISABLE" 2>/dev/null
+	echo 40 > "$WDF_TIMEOUT" 2>/dev/null
+	return 0
+}
+
+standby_cleanup() {
+	wdf_restore
+	rm -f "$STANDBY_MARKER"
+	[ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$$" ] && rm -f "$STANDBY_PID"
+	return 0
+}
+
+# One mem round. EBUSY is expected sometimes (alarmtimer refuses when
+# an alarm is <2 s out; dwc3 refuses while USB is plugged): variable
+# gaps dodge the 3 s SIPA release-alarm phase. Returns 0 if it slept,
+# 1 if every attempt was refused (caller backs off awake-closed).
+standby_sleep_once() {
+	# Lengthen, don't disable: sleep + 300 s margin. Readback must
+	# show the new timeout; a refused write falls back to full
+	# disable (hung resume then needs a long power press).
+	_want=$((STANDBY_SLEEP + 300))
+	_disabled=0
+	echo "$_want" > "$WDF_TIMEOUT" 2>/dev/null
+	case $(cat "$WDF_TIMEOUT" 2>/dev/null) in
+	*"timeout=$_want"*) log "standby: wdf_timeout lengthened to $_want" ;;
+	*)
+		log "standby: wdf_timeout=$_want refused, falling back to wdt_disable"
+		echo 1 > "$WDT_DISABLE" 2>/dev/null && _disabled=1
+		;;
+	esac
+	_attempt=0
+	for _gap in 0 3 7 11 5; do
+		[ "$_gap" -gt 0 ] && standby_wait "$_gap"
+		[ -e "$FLAG" ] || break
+		usb_online && break
+		_attempt=$((_attempt + 1))
+		echo 0 > "$RTC_WAKEALARM" 2>/dev/null
+		echo $(($(date +%s) + STANDBY_SLEEP)) > "$RTC_WAKEALARM" 2>/dev/null
+		sync
+		_t0=$(date +%s)
+		if echo mem > "$POWER_STATE" 2>/dev/null; then
+			_slept=$(($(date +%s) - _t0))
+			wdf_restore
+			log "standby: slept ${_slept}s (target ${STANDBY_SLEEP}s, attempt $_attempt)"
+			return 0
+		fi
+		log "standby: mem attempt $_attempt refused (EBUSY)"
+	done
+	wdf_restore
+	return 1
+}
+
+standby() {
+	_old=$(cat "$STANDBY_PID" 2>/dev/null)
+	if [ -n "$_old" ] && [ "$_old" != "$$" ] && kill -0 "$_old" 2>/dev/null; then
+		log "standby: already running (pid $_old)"
+		return 0
+	fi
+	printf '%s\n' "$$" > "$STANDBY_PID" 2>/dev/null
+	: > "$STANDBY_MARKER" 2>/dev/null
+	trap standby_cleanup EXIT
+	trap 'exit 0' INT TERM
+	log "standby: loop start (sleep ${STANDBY_SLEEP}s/round)"
+	while [ -e "$FLAG" ]; do
+		# Plugged in or panel lit: stay awake-closed. Polling is
+		# also the re-entry path -- unplug / idle-dark is picked
+		# up here without needing another close edge.
+		if usb_online || screen_lit; then
+			standby_wait 5
+			continue
+		fi
+		# Let the SIPA release alarm expire before suspend.
+		standby_wait 15
+		[ -e "$FLAG" ] || break
+		if usb_online || screen_lit; then
+			continue
+		fi
+		if ! standby_sleep_once; then
+			# Refused 5 times: back off awake-closed a while
+			# instead of spinning on EBUSY.
+			log "standby: mem refused, backing off 300s awake-closed"
+			_i=0
+			while [ "$_i" -lt 60 ] && [ -e "$FLAG" ]; do
+				standby_wait 5
+				_i=$((_i + 1))
+			done
+		fi
+	done
+	log "standby: loop end (no longer closed)"
+	return 0
+}
+
+launch_standby() {
+	[ "$STANDBY" = 1 ] || return 0
+	_old=$(cat "$STANDBY_PID" 2>/dev/null)
+	if [ -n "$_old" ] && kill -0 "$_old" 2>/dev/null; then
+		return 0
+	fi
+	nohup "$SELF" standby >>"$LOG" 2>&1 8<&- 9<&- &
+	log "standby: launched (pid $!)"
+	return 0
+}
+
+stop_standby() {
+	_old=$(cat "$STANDBY_PID" 2>/dev/null)
+	[ -n "$_old" ] || return 0
+	if kill -0 "$_old" 2>/dev/null; then
+		kill "$_old" 2>/dev/null
+		_i=0
+		while [ "$_i" -lt 50 ] && kill -0 "$_old" 2>/dev/null; do
+			nap 0.1
+			_i=$((_i + 1))
+		done
+		kill -9 "$_old" 2>/dev/null
+		log "standby: stopped (pid $_old)"
+	fi
+	rm -f "$STANDBY_PID" "$STANDBY_MARKER"
+	wdf_restore
+	return 0
+}
+
 # --- close / open ----------------------------------------------------------
 
 # Every restore step attempted, failures aggregated; flag/state cleared
@@ -886,6 +1064,7 @@ reassert_closed() {
 	marker_user || { log "close: no user down-marker after re-assert"; _re_bad=1; }
 	if [ "$_re_bad" = 0 ]; then
 		log "close: already closed, off state re-asserted"
+		launch_standby
 	else
 		log "close: re-assert incomplete, flag/state kept -- run open to recover"
 	fi
@@ -927,6 +1106,7 @@ close() {
 	fi
 	if [ -z "$_fail" ]; then
 		log "close: done (wan ifdown follows via at helper)"
+		launch_standby
 		return 0
 	fi
 
@@ -966,6 +1146,7 @@ close() {
 }
 
 open() {
+	stop_standby
 	if [ ! -e "$FLAG" ]; then
 		if [ -e "$STATE" ]; then
 			recover_residue
@@ -1028,13 +1209,17 @@ case "${1:-}" in
 status)
 	if [ -e "$FLAG" ]; then echo closed; exit 0; else echo open; exit 1; fi
 	;;
+standby)
+	# No toggle lock: open must never queue behind this loop.
+	standby
+	;;
 close|open|reconcile)
-	[ $# -eq 1 ] || { echo "usage: changxing60-net-toggle close|open|status|reconcile" >&2; exit 2; }
+	[ $# -eq 1 ] || { echo "usage: changxing60-net-toggle close|open|status|reconcile|standby" >&2; exit 2; }
 	take_lock "$1" || { log "$1: cannot take $LOCK"; exit 1; }
 	"$1"
 	;;
 *)
-	echo "usage: changxing60-net-toggle close|open|status|reconcile" >&2
+	echo "usage: changxing60-net-toggle close|open|status|reconcile|standby" >&2
 	exit 2
 	;;
 esac
