@@ -1,6 +1,6 @@
 #!/bin/sh
 # Bring up the SC2355 (Marlin3) Bluetooth controller for BlueZ.
-# sprdbt_tty exposes the controller as an H4 tty (/dev/ttyBT0) over the shared WCN PCIe link;
+# sprdbt_tty exposes the controller as an H4 tty (/dev/ttyBT0) over the shared WCN SDIO link;
 # changxing60-bt-init uploads the vendor PSKey/RF blocks (bt_configure_*.ini from Android's /vendor/etc)
 # and exec'd btattach keeps the hci_uart line discipline attached for as long as the service runs.
 set -e
