@@ -1,99 +1,110 @@
 # changxing60-ImmortalWrt
 
-ImmortalWrt for the ZTE 7552N 畅行60 (Unisoc T760 / UMS9620), built on
-[dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux).
+中兴畅行60（ZTE 7552N / P720S20，Unisoc UMS9620 / T760）的 ImmortalWrt 固件，
+定位是 **WiFi 热点**：保留屏幕、调试工具和热点必需功能，砍掉相机、通话音频、
+触摸、震动、状态灯等无关功能。
 
-This repository contains **only the 7552N difference** (an overlay). It does
-not fork or vendor mu300-linux: mu300-linux is fetched at build time at a
-pinned revision, the overlay is applied on top, and then the normal mu300
-build runs. Following mu300 upstream is a version bump, not a merge.
+本仓库只保存 7552N 的差异层（overlay），不 fork、不内置
+[dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux)：构建时按
+`mu300-rev.txt` 锁定的版本拉取 mu300，叠加 overlay 后走 mu300 的正常构建。
+跟随上游是改版本号，不是做 merge。
 
-## What it builds
+## 当前状态
 
-- **System:** ImmortalWrt 25.12.2 (default; OpenWrt 25.12.6 still builds with
-  `MU300_FLAVOUR=openwrt`), armsr/armv8 rootfs plus the 7552N overlay.
-- **Kernel:** vendor 5.4.254 (the production kernel for this device; the
-  screen, audio, SMS and amplifier depend on it). Mainline 6.18 is an
-  experimental line only (`mainline-7552n/`).
-- **Device:** ZTE 7552N / P720S20, UMS9620. Boots beside stock Android in the
-  spare A/B slot, no repartitioning, no `boot_a` write, no GPT change.
-- **Install / update:** with [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools),
-  using the existing `changxing60` profile (`adapter=e5`, `profile=changxing60`,
-  `kernel=e5-boot-v2`, `layout=e5root-ext4`). Management at `192.168.9.1`,
-  default `root` / `root` (change the password after first login).
-  Menu-6 offline update keeps settings but has **no rollback**: power loss
-  while the rootfs is being replaced destroys the old root; recovery is a
-  menu-3 reinstall. Keep the device plugged in during an update.
+- **系统**：ImmortalWrt 25.12.2（默认），armsr/armv8 rootfs + 7552N overlay；
+  OpenWrt 25.12.6 仍可用 `MU300_FLAVOUR=openwrt` 构建。
+- **内核**：厂商 5.4.254（生产内核，屏幕/短信/基带/WiFi 依赖它）。
+  主线 6.18 实验线已于 2026-12-21 放弃，不在本仓库构建范围内。
+- **安装方式**：与原厂 Android 并存于 A/B 空闲槽，不重新分区、不写 `boot_a`、
+  不改 GPT。用 [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools)
+  的 `changxing60` profile 安装（`adapter=e5`、`profile=changxing60`、
+  `kernel=e5-boot-v2`、`layout=e5root-ext4`；这些 e5 命名是安装器契约，必须保留）。
+- **管理地址**：`192.168.9.1`（USB NCM / 管理口），热点网段 `192.168.8.0/24`，
+  默认 `root` / `root`，首次登录后请改密码。UFI 控制台在 `:2333`，默认密码也请改。
+- **更新**：菜单 6 离线更新，保留设置（复用 OpenWrt 官方备份清单），但
+  **没有回滚**：替换 rootfs 时断电会损坏旧系统，恢复靠菜单 3 重装。更新时保持供电。
 
-## Build locally
+## 功能
+
+- **热点**：5GHz WiFi（默认 VHT40、信道 36），SSID 按工厂 MAC 后缀生成；
+  蜂窝默认锁 4G（UFI 页面可改 5G），频段按运营商自动勾选、只勾选不自动锁定。
+- **屏幕 UX**（480×854 竖屏、深色、中文）：主屏（热点二维码、速率/时长/流量四宫格、
+  安卓式顶栏）、无互联网、网络关闭、电源菜单、更新中、更新失败六屏；
+  60 秒自动熄屏，熄屏后零周期唤醒。
+- **关闭网络 / 深度待机**：电源菜单第一项。关闭 = 关 WiFi（WCN 断电）+
+  关移动射频（`AT+SFUN=5`）+ CPU 最低频 + 立即熄屏；随后自动进入 mem 深度待机
+  （RTC 每小时心跳，按键唤醒亮屏、插线保持唤醒保 ssh）。
+  实测（熄屏、拔 USB）：联网约 259mA → 关闭网络约 56–62mA → 深度待机约 26mA。
+  开启后 WiFi + 蜂窝约 7–16 秒恢复；关闭状态下重启会自动恢复联网（reconcile）。
+- **UFI 控制台**（:2333）：充电控制（起充/停充阈值）、短信收发、流量历史
+  （只算蜂窝）、基站列表、频段/网络选择、WiFi 设置。WiFi 页只保留有真实消费者的项，
+  厂商 hostapd 不支持的 WPA3/OWE/6GHz/160MHz 会被拒绝。
+- **其它**：PassWall（Xray）、LuCI、短信守护、关机掉电修复（照搬安卓高级关机，
+  过夜约掉 1%）、日志降噪、守护进程去 fork/AT 唤醒削减。
+- **已知限制**：蓝牙从未启动成功（WCN SDIO 故障），自启保持禁用，暂缓处理；
+  WAN 数据面偶发楔死（注册/PDP 正常但流量不通），守护会自愈重启 CP。
+
+## 截图
+
+![changxing60 UX：主屏、无互联网、网络关闭、电源菜单、更新中、更新失败](docs/screenshots/changxing60-ux.png)
+
+![UFI-TOOLS 控制台：充电控制与设备监控](docs/screenshots/changxing60-ufi.png)
+
+![LuCI 状态](docs/screenshots/luci-status.png)
+
+## 本地构建
 
 ```
 git clone https://github.com/217heidai/changxing60-ImmortalWrt.git
 cd changxing60-ImmortalWrt
-sh scripts/fetch-mu300.sh        # fetch mu300-linux at the pinned revision (mu300-rev.txt)
-sh changxing60/apply-overlay.sh  # apply the 7552N overlay onto mu300/
+sh scripts/fetch-mu300.sh        # 按 mu300-rev.txt 锁定版本拉取 mu300-linux
+sh changxing60/apply-overlay.sh  # 把 7552N overlay 叠到 mu300/
 cd mu300
 MU300_FLAVOUR=immortalwrt openwrt/build-rootfs.sh ../out/changxing60-immortalwrt-25.12.2-rootfs.tar.gz
 ```
 
-The kernel is built with `kernel/build-linux.sh` (5.4.254 + the changxing60
-fragment and patches). The installer package for openwrt-tools is assembled
-by the CI workflow (see below); the packager is still being decided (see
-`changxing60/README.md`).
+内核用 `kernel/build-linux.sh` 构建（5.4.254 + changxing60 fragment 与补丁）。
+openwrt-tools 安装包由 `changxing60/package.sh` 组装，CI 负责完整流水线。
 
-CI: `.github/workflows/build-changxing60-immortalwrt.yml` (manual trigger,
-`publish` default true). It fetches mu300 at the pinned revision, applies the
-overlay, builds kernel -> rootfs -> package, and publishes the installer
-package as an artifact. It needs the stock dumps in the repo first
-(`dumps/changxing60-stock/boot_a.img` + `misc-head.bin`, gitignored; see the
-workflow header).
+CI：`.github/workflows/build-changxing60-immortalwrt.yml`（手动触发，`publish`
+默认 true）。拉取锁定版 mu300 → 叠 overlay → 构建内核 → rootfs → 安装包，
+`publish=true` 时发布为日期 tag 的 Release。需要仓库内先有原厂 dump
+（`dumps/changxing60-stock/boot_a.img` + `misc-head.bin`，gitignored，见 workflow 头部说明）。
 
-## Layout
+## 目录结构
 
 ```
-mu300-rev.txt                  pinned mu300-linux commit (bump to follow upstream)
-changxing60/                   the overlay (everything 7552N-specific)
-  overlay/                     files copied into the mu300 tree at build time
-  patches/                     small unified diffs (applied with git apply)
-  delete-list.txt              mu300-only files removed at build time
-  apply-overlay.sh             the overlay applier
-  README.md                    overlay layout, replacement list, sync procedure
-scripts/fetch-mu300.sh         fetch mu300-linux at the pinned revision
-.github/workflows/             CI (kernel -> rootfs -> package)
-docs/                          7552N docs (container architecture, screenshots)
+mu300-rev.txt                  锁定的 mu300-linux commit（改它跟随上游）
+changxing60/                   overlay（全部 7552N 专属内容）
+  overlay/                     构建时复制进 mu300 树的文件
+  patches/                     小型 unified diff（git apply 应用）
+  delete-list.txt              构建时删除的 mu300 专属文件
+  apply-overlay.sh             overlay 应用脚本
+  package.sh                   openwrt-tools 安装包组装
+  README.md                    overlay 布局、替换清单、同步流程
+scripts/fetch-mu300.sh         按锁定版本拉取 mu300-linux
+.github/workflows/             CI（内核 -> rootfs -> 安装包 -> Release）
+docs/                          7552N 文档与截图
 ```
 
-## Following mu300 upstream
+## 跟随 mu300 上游
 
-Edit `mu300-rev.txt` to a newer mu300-linux commit, re-run
-`fetch-mu300.sh` + `apply-overlay.sh`, and build. If a patch no longer
-applies, the build stops and tells you which file changed upstream; see
-`changxing60/README.md` for the full procedure and the list of files that
-are full replacements (those need a manual diff against the new upstream).
+把 `mu300-rev.txt` 改成更新的 mu300-linux commit，重跑 `fetch-mu300.sh` +
+`apply-overlay.sh` 再构建。补丁打不上时构建会停下并指出上游改了哪个文件；
+完整流程和全替换文件清单见 `changxing60/README.md`（全替换文件需要人工 diff 上游新版）。
 
-## Attribution
+## 致谢
 
-- [dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux) — the base:
-  installer, vendor 5.4 and mainline kernels, 5G modem, Wi-Fi, battery, LEDs.
-- [6Leokk/changxing60-linux](https://github.com/6Leokk/changxing60-linux) — the
-  7552N port: MIPI screen, touch, audio/amplifier, UFS, SMS, six LuCI panels.
+- [dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux) — 基础：
+  安装器、厂商 5.4 内核、5G 基带、WiFi、电池。
+- [6Leokk/changxing60-linux](https://github.com/6Leokk/changxing60-linux) — 7552N
+  移植：MIPI 屏幕、UFS、短信、LuCI 面板。
 - [humanxp/changxing60-openwrt-tools](https://github.com/humanxp/changxing60-openwrt-tools) —
-  the tooling overlay: build-boot-for-target, screen UI, fw4 flowtable/RPS/
-  governor tuning (200 -> 300+ Mbps).
-- [217heidai/e5-linux](https://github.com/217heidai/e5-linux) — the CI build
-  optimisations (job split, ccache, artifact handling) the workflow is based on.
-- [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools) — the installer.
+  工具层：build-boot-for-target、屏幕 UI 基础、fw4 flowtable/RPS 调优。
+- [217heidai/e5-linux](https://github.com/217heidai/e5-linux) — CI 构建优化
+  （job 拆分、ccache、artifact 处理）的来源。
+- [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools) — 安装器。
 
-## License
+## 许可
 
-Same as the upstream projects: the kernel is GPL-2.0, the scripts are MIT.
-See the upstream repositories for their license files.
-
-## Screenshots
-
-![changxing60 UX: home, no internet, network closed, power menu, updating, update failed](docs/screenshots/changxing60-ux.png)
-
-![UFI-TOOLS console: charge control and device monitoring](docs/screenshots/changxing60-ufi.png)
-
-![LuCI status](docs/screenshots/luci-status.png)
-
+与上游项目一致：内核 GPL-2.0，脚本 MIT。许可文件见各上游仓库。
