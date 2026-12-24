@@ -302,9 +302,17 @@ static void draw_portrait(int stage, int failed, int failed_step,
 	draw_cn(X(28), Y(96), small, accent, "系统更新");
 	if (failed) {
 		draw_cn(X(28), Y(130), big, TEXT, "更新失败");
-		const struct seg sub[] = { SEG_CN("原系统未被破坏"), SEG_ASCII(", "),
-					   SEG_CN("可重新升级") };
-		draw_line(X(28), Y(188), small, DIM, sub, 3);
+		/* Stage 1 only checks the package; from stage 2 the root
+		 * is being overwritten, so "original intact" would lie. */
+		if (failed_step <= 1) {
+			const struct seg sub[] = { SEG_CN("原系统未被破坏"), SEG_ASCII(", "),
+						   SEG_CN("可重新升级") };
+			draw_line(X(28), Y(188), small, DIM, sub, 3);
+		} else {
+			const struct seg sub[] = { SEG_CN("系统可能不完整"), SEG_ASCII(", "),
+						   SEG_CN("可重新升级") };
+			draw_line(X(28), Y(188), small, DIM, sub, 3);
+		}
 	} else {
 		int x = draw_cn(X(28), Y(130), big, TEXT, "正在更新");
 		draw_text(x + 4, Y(130) + big - 32, 2, TEXT, "...");
@@ -376,9 +384,15 @@ static void draw_portrait(int stage, int failed, int failed_step,
 	if (failed) {
 		const struct seg note[] = { SEG_CN("长按电源键重启后重试") };
 		draw_line_centered(Y(748), small, TEXT, note, 1);
-		const struct seg foot[] = { SEG_CN("更新失败"), SEG_DOT,
-					    SEG_CN("原系统可正常启动") };
-		draw_line_centered(Y(800), small, DIM, foot, 3);
+		if (failed_step <= 1) {
+			const struct seg foot[] = { SEG_CN("更新失败"), SEG_DOT,
+						    SEG_CN("原系统可正常启动") };
+			draw_line_centered(Y(800), small, DIM, foot, 3);
+		} else {
+			const struct seg foot[] = { SEG_CN("更新失败"), SEG_DOT,
+						    SEG_CN("系统可能无法启动") };
+			draw_line_centered(Y(800), small, DIM, foot, 3);
+		}
 	} else {
 		const struct seg note[] = { SEG_CN("完成后自动重启"), SEG_ASCII(", "),
 					    SEG_CN("无需操作") };

@@ -6,4 +6,10 @@
 # default PATH (/etc/profile), so this shadows busybox /sbin/reboot;
 # poweroff is untouched and still gets the full all-off via the hook.
 touch /tmp/cx60-rebooting 2>/dev/null
+# Standby interlock: a deep-standby loop left running can mem-freeze
+# the shutdown sequence (USB unplug + panel blank are its sleep
+# conditions) and re-arm the RTC wakealarm.
+touch /run/changxing60-standby-inhibit 2>/dev/null
+[ -x /opt/changxing60/bin/changxing60-net-toggle ] && \
+  timeout 15 /opt/changxing60/bin/changxing60-net-toggle standby-stop >/dev/null 2>&1
 exec /sbin/reboot "$@"

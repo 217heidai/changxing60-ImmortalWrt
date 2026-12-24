@@ -27,6 +27,14 @@ LOG=/root/cx60-off-all.log
 # procd hook does not run all-off a second time; reboot entry points
 # (UFI/screen//usr/sbin/reboot wrapper) set rebooting so the hook skips all-off on reboot
 # (procd stop() cannot tell poweroff from reboot).
+# Standby interlock first, both modes, before any early exit: all-off
+# unplugs USB and blanks the panel -- deep standby's exact sleep
+# conditions -- so an unstopped loop can mem-freeze this shutdown and
+# re-arm the wakealarm cleared below. Inhibit lands even if the stop
+# itself times out.
+touch /run/changxing60-standby-inhibit 2>/dev/null
+[ -x /opt/changxing60/bin/changxing60-net-toggle ] && \
+  timeout 15 /opt/changxing60/bin/changxing60-net-toggle standby-stop >/dev/null 2>&1
 if [ "$1" = hook ]; then
   [ -e /tmp/cx60-off-done ] && exit 0
   [ -e /tmp/cx60-rebooting ] && exit 0
@@ -53,6 +61,12 @@ restore() {
   for s in changxing60-vendor changxing60-modemd changxing60-smsd mobile-data changxing60-watch; do
     [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" start >/dev/null 2>&1
   done
+  # Network is back up but net-toggle may still say closed with
+  # standby inhibited: a full open clears flag/state/governors and
+  # the inhibit, so the box is coherently open, not half-restored.
+  rm -f /run/changxing60-standby-inhibit
+  [ -x /opt/changxing60/bin/changxing60-net-toggle ] && \
+    timeout 180 /opt/changxing60/bin/changxing60-net-toggle open >>"$LOG" 2>&1
 }
 
 vbus_online() {
@@ -72,6 +86,8 @@ if [ "$1" != hook ]; then
     n=$((n+1))
     if [ $n -ge 180 ]; then
       echo "$(date '+%F %T') ABORT VBUS still online 180s, not powering off" >>"$LOG"
+      rm -f /run/changxing60-standby-inhibit
+      [ -e /run/changxing60-net-closed ] && /opt/changxing60/bin/changxing60-net-toggle close >/dev/null 2>&1
       exit 1
     fi
     sleep 1
@@ -79,6 +95,8 @@ if [ "$1" != hook ]; then
   sleep 3
   if vbus_online; then
     echo "$(date '+%F %T') ABORT VBUS reappeared, not powering off" >>"$LOG"
+    rm -f /run/changxing60-standby-inhibit
+    [ -e /run/changxing60-net-closed ] && /opt/changxing60/bin/changxing60-net-toggle close >/dev/null 2>&1
     exit 1
   fi
   echo "$(date '+%F %T') VBUS离线确认" >>"$LOG"

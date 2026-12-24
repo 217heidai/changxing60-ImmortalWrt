@@ -1,5 +1,5 @@
 #!/bin/sh
-# changxing60-net-toggle close|open|status|reconcile|standby -- extreme power saving
+# changxing60-net-toggle close|open|status|reconcile|standby|standby-stop -- extreme power saving
 # from the panel: hotspot off, modem radio off, CPU governors at powersave;
 # and back.
 #
@@ -126,6 +126,8 @@ STANDBY=${CHANGXING60_NET_TOGGLE_STANDBY:-1}
 STANDBY_SLEEP=${CHANGXING60_NET_TOGGLE_STANDBY_SLEEP:-3600}
 STANDBY_PID=${CHANGXING60_NET_TOGGLE_STANDBY_PID:-/run/changxing60-standby.pid}
 STANDBY_MARKER=${CHANGXING60_NET_TOGGLE_STANDBY_MARKER:-/run/changxing60-standby}
+STANDBY_INHIBIT=${CHANGXING60_NET_TOGGLE_STANDBY_INHIBIT:-/run/changxing60-standby-inhibit}
+STANDBY_LOCK=${CHANGXING60_NET_TOGGLE_STANDBY_LOCK:-/run/changxing60-standby.lock}
 WDF_TIMEOUT=${CHANGXING60_NET_TOGGLE_WDF_TIMEOUT:-/proc/sprd_hang_debug/wdf_timeout}
 WDT_DISABLE=${CHANGXING60_NET_TOGGLE_WDT_DISABLE:-/proc/sprd_hang_debug/wdt_disable}
 POWER_STATE=${CHANGXING60_NET_TOGGLE_POWER_STATE:-/sys/power/state}
@@ -162,7 +164,7 @@ nap() {
 	if [ -x /opt/changxing60/bin/busybox ]; then
 		/opt/changxing60/bin/busybox sleep "$1" 9<&- 2>/dev/null || sleep 1 9<&-
 	else
-		sleep 1 9<&-
+		sleep 1 7<&- 9<&-
 	fi
 }
 
@@ -424,13 +426,39 @@ saved_mobile_user_off() {
 
 # An AP iface that appeared after the snapshot (LuCI guest AP while
 # closed, or between snapshot and disable): record its current value
-# before disabling it, or open would leave it off for good.
+# before disabling it, or open would leave it off for good. Same for
+# an existing iface LuCI re-enabled after the snapshot (or while
+# closed): the current enabled value is the user's latest choice and
+# replaces the saved one, like the modem marker re-read in mobile_off.
+# A current disabled=1 is indistinguishable from our own close
+# mutation, so it never overwrites the saved original.
 ensure_iface_saved() { # $1 section, $2 present, $3 value
 	[ -e "$STATE" ] || return 0
-	grep -q "^wifi_iface $1=" "$STATE" 2>/dev/null && return 0
-	printf 'wifi_iface %s=%s:%s\n' "$1" "$2" "$3" >> "$STATE" 2>/dev/null || return 1
-	sync
-	log "saved late AP iface $1 (disabled present=$2 value=${3:-none}) before disabling it"
+	if ! grep -q "^wifi_iface $1=" "$STATE" 2>/dev/null; then
+		printf 'wifi_iface %s=%s:%s\n' "$1" "$2" "$3" >> "$STATE" 2>/dev/null || return 1
+		sync
+		log "saved late AP iface $1 (disabled present=$2 value=${3:-none}) before disabling it"
+		return 0
+	fi
+	[ "$2" = 1 ] && [ "$3" = 1 ] && return 0
+	grep -qx "wifi_iface $1=$2:$3" "$STATE" 2>/dev/null && return 0
+	_tmp=$STATE.tmp.$$
+	if [ "$1" = ap0 ]; then
+		sed -e "s/^wifi_iface ap0=.*/wifi_iface ap0=$2:$3/" \
+			-e "s/^wifi_disabled_present=.*/wifi_disabled_present=$2/" \
+			-e "s/^wifi_disabled=.*/wifi_disabled=$3/" \
+			"$STATE" > "$_tmp" 2>/dev/null
+	else
+		sed "s/^wifi_iface $1=.*/wifi_iface $1=$2:$3/" \
+			"$STATE" > "$_tmp" 2>/dev/null
+	fi
+	if [ -s "$_tmp" ] && mv "$_tmp" "$STATE" 2>/dev/null; then
+		sync
+		log "AP iface $1 re-enabled after snapshot; saved value updated to present=$2 value=${3:-none}"
+		return 0
+	fi
+	rm -f "$_tmp"
+	return 1
 }
 
 # Restore every saved governor, verified by readback. Returns 1 if any
@@ -734,7 +762,9 @@ mobile_off() {
 	MOBILE_MUTATED=0
 	_pre_user=0
 	marker_user && _pre_user=1
-	if [ "$_pre_user" = 1 ] && [ -e "$STATE" ] && ! saved_mobile_user_off; then
+	# Re-assert: the marker is our own close mutation, not a racing
+	# user choice -- never promote it to saved user-off there.
+	if [ "${MOBILE_REASSERT:-0}" != 1 ] && [ "$_pre_user" = 1 ] && [ -e "$STATE" ] && ! saved_mobile_user_off; then
 		_tmp=$STATE.tmp.$$
 		if sed 's/^mobile_user_off=.*/mobile_user_off=1/' "$STATE" > "$_tmp" 2>/dev/null &&
 			mv "$_tmp" "$STATE" 2>/dev/null; then
@@ -783,7 +813,27 @@ mobile_off() {
 # after another step failed) is success without bouncing the bearer.
 mobile_restore() {
 	if saved_mobile_user_off; then
-		log "modem was user-off before close, leaving it off"
+		# Leaving it off means verifiably off: a UFI switch-on while
+		# closed must not survive open just because the saved state
+		# says user-off (wifi_restore enforces its saved-off too).
+		if marker_user; then
+			cfun_on
+			if [ $? -eq 1 ]; then
+				log "modem was user-off before close, leaving it off (verified)"
+				return 0
+			fi
+		fi
+		log "modem was user-off before close but radio/marker not off; enforcing off"
+		mobile 5 || return 1
+		if ! marker_user; then
+			log "open: AT+SFUN=5 ok but no user down-marker"
+			return 1
+		fi
+		cfun_on
+		if [ $? -eq 0 ]; then
+			log "open: AT+SFUN=5 ok but radio still on"
+			return 1
+		fi
 		return 0
 	fi
 	if ! marker_user && cfun_on; then
@@ -956,7 +1006,9 @@ standby_sleep_once() {
 	for _gap in 0 3 7 11 5; do
 		[ "$_gap" -gt 0 ] && standby_wait "$_gap"
 		[ -e "$FLAG" ] || break
+		[ -e "$STANDBY_INHIBIT" ] && break
 		usb_online && break
+		screen_lit && break
 		_attempt=$((_attempt + 1))
 		_alarm=$(($(date +%s) + STANDBY_SLEEP))
 		echo 0 > "$RTC_WAKEALARM" 2>/dev/null
@@ -966,6 +1018,12 @@ standby_sleep_once() {
 			break
 		fi
 		sync
+		# Last look before mem: a key press / shutdown / open that
+		# landed during the gap or sync must not be slept through.
+		if [ ! -e "$FLAG" ] || [ -e "$STANDBY_INHIBIT" ] || usb_online || screen_lit; then
+			log "standby: mem attempt $_attempt aborted (state changed)"
+			break
+		fi
 		_t0=$(date +%s)
 		if echo mem > "$POWER_STATE" 2>/dev/null; then
 			_slept=$(($(date +%s) - _t0))
@@ -980,6 +1038,15 @@ standby_sleep_once() {
 }
 
 standby() {
+	# Atomic singleton: check-then-write pidfile let two loops in,
+	# and a peer wdf_restore could reset the box mid-mem. Held for
+	# the loop whole life; children close it (7<&-).
+	exec 7>>"$STANDBY_LOCK" || return 1
+	if ! flock -n 7; then
+		log "standby: already running (lock held)"
+		exec 7>&-
+		return 0
+	fi
 	_old=$(cat "$STANDBY_PID" 2>/dev/null)
 	if [ -n "$_old" ] && [ "$_old" != "$$" ] && standby_pid_alive "$_old"; then
 		log "standby: already running (pid $_old)"
@@ -995,7 +1062,7 @@ standby() {
 	trap standby_cleanup EXIT
 	trap 'exit 0' INT TERM
 	log "standby: loop start (sleep ${STANDBY_SLEEP}s/round)"
-	while [ -e "$FLAG" ]; do
+	while [ -e "$FLAG" ] && [ ! -e "$STANDBY_INHIBIT" ]; do
 		# Plugged in or panel lit: stay awake-closed. Polling is
 		# also the re-entry path -- unplug / idle-dark is picked
 		# up here without needing another close edge.
@@ -1026,6 +1093,10 @@ standby() {
 
 launch_standby() {
 	[ "$STANDBY" = 1 ] || return 0
+	if [ -e "$STANDBY_INHIBIT" ]; then
+		log "standby: launch skipped (shutdown/reboot inhibit)"
+		return 0
+	fi
 	_old=$(cat "$STANDBY_PID" 2>/dev/null)
 	if [ -n "$_old" ] && standby_pid_alive "$_old"; then
 		return 0
@@ -1043,12 +1114,19 @@ launch_standby() {
 		nap 0.1
 		_i=$((_i + 1))
 	done
-	if [ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$_new" ]; then
+	if [ "$(cat "$STANDBY_PID" 2>/dev/null)" = "$_new" ] && standby_pid_alive "$_new"; then
 		log "standby: launched (pid $_new)"
-	else
-		log "standby: launch unconfirmed (pid $_new, pidfile '$(cat "$STANDBY_PID" 2>/dev/null)')"
+		return 0
 	fi
-	return 0
+	# Unconfirmed is not success: an unowned loop writing its pidfile
+	# later can mem-suspend the box after a following open. Kill our
+	# own spawn (identity ours by construction) and say so.
+	log "standby: launch FAILED (pid $_new unconfirmed), killing spawn"
+	kill "$_new" 2>/dev/null
+	_i=0
+	while [ "$_i" -lt 20 ] && kill -0 "$_new" 2>/dev/null; do nap 0.1; _i=$((_i + 1)); done
+	kill -9 "$_new" 2>/dev/null
+	return 1
 }
 
 stop_standby() {
@@ -1064,6 +1142,15 @@ stop_standby() {
 		# and its pid been reused inside the wait.
 		if standby_pid_alive "$_old"; then
 			kill -9 "$_old" 2>/dev/null
+			_i=0
+			while [ "$_i" -lt 50 ] && standby_pid_alive "$_old"; do
+				nap 0.1
+				_i=$((_i + 1))
+			done
+			if standby_pid_alive "$_old"; then
+				log "standby: stop FAILED (pid $_old still alive after SIGKILL)"
+				return 1
+			fi
 			log "standby: stopped (pid $_old, SIGKILL)"
 		else
 			log "standby: stopped (pid $_old)"
@@ -1072,10 +1159,22 @@ stop_standby() {
 		log "standby: stale pidfile ($_old not a standby loop), not signalling it"
 	fi
 	rm -f "$STANDBY_PID" "$STANDBY_MARKER"
-	# Always, even with no pidfile: a kill -9'd loop's lengthened or
-	# disabled watchdog must not leak into normal operation.
+	# Always, even with no pidfile: a kill -9 loop lengthened or
+	# disabled watchdog must not leak into normal operation. The
+	# wakealarm goes too: a stopped loop must not wake the box later.
 	wdf_restore
+	echo 0 > "$RTC_WAKEALARM" 2>/dev/null
 	return 0
+}
+
+# Shutdown/reboot interlock: inhibit first (loop checks it every
+# round and every mem attempt), then stop and confirm dead. Without
+# this, changxing60-off all-off -- unplug USB + blank panel, standby
+# exact sleep conditions -- could be mem-frozen mid-shutdown with
+# the wakealarm re-armed.
+standby_stop() {
+	: > "$STANDBY_INHIBIT" 2>/dev/null
+	stop_standby
 }
 
 # --- close / open ----------------------------------------------------------
@@ -1132,12 +1231,17 @@ reassert_closed() {
 	fi
 	_re_bad=0
 	wifi_off || _re_bad=1
-	if ! marker_user; then
-		mobile_off || _re_bad=1
+	# Marker alone is not proof: UFI switch-on then a failed
+	# switch-off while closed leaves marker + radio on. Verify CFUN.
+	cfun_on
+	if [ $? -ne 1 ]; then
+		MOBILE_REASSERT=1 mobile_off || _re_bad=1
 	fi
 	governors_powersave || _re_bad=1
 	ap_down || { log "close: AP still up after re-assert"; _re_bad=1; }
 	marker_user || { log "close: no user down-marker after re-assert"; _re_bad=1; }
+	cfun_on
+	[ $? -eq 0 ] && { log "close: radio still on after re-assert"; _re_bad=1; }
 	if [ "$_re_bad" = 0 ]; then
 		log "close: already closed, off state re-asserted"
 		launch_standby
@@ -1148,6 +1252,9 @@ reassert_closed() {
 }
 
 close() {
+	# Explicit close supersedes a stale inhibit from an aborted
+	# shutdown/reboot.
+	rm -f "$STANDBY_INHIBIT"
 	if [ -e "$FLAG" ]; then
 		reassert_closed
 		return $?
@@ -1213,6 +1320,7 @@ close() {
 		: > "$FLAG" 2>/dev/null ||
 			log "close: rollback incomplete and cannot write $FLAG; state kept"
 		log "close: rollback incomplete, flag kept -- run open to recover"
+		relaunch_if_closed
 	else
 		rm -f "$FLAG" "$STATE"
 		sync
@@ -1221,8 +1329,20 @@ close() {
 	return 1
 }
 
+# open failed but box still verifiably closed: put standby back, or
+# it sits awake-closed (~56 mA) until someone retries. Half-restored
+# (AP up / modem on) must NOT be mem-slept blind.
+relaunch_if_closed() {
+	if [ -e "$FLAG" ] && ap_down && marker_user; then
+		log "open: still closed, relaunching standby"
+		launch_standby || log "open: standby relaunch FAILED, awake-closed"
+	else
+		log "open: not verifiably closed, standby stays off (retry open)"
+	fi
+}
+
 open() {
-	stop_standby
+	stop_standby || { log "open: standby would not stop, refusing"; return 1; }
 	if [ ! -e "$FLAG" ]; then
 		if [ -e "$STATE" ]; then
 			recover_residue
@@ -1234,12 +1354,13 @@ open() {
 	if [ -e "$STATE" ]; then
 		validate_state || {
 			log "open: $STATE is not valid, keeping it and refusing"
+			relaunch_if_closed
 			return 1
 		}
 	else
 		log "open: flag without state; restoring with defaults (wifi on, modem on)"
 	fi
-	restore_all open || return 1
+	restore_all open || { relaunch_if_closed; return 1; }
 	log "open: done"
 	return 0
 }
@@ -1254,16 +1375,23 @@ open() {
 # wifi restore (with wifi up/down) runs instead. Not a mid-boot
 # recovery -- that is `open`.
 reconcile() {
-	# Boot only: no standby loop runs yet this boot, so a watchdog a
-	# previous boot's loop leaked (kill -9, then reboot) and its
-	# wakealarm are safe -- and necessary -- to clear here rather
-	# than assuming the driver resets them on warm reboot.
-	wdf_restore
-	echo 0 > "$RTC_WAKEALARM" 2>/dev/null
+	# FLAG present = closed this boot; a standby loop may already be
+	# arming mem. Touching wdf/wakealarm here (hw boot body second
+	# reconcile can land minutes in, behind a close) would reset the
+	# box mid-mem or strip its RTC wake. Hands off.
 	if [ -e "$FLAG" ]; then
 		log "reconcile: closed this boot, nothing to do"
 		return 0
 	fi
+	_old=$(cat "$STANDBY_PID" 2>/dev/null)
+	if [ -n "$_old" ] && standby_pid_alive "$_old" ]; then
+		log "reconcile: standby loop alive (pid $_old), nothing to do"
+		return 0
+	fi
+	# No loop this boot: clear a previous boot leaked watchdog and
+	# wakealarm rather than assuming warm-reboot reset.
+	wdf_restore
+	echo 0 > "$RTC_WAKEALARM" 2>/dev/null
 	[ -e "$STATE" ] || return 0
 	validate_state || {
 		log "reconcile: $STATE is not valid, keeping it and refusing"
@@ -1295,13 +1423,18 @@ standby)
 	# No toggle lock: open must never queue behind this loop.
 	standby
 	;;
+standby-stop)
+	# No toggle lock: shutdown/reboot must not queue behind a long
+	# open; inhibit lands first regardless.
+	standby_stop
+	;;
 close|open|reconcile)
-	[ $# -eq 1 ] || { echo "usage: changxing60-net-toggle close|open|status|reconcile|standby" >&2; exit 2; }
+	[ $# -eq 1 ] || { echo "usage: changxing60-net-toggle close|open|status|reconcile|standby|standby-stop" >&2; exit 2; }
 	take_lock "$1" || { log "$1: cannot take $LOCK"; exit 1; }
 	"$1"
 	;;
 *)
-	echo "usage: changxing60-net-toggle close|open|status|reconcile|standby" >&2
+	echo "usage: changxing60-net-toggle close|open|status|reconcile|standby|standby-stop" >&2
 	exit 2
 	;;
 esac
