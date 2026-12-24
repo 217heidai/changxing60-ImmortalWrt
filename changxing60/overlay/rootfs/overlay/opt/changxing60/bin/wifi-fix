@@ -118,18 +118,30 @@ if ! ap_healthy; then
         # AP off on purpose.
         [ -e "$NET_CLOSED" ] && exit 0
         wifi_disabled && exit 0
+        # Re-check health under the lock too: a hotspot-watch repair (or
+        # a net-toggle open) that finished between the check above and
+        # the flock left a healthy AP this pass must not bounce.
+        if ap_healthy; then
+            logger -t changxing60-post "wifi: AP beaconing again (bssid $bssid); leaving it alone"
+            exit 0
+        fi
         logger -t changxing60-post "wifi: AP not beaconing (bssid=${bssid:-missing}), restarting"
         wifi_cmd down
         wifi_cmd up
         # Judge by state, not by the wifi script's rc: give hostapd a
         # bounded moment to come back ENABLED with a real BSSID, and
         # say plainly if it did not (hotspot-watch keeps trying).
-        i=0
-        while ! ap_healthy && [ "$i" -lt "$WIFI_FIX_WAIT" ]; do
+        # Wall-clock deadline, not a nap count: each ap_healthy ubus
+        # call carries its own 5 s timeout, so counting 1 s sleeps
+        # stretched a 6 s wait to ~40 s holding the repair lock.
+        _ok=0
+        _deadline=$(( $(date +%s) + WIFI_FIX_WAIT ))
+        while :; do
+            ap_healthy && { _ok=1; break; }
+            [ "$(date +%s)" -lt "$_deadline" ] || break
             sleep 1
-            i=$((i + 1))
         done
-        if ap_healthy; then
+        if [ "$_ok" = 1 ]; then
             logger -t changxing60-post "wifi: AP beaconing again (bssid $bssid)"
         else
             logger -t changxing60-post "wifi: AP still not beaconing after restart (bssid ${bssid:-missing}); hotspot-watch will retry"

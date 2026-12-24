@@ -69,6 +69,8 @@ static u32 *fb = NULL;             /* the buffer render() paints into -- never t
 static u32 *fb_buf[2] = { NULL, NULL };
 static u32 fb_id_buf[2] = { 0, 0 };
 static u32 crtc_saved = 0;
+static u32 con_saved = 0;          /* connector/mode, for re-latching after a dead flip */
+static struct drm_mode_modeinfo mode_saved;
 static int scan_buf = 0;           /* which fb_buf[] the CRTC is scanning out */
 static int flip_mode = 1;          /* page flip; cleared for good if the driver refuses one */
 static int present_enabled = 1;    /* off for --once/--shot: they read the buffer back, not the panel */
@@ -161,8 +163,12 @@ static long mono_ms(void)
  * had none, so one wedged ubus/ip froze the panel for good. On timeout the
  * child's whole process group is killed and the caller keeps its old data
  * (return 0). Success also requires exit status 0 -- output from a failed
- * command is not data. first_line: stop after the first newline. */
-static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
+ * command is not data. first_line: stop after the first newline.
+ * timeout_ms is per command and deliberately short for the local queries
+ * (ip/ubus/iw answer in tens of ms when healthy): the event loop runs
+ * these inline, so the deadline is also how long a key press can be
+ * stuck behind one wedged command. */
+static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line, int timeout_ms)
 {
 	out[0] = 0;
 	if (n < 2) return 0;
@@ -182,7 +188,7 @@ static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
 	close(fds[1]);
 	fcntl(fds[0], F_SETFL, O_NONBLOCK);
 	size_t len = 0;
-	long deadline = mono_ms() + 3000;
+	long deadline = mono_ms() + timeout_ms;
 	int eof = 0, timed_out = 0;
 	while (!eof && !stop_flag) {
 		if (first_line && memchr(out, '\n', len)) break;
@@ -242,17 +248,20 @@ static int run_cmd_t(const char *cmd, char *out, size_t n, int first_line)
 	return out[0] != 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* run a command, capture first line; returns 1 on success */
+/* run a command, capture first line; returns 1 on success. Only `ip addr`
+ * uses this: a netlink query, 500 ms is already generous. */
 static int run_cmd(const char *cmd, char *out, size_t n)
 {
-	return run_cmd_t(cmd, out, n, 1);
+	return run_cmd_t(cmd, out, n, 1, 500);
 }
 
 /* Same, but the whole output rather than just its first line. ubus pretty-prints its JSON one
- * field per line, so a single fgets would hand back nothing but "{" from any of its calls. */
+ * field per line, so a single fgets would hand back nothing but "{" from any of its calls.
+ * ubus/iw get 800 ms: still far above a healthy answer, short enough that
+ * a wedged one cannot swallow a menu gesture for seconds. */
 static int run_cmd_all(const char *cmd, char *out, size_t n)
 {
-	return run_cmd_t(cmd, out, n, 0);
+	return run_cmd_t(cmd, out, n, 0, 800);
 }
 
 /* ---------- DRM ---------- */
@@ -442,6 +451,8 @@ static int drm_init_card(int fd)
 		return -1;
 	}
 	crtc_saved = crtc_id;
+	con_saved = con_id;
+	mode_saved = mode;
 	scan_buf = 0;
 	fb = fb_buf[1];
 	fprintf(stderr, "changxing60-screen: mode set, %dx%d, pitch %d, scale %g, double buffered\n",
@@ -458,6 +469,19 @@ static int drm_init_card(int fd)
  * will not take a page flip (or never completes one) drops to a plain copy of the finished frame
  * into the scanned buffer -- one 1.6 MiB memcpy instead of the old draw-into-view, which shrinks
  * the visible partial frame from "the whole repaint" to a single fast blit. */
+static int flip_pending = 0;
+static long flip_since_ms = 0;       /* a flip ioctl succeeded but its event has not landed yet */
+static int flip_fails = 0;           /* consecutive flip failures; copy mode only after several */
+static long flip_retry_ms = 0;       /* in copy mode, when to try flipping again */
+static unsigned flip_gen = 0, flip_pending_gen = 0;  /* user_data generation, as in part-screen */
+static void backlight_apply(void);   /* re-asserted after a SETCRTC latch (defined below) */
+static int panel_dark(void);
+
+/* Wait for the pending flip's completion event. Only the event carrying
+ * this flip's user_data generation on our CRTC counts: a stale event
+ * from a flip already given up on (below) must not be credited to a
+ * later flip, or scan_buf toggles for a swap that has not happened and
+ * every following frame draws into the scanned buffer. */
 static int flip_wait(int ms)
 {
 	long deadline = mono_ms() + ms;
@@ -476,18 +500,22 @@ static int flip_wait(int ms)
 		if (n <= 0) return -1;
 		for (ssize_t off = 0; off + (ssize_t)sizeof(struct drm_event) <= n; ) {
 			struct drm_event *e = (struct drm_event *)(buf + off);
-			if (e->type == DRM_EVENT_FLIP_COMPLETE) return 0;
 			if (e->length < sizeof(struct drm_event)) break;
+			if (e->type == DRM_EVENT_FLIP_COMPLETE &&
+			    e->length >= sizeof(struct drm_event_vblank) &&
+			    off + (ssize_t)sizeof(struct drm_event_vblank) <= n) {
+				struct drm_event_vblank *v =
+					(struct drm_event_vblank *)(buf + off);
+				if (v->crtc_id == crtc_saved &&
+				    v->user_data == flip_pending_gen)
+					return 0;
+				/* stale/foreign flip: keep waiting */
+			}
 			off += e->length;
 		}
 		/* another event (vblank) first: keep waiting to the deadline */
 	}
 }
-
-static int flip_pending = 0;
-static long flip_since_ms = 0;       /* a flip ioctl succeeded but its event has not landed yet */
-static int flip_fails = 0;           /* consecutive flip failures; copy mode only after several */
-static long flip_retry_ms = 0;       /* in copy mode, when to try flipping again */
 
 /* Drain a pending flip. Returns 1 when no flip is outstanding (scan_buf/fb
  * are then consistent again), 0 when it is still in flight -- the caller
@@ -499,17 +527,45 @@ static int flip_drain(int ms)
 	if (flip_wait(ms) != 0) {
 		/* A flip that never completes froze the panel for good:
 		 * render() kept refusing to draw into the pending target.
-		 * After 2 s give up on this flip and copy the finished
-		 * frame over the still-scanned buffer. */
+		 * After 2 s give up on this flip. */
 		if (mono_ms() - flip_since_ms < 2000) return 0;
-		/* One stuck flip may be transient (mode change, DPMS): copy
-		 * this frame over the scanned buffer and keep flipping;
-		 * only repeated failures demote to copy mode, and even
-		 * then present() retries flips periodically. */
+		/* Giving up must not just resume drawing into the pending
+		 * target: a late completion would then swap scanout to a
+		 * half-drawn buffer and desync scan_buf from what the
+		 * CRTC shows (copies would land in the unscanned buffer).
+		 * Latch the finished target with SETCRTC instead, as
+		 * part-screen does -- that overrides the pending flip,
+		 * and its late event carries the old user_data, which
+		 * flip_wait now ignores. Demote to copy mode at once
+		 * (present() retries flips after 30 s): a driver whose
+		 * flips never complete would otherwise modeset every
+		 * ~2 s. Only if SETCRTC itself fails fall back to the
+		 * old copy, accepting the desync risk over a frozen
+		 * panel. */
 		fprintf(stderr, "changxing60-screen: page flip never completed (%d)\n", ++flip_fails);
 		flip_pending = 0;
-		if (flip_fails >= 3) { flip_mode = 0; flip_retry_ms = mono_ms() + 30000; }
-		memcpy(fb_buf[scan_buf], fb_buf[scan_buf ^ 1], fb_size);
+		flip_mode = 0;
+		flip_retry_ms = mono_ms() + 30000;
+		struct drm_mode_crtc cr;
+		memset(&cr, 0, sizeof cr);
+		cr.crtc_id = crtc_saved;
+		cr.fb_id = fb_id_buf[scan_buf ^ 1];
+		cr.set_connectors_ptr = (u64)(uintptr_t)&con_saved;
+		cr.count_connectors = 1;
+		cr.mode = mode_saved;
+		cr.mode_valid = 1;
+		if (ioctl(drm_fd, DRM_IOCTL_MODE_SETCRTC, &cr) == 0) {
+			scan_buf ^= 1;
+			fb = fb_buf[scan_buf ^ 1];
+			/* A modeset can drop the backlight; re-assert it,
+			 * but never relight a panel that is meant to be
+			 * dark (backlight_apply ignores the idle blank). */
+			if (!panel_dark()) backlight_apply();
+		} else {
+			fprintf(stderr, "changxing60-screen: latch SETCRTC: %s\n",
+				strerror(errno));
+			memcpy(fb_buf[scan_buf], fb_buf[scan_buf ^ 1], fb_size);
+		}
 		return 1;
 	}
 	flip_pending = 0;
@@ -532,23 +588,17 @@ static void present(void)
 		flip_mode = 1; flip_fails = 0;   /* copy mode is a fallback, not a life sentence */
 	}
 	if (flip_mode) {
-		/* Discard stale flip-complete events (from a flip we gave up
-		 * on): flip_wait() would otherwise credit one to the flip
-		 * below and toggle scan_buf for a swap that has not happened. */
-		int fl = fcntl(drm_fd, F_GETFL);
-		if (fl >= 0) {
-			fcntl(drm_fd, F_SETFL, fl | O_NONBLOCK);
-			char junk[256];
-			while (read(drm_fd, junk, sizeof junk) > 0) {}
-			fcntl(drm_fd, F_SETFL, fl);
-		}
+		/* No stale-event discard needed: flip_wait() only credits
+		 * the event carrying this flip's user_data generation. */
 		struct drm_mode_crtc_page_flip pf;
 		memset(&pf, 0, sizeof pf);
 		pf.crtc_id = crtc_saved;
 		pf.fb_id = fb_id_buf[scan_buf ^ 1];
 		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		pf.user_data = ++flip_gen;
 		if (ioctl(drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
 			flip_pending = 1;
+			flip_pending_gen = flip_gen;
 			flip_since_ms = mono_ms();
 			flip_drain(500);   /* usually completes at the next vblank */
 			return;
@@ -1547,8 +1597,12 @@ static void read_net_status(void)
 {
 	static char buf[65536];
 	static long sig_ok_ms = 0;
+	/* 3 s here, unlike the local queries: a net-status round is several
+	 * AT transactions and legitimately takes over a second when the AT
+	 * channel is contended. It runs alone on its tick (see main), so
+	 * this is the whole freeze, not one term of a sum. */
 	if (!run_cmd_t("/opt/changxing60/bin/changxing60-net-status --json 2>/dev/null",
-		       buf, sizeof buf, 1) ||
+		       buf, sizeof buf, 1, 3000) ||
 	    !strstr(buf, "\"sig\":{")) {
 		/* Keep the cache through a hiccup, age it out past 60 s:
 		 * stale bars forever are worse than no bars. */
@@ -2781,23 +2835,20 @@ int main(int argc, char **argv)
 		if (bl_brightness[0] == 0) backlight_apply();   /* late backlight: pick it up, apply state */
 		read_system();
 		if (stop_flag) break;
-		if (now_ms - last_wan_ms >= 4000) {
-			last_wan_ms = now_ms; read_wan();
-			if (stop_flag) break;
-			read_traffic();
-		}
 		read_counters();
 		update_rates();
-		/* Signal snapshot at most every 15 s, only while lit (this branch
-		 * is unreachable while dark) and never while the network is
-		 * closed -- the radio is off and the round would just time out.
-		 * last_net_ms starts at 0, so the first lit tick fetches at once,
-		 * after the first frame is already on the panel. */
+		/* One slow command group per tick. These run inline in the
+		 * event loop, and stacked they froze it for ~24 s worst
+		 * case (wan 4x + net-status + wifi 2x + wifi-config, each
+		 * at the old 3 s deadline) with menu gestures queued
+		 * behind them. Now a tick's freeze is one group only:
+		 * wifi 3x800 ms, wan 4x500 ms, or net-status 3 s. A group
+		 * that loses the tick keeps its due flag/timestamp and
+		 * runs on the next tick, so nothing is dropped -- under
+		 * a wedge each group still gets its turn and keeps its
+		 * cached data. WiFi first: the wake tick's SSID/QR is
+		 * what the user just lit the panel for. */
 		static long last_net_ms = 0;
-		if (!net_closed() && now_ms - last_net_ms >= 15000 && !stop_flag) {
-			last_net_ms = now_ms;
-			read_net_status();
-		}
 		/* WiFi state on the slow tick, and unconditionally on the
 		 * first lit tick after dark: tz does not advance while dark,
 		 * so SSID/clients/channel could otherwise be hours stale. */
@@ -2818,6 +2869,19 @@ int main(int argc, char **argv)
 			if (strcmp(was_ssid, ssid) != 0 || strcmp(was_psk, psk) != 0)
 				fprintf(stderr, "changxing60-screen: AP credentials changed (ssid \"%s\"); "
 					"redrawing join code\n", ssid);
+		} else if (now_ms - last_wan_ms >= 4000) {
+			last_wan_ms = now_ms; read_wan();
+			if (stop_flag) break;
+			read_traffic();
+		} else if (!net_closed() && now_ms - last_net_ms >= 15000 && !stop_flag) {
+			/* Signal snapshot at most every 15 s, only while lit
+			 * (this branch is unreachable while dark) and never
+			 * while the network is closed -- the radio is off
+			 * and the round would just time out. last_net_ms
+			 * starts at 0, so the first lit ticks fetch at once,
+			 * after the first frame is already on the panel. */
+			last_net_ms = now_ms;
+			read_net_status();
 		}
 		render();
 	}

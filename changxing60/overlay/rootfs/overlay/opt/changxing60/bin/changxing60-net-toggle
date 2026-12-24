@@ -63,7 +63,11 @@
 #     snapshot updates the saved state, so open preserves it. On open the
 #     marker+CFUN are verified before the flag is cleared (bounded wait),
 #     so `open` returning 0 means the redial is genuinely in flight with
-#     the marker gone, not merely that SFUN=4 was queued. If the modem
+#     the marker gone, not merely that SFUN=4 was queued. It does not
+#     mean the data plane is up: bearer+data verification (CGACT+ping,
+#     one retry, up to 60 s per attempt) stays the on-helper's, then
+#     mobile-data watch's -- blocking open on it would add the dial and
+#     probe time to every open and duplicate that verify. If the modem
 #     was already user-off before close (UFI switch), open leaves it off:
 #     restoring means back to how it was, not forcing it on. A modem
 #     already on with no user marker is not bounced again on a retry.
@@ -540,15 +544,38 @@ ap_down() {
 	return 0
 }
 
-# $1 = up|down, $2 = seconds to wait for that state.
+# $1 = up|down, $2 = seconds to wait for that state. Wall-clock
+# deadline, not a nap count: one ap_up can block the full 5 s ubus
+# timeout, so counting 0.2 s naps turned a wedged 30 s wait into
+# ~750 s holding the wifi and toggle locks (and the no-busybox nap
+# fallback sleeps 1 s, quintupling even a healthy wait). Overshoot
+# is bounded by one last ap_up/ap_down call past the deadline.
 wait_ap() {
-	_wa_i=0
-	while [ "$_wa_i" -lt $(($2 * 5)) ]; do
+	# +1: date +%s granularity must not shorten the wait below $2.
+	_wa_end=$(($(date +%s) + $2 + 1))
+	while :; do
 		if [ "$1" = up ]; then ap_up && return 0; else ap_down && return 0; fi
+		[ "$(date +%s)" -lt "$_wa_end" ] || break
 		nap 0.2
-		_wa_i=$((_wa_i + 1))
 	done
 	if [ "$1" = up ]; then ap_up; else ap_down; fi
+}
+
+# A saved AP iface may have been deleted while closed (LuCI guest AP,
+# upgrade config reset): `uci set wireless.<gone>.disabled=...` would
+# resurrect it as a typeless section. Callers skip missing sections.
+section_exists() { # $1 = wireless section
+	uci -q get "wireless.$1" >/dev/null 2>&1 8<&- 9<&-
+}
+
+# A failed set/delete/commit leaves our half-applied delta in
+# /tmp/.uci, where any later third-party `uci commit wireless`
+# (LuCI, a repair script) would commit it as if intended. Drop it.
+# Callers invoke this only after attempting a mutation of their own,
+# so a pre-existing foreign delta is not discarded for nothing.
+uci_revert() {
+	uci -q revert wireless 8<&- 9<&- ||
+		log "uci revert wireless failed; stale delta may remain in /tmp/.uci"
 }
 
 wifi_cmd() { # $1 = up|down; bounded, rc is advisory (state is the verdict)
@@ -566,31 +593,48 @@ wifi_cmd() { # $1 = up|down; bounded, rc is advisory (state is the verdict)
 # before any caller deletes the state file that recorded the values.
 wifi_uci_restore() {
 	_saved=$(saved_ifaces)
-	_wu_bad=0
+	_wu_bad=0; _wu_delta=0
 	if [ -n "$_saved" ]; then
 		while read -r _sec _p _v; do
 			[ -n "$_sec" ] || continue
+			if ! section_exists "$_sec"; then
+				log "open: wireless.$_sec no longer exists, skipping its restore"
+				continue
+			fi
 			if [ "$_p" = 1 ]; then
+				_wu_delta=1
 				uci -q set "wireless.$_sec.disabled=${_v:-0}" 8<&- 9<&- || _wu_bad=1
-			else
-				# delete of an absent option exits 1 on this uci
-				# (see changxing60-usb-mode); absent is exactly
-				# what we want here.
-				uci -q delete "wireless.$_sec.disabled" 8<&- 9<&- || true
+			elif uci -q get "wireless.$_sec.disabled" >/dev/null 2>&1 8<&- 9<&-; then
+				# Delete only a present option (delete of an absent
+				# one exits 1 on this uci): absent is exactly what
+				# we want, and `delete || true` would also hide a
+				# real delete failure.
+				_wu_delta=1
+				uci -q delete "wireless.$_sec.disabled" 8<&- 9<&- || _wu_bad=1
 			fi
 		done <<EOF
 $_saved
 EOF
 	else
 		saved_wifi
-		if [ "$SW_P" = 1 ]; then
+		if ! section_exists ap0; then
+			log "open: wireless.ap0 no longer exists, skipping its restore"
+		elif [ "$SW_P" = 1 ]; then
+			_wu_delta=1
 			uci -q set "wireless.ap0.disabled=${SW_V:-0}" 8<&- 9<&- || _wu_bad=1
-		else
-			uci -q delete wireless.ap0.disabled 8<&- 9<&- || true
+		elif uci -q get wireless.ap0.disabled >/dev/null 2>&1 8<&- 9<&-; then
+			_wu_delta=1
+			uci -q delete wireless.ap0.disabled 8<&- 9<&- || _wu_bad=1
 		fi
 	fi
-	[ "$_wu_bad" -eq 0 ] || return 1
-	uci -q commit wireless 8<&- 9<&- || return 1
+	if [ "$_wu_bad" -ne 0 ]; then
+		[ "$_wu_delta" = 1 ] && uci_revert
+		return 1
+	fi
+	uci -q commit wireless 8<&- 9<&- || {
+		[ "$_wu_delta" = 1 ] && uci_revert
+		return 1
+	}
 	sync
 }
 
@@ -608,6 +652,13 @@ wifi_off_locked() {
 			log "close: AP iface name '$_sec' is not sane, refusing"
 			return 1 ;;
 		esac
+		# ap_ifaces always lists ap0, even if its section was
+		# deleted while closed: setting disabled on it would
+		# resurrect a typeless section. Nothing to disable there.
+		if ! section_exists "$_sec"; then
+			log "close: wireless.$_sec no longer exists, skipping it"
+			continue
+		fi
 		iface_disabled "$_sec" || {
 			log "close: wireless.$_sec.disabled is not a boolean, refusing"
 			return 1
@@ -615,17 +666,21 @@ wifi_off_locked() {
 		_todo="$_todo$_sec $ID_P $ID_V
 "
 	done
+	_wo_delta=0
 	while read -r _sec _p _v; do
 		[ -n "$_sec" ] || continue
 		ensure_iface_saved "$_sec" "$_p" "$_v" || {
 			log "close: cannot record $_sec in $STATE, refusing to disable it"
+			[ "$_wo_delta" = 1 ] && uci_revert
 			return 1
 		}
 		if [ "$_p" != 1 ] || [ "$_v" != 1 ]; then
 			WIFI_UCI_MUTATED=1
 		fi
+		_wo_delta=1
 		uci -q set "wireless.$_sec.disabled=1" 8<&- 9<&- || {
 			log "close: cannot set wireless.$_sec.disabled=1"
+			uci_revert
 			return 1
 		}
 	done <<EOF
@@ -633,6 +688,7 @@ $_todo
 EOF
 	uci -q commit wireless 8<&- 9<&- || {
 		log "close: cannot commit wireless"
+		[ "$_wo_delta" = 1 ] && uci_revert
 		return 1
 	}
 	sync
@@ -672,6 +728,9 @@ wifi_restore() { # $1 = wifi-lock wait seconds (reconcile passes a short one)
 		_any_want=0
 		while read -r _sec _p _v; do
 			[ -n "$_sec" ] || continue
+			# Deleted while closed: wants nothing back, or open
+			# would wait for an AP that can never appear.
+			section_exists "$_sec" || continue
 			if [ "$_p" != 1 ] || [ "$_v" != 1 ]; then
 				_any_want=1
 			fi
@@ -682,6 +741,12 @@ wifi_restore() { # $1 = wifi-lock wait seconds (reconcile passes a short one)
 		done <<EOF
 $_saved
 EOF
+	fi
+	if ! section_exists ap0; then
+		# ap0 deleted while closed: it wants nothing, and with no
+		# saved ifaces it was also the only want there was.
+		_ap0_want=0
+		[ -n "$_saved" ] || _any_want=0
 	fi
 	if [ "$_any_want" = 0 ]; then
 		log "wifi was disabled before close, enforcing it off"
@@ -712,10 +777,9 @@ EOF
 	# either iface, so the verdict is an interface existing at all.
 	log "ap0 was disabled before close, bringing the other AP iface(s) up"
 	wifi_cmd up
-	_wr_i=0
-	while [ "$_wr_i" -lt 150 ] && ap_down; do
+	_wr_end=$(($(date +%s) + 31))
+	while ap_down && [ "$(date +%s)" -lt "$_wr_end" ]; do
 		nap 0.2
-		_wr_i=$((_wr_i + 1))
 	done
 	wifi_unlock
 	ap_down && { log "open: no AP interface after wifi up"; return 1; }
@@ -841,17 +905,20 @@ mobile_restore() {
 		return 0
 	fi
 	mobile 4 || return 1
-	_mr_i=0
+	# Wall-clock deadline, not a sleep count: one cfun_on can block up
+	# to its 20 s timeout, so counting 1 s sleeps turned a wedged
+	# OPEN_VERIFY=30 into ~10 min holding the toggle lock. Overshoot
+	# is bounded by one last cfun_on past the deadline.
+	_mr_end=$(($(date +%s) + OPEN_VERIFY + 1))
 	while :; do
 		# Marker first (a file read): an AT query every poll only
 		# queues behind the helper's own commands.
 		if ! marker_user && cfun_on; then
-			log "modem on verified (marker cleared, CFUN=1)"
+			log "modem on verified (marker cleared, CFUN=1; data plane not checked here -- at on-helper verifies bearer+data async)"
 			return 0
 		fi
-		[ "$_mr_i" -lt "$OPEN_VERIFY" ] || break
+		[ "$(date +%s)" -lt "$_mr_end" ] || break
 		sleep 1 9<&-
-		_mr_i=$((_mr_i + 1))
 	done
 	log "open: modem not verified within ${OPEN_VERIFY}s (marker_user=$(marker_user && echo 1 || echo 0)); flag kept for retry"
 	return 1

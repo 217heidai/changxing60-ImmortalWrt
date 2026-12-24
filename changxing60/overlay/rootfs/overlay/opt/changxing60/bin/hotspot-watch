@@ -137,6 +137,16 @@ wifi_cmd() {
 	return 0
 }
 
+# The ladder counts consecutive failures: healthy (or panel-closed,
+# where the AP is off on purpose) starts it over, reboot budget
+# included. Only fork rm/echo when there is something to clear.
+reset_ladder() {
+	{ [ -e "$REBOOT_MARK" ] || [ -L "$REBOOT_MARK" ]; } && rm -f "$REBOOT_MARK"
+	_r=0
+	{ read -r _r || true; } 2>/dev/null < "$REPAIRS" || _r=0
+	[ "$_r" = 0 ] || echo 0 > "$REPAIRS"
+}
+
 repair() {
 	if [ -e "$NET_CLOSED" ]; then
 		[ "$CLOSED_NOTED" = 1 ] ||
@@ -152,12 +162,6 @@ repair() {
 		return
 	fi
 	DISABLED_NOTED=0
-	n=$(cat "$REPAIRS" 2>/dev/null || echo 0)
-	case $n in ''|*[!0-9]*) n=0 ;; esac
-	if [ "$n" -ge "$MAX_REPAIR" ]; then
-		logger -t hotspot-watch "$1, but already repaired $n times; not retrying"
-		return
-	fi
 	# Mutual exclusion with the startup repair, not a timed grace (docs/changxing60/conflicts.md B3):
 	# changxing60-post's wifi-fix does the same `wifi down; wifi up` at boot, and the old 50 s sleep
 	# only kept them apart if wifi-fix finished inside it -- a slow driver reload breaks that. Take a
@@ -208,7 +212,26 @@ repair() {
 		DISABLED_NOTED=1
 		return
 	fi
-	logger -t hotspot-watch "$1 -- restarting wifi (repair $((n + 1))/$MAX_REPAIR)"
+	# Re-check health under the lock: $1 was judged before it, and a
+	# wifi-fix repair or net-toggle open that finished in between left
+	# a healthy AP this pass must not bounce (or count as a repair).
+	_why=$(radio_down)
+	if [ -z "$_why" ]; then
+		reset_ladder
+		flock -u 9; exec 9>&-
+		logger -t hotspot-watch "radio back (healthy under the repair lock); leaving it alone"
+		return
+	fi
+	# Ladder read under the lock too: the repair that just released it
+	# may have spent the last rung.
+	n=$(cat "$REPAIRS" 2>/dev/null || echo 0)
+	case $n in ''|*[!0-9]*) n=0 ;; esac
+	if [ "$n" -ge "$MAX_REPAIR" ]; then
+		flock -u 9; exec 9>&-
+		logger -t hotspot-watch "$_why, but already repaired $n times; not retrying"
+		return
+	fi
+	logger -t hotspot-watch "$_why -- restarting wifi (repair $((n + 1))/$MAX_REPAIR)"
 	echo $((n + 1)) > "$REPAIRS"
 	wifi_cmd down
 	sleep 2
@@ -217,10 +240,7 @@ repair() {
 	flock -u 9; exec 9>&-                        # released before the reboot decision below
 	why=$(radio_down)
 	if [ -z "$why" ]; then
-		# The ladder counts consecutive failures: a repair that worked starts it over, or six
-		# scattered successes across a boot would end in a reboot nobody asked for.
-		echo 0 > "$REPAIRS"
-		rm -f "$REBOOT_MARK"   # healthy again: a later outage gets its one reboot
+		reset_ladder   # a repair that worked starts the ladder over
 		logger -t hotspot-watch "radio back"
 	elif [ "$n" -ge $((MAX_REPAIR - 1)) ]; then
 		# Last resort. Measured 2026-10-13: repeated chip power-offs can leave the SDIO bus in
@@ -266,19 +286,28 @@ sleep "${CHANGXING60_HOTSPOT_GRACE:-50}"
 
 while :; do
 	sleep "$INTERVAL"
+	if [ -e "$NET_CLOSED" ]; then
+		# Panel-closed: the AP is off on purpose. Do not probe it
+		# every interval (the atcmd write + ubus call only wake the
+		# radio stack the close exists to sleep), and start the
+		# repair ladder over so the first post-open failure does not
+		# inherit a nearly-spent ladder/reboot budget from before
+		# the close.
+		[ "$CLOSED_NOTED" = 1 ] ||
+			logger -t hotspot-watch "network is closed from the panel; not probing the AP"
+		CLOSED_NOTED=1
+		DISABLED_NOTED=0
+		reset_ladder
+		continue
+	fi
 	why=$(radio_down)
 	if [ -n "$why" ]; then
 		repair "$why"
 	else
-		# healthy: the repair ladder starts over (see repair()), and a later user-disable
-		# is worth its one log line again
+		# healthy: the repair ladder starts over, and a later
+		# user-disable is worth its one log line again
 		DISABLED_NOTED=0
 		CLOSED_NOTED=0
-		# rm/cat only when there is something to clear/read: the steady
-		# state (no mark, ladder already 0) must not fork for either.
-		{ [ -e "$REBOOT_MARK" ] || [ -L "$REBOOT_MARK" ]; } && rm -f "$REBOOT_MARK"   # healthy: one-reboot budget restored (dangling link too)
-		repairs_now=0
-		{ read -r repairs_now || true; } 2>/dev/null < "$REPAIRS" || repairs_now=0
-		[ "$repairs_now" = 0 ] || echo 0 > "$REPAIRS"
+		reset_ladder
 	fi
 done

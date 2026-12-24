@@ -46,9 +46,11 @@ part_screen_settle() {
 # failure path used to leave it only in /run and the boot_b persist
 # window, both gone after the power cycle the parked failure forces --
 # a blind failed update had no painter evidence at all. Mounting the
-# root rw here can replay its journal; that is accepted for diagnostics
-# on a root that either still boots the old system (which then holds
-# the log) or was already overwritten. If the mount or copy fails, fall
+# old root rw here can replay its journal; that is accepted for
+# diagnostics only once the root was verified and not yet overwritten
+# (it still boots the old system, which then holds the log) -- an
+# unverified or half-written root is never rw-mounted for a log copy.
+# If the mount or copy fails, fall
 # back to persist() when init defined it. Never masks the failure code.
 part_update_pending() {
     local st
@@ -61,8 +63,9 @@ part_update_pending() {
     # backlight -- for ever over a parked failure. If an update actually
     # started (status file exists) and no verdict was written, write it
     # here: the painter shows FAILED ~30 s and releases the panel. A 5/5
-    # status means the update completed and only the reboot failed; that
-    # is not a FAILED update, leave it.
+    # status means the update completed; a reboot failure there writes
+    # its own FAILED verdict in part_update_run, so a bare 5/5 here is
+    # left alone rather than re-labelled a failed update.
     if [ -s /run/part-status ] &&
        ! grep -q '^FAILED' /run/part-status 2>/dev/null &&
        ! grep -q '^5/5' /run/part-status 2>/dev/null; then
@@ -88,8 +91,15 @@ part_update_pending() {
                 cp /run/part-screen.log /part-update-new/root/part-screen.log 2>/dev/null &&
                 sync && saved=1
         fi
-        if [ -z "$saved" ] && grep -q ' /part-update-old ' /proc/mounts 2>/dev/null; then
-            # a failure path left the old root mounted read-only there
+        if [ -z "$saved" ] && [ -n "${PART_UPDATE_VERIFIED:-}" ] && [ -z "${PART_UPDATE_WRITTEN:-}" ] &&
+           grep -q ' /part-update-old ' /proc/mounts 2>/dev/null; then
+            # A failure path left the old root mounted read-only there.
+            # Same gate as the fresh mount below: remounting rw replays
+            # the journal, and a path that failed before verification
+            # (e.g. the disk lookup) can leave an unverified -- possibly
+            # wrong-device -- root mounted here. Unverified or already
+            # overwritten roots get persist() only, never a rw remount
+            # for a log copy.
             mount -o remount,rw /part-update-old 2>/dev/null &&
                 mkdir -p /part-update-old/root 2>/dev/null &&
                 cp /run/part-screen.log /part-update-old/root/part-screen.log 2>/dev/null &&
@@ -358,5 +368,14 @@ part_update_run() {
     cmp -s /run/bc.bin /etc/misc-bc-slot-b-trial.bin || { part_fail 'boot control'; return 1; }
     part_stop
     log 'stage=part-update done'
+    # reboot -f only returns when it failed (busybox dies nonzero, the
+    # syscall never returns on success). Any return here is a failure:
+    # without a verdict the painter held the 5/5 page at full backlight
+    # until its 1800 s timeout, and the wrapper's 5/5 exclusion below
+    # wrote no FAILED either. The update itself completed -- say so,
+    # so nobody re-runs it; a manual power cycle boots the new root.
     reboot -f
+    rc1=$?
+    part_fail "update complete but reboot failed rc=$rc1; power cycle manually"
+    return 1
 }

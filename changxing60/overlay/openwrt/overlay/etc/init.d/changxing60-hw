@@ -69,7 +69,14 @@ boot() {
 	# /run flag is gone so this boot is open, but close committed
 	# wireless.ap0.disabled=1 -- restore the saved UCI value before netifd
 	# (S20) reads it, or wifi stays off for good. No-op on a normal boot.
-	/opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
+	# Short toggle-lock wait, no timeout kill: start() already ran this
+	# synchronously, so a lock still held here belongs to a toggle (or
+	# start()'s reconcile) that owns the final state itself -- queueing
+	# the default 900 s behind it only stalls every step below, and
+	# killing reconcile mid-restore would orphan its wifi/uci children
+	# to race those steps unlocked.
+	CHANGXING60_NET_TOGGLE_LOCK_WAIT=10 \
+		/opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
 	/opt/changxing60/bin/openwrt-wifi-config >>/tmp/changxing60-wifi-start.log 2>&1
 	# apply the country before netifd starts hostapd, otherwise 5 GHz channels are still NO-IR under world rules
 	country=$(uci -q get wireless.radio0.country)
@@ -129,10 +136,14 @@ start() {
 	# here; boot()'s own reconcile call stays as the late path, where
 	# net-toggle detects netifd already running and brings the AP up
 	# for real instead of only fixing UCI.
+	# Same short lock wait as boot()'s call: at S12 no toggle should be
+	# running, and if one is, it owns the final state; the 60 s timeout
+	# is then only a wedge backstop, not the normal bound (a legitimate
+	# pre-netifd reconcile is a UCI restore, seconds).
 	if command -v timeout >/dev/null 2>&1; then
-		timeout 60 /opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
+		CHANGXING60_NET_TOGGLE_LOCK_WAIT=10 timeout 60 /opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
 	else
-		/opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
+		CHANGXING60_NET_TOGGLE_LOCK_WAIT=10 /opt/changxing60/bin/changxing60-net-toggle reconcile >>/tmp/changxing60-wifi-start.log 2>&1 || true
 	fi
 	( boot ) &
 }

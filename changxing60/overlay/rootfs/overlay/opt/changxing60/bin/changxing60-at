@@ -97,6 +97,8 @@ CX_LOG=${CHANGXING60_AT_LOG:-/tmp/cx60-cfun.log}
 CX_SELF=${CHANGXING60_AT_BIN:-/opt/changxing60/bin/changxing60-at}
 _cx_pending=
 _cx_gen=
+_cx_sent=0
+_cx_marker_prior=0
 
 cx_log() {
     # Capped like net-toggle's log: /tmp is tmpfs, but one boot of switch
@@ -122,25 +124,40 @@ cx_marker_user() { grep -q '^user' "$CX_MARKER" 2>/dev/null; }
 
 # Bump the generation (and, for off, write the user marker) as one locked
 # step, so two racing intercepts cannot both claim the same generation.
+# Any write failure is fatal to the intercept (caller must not send the
+# SFUN): a gen that never landed leaves the helper judging itself
+# superseded while the marker mutes watch, and a marker that never
+# landed lets watch redial against the switch-off. Gen first, marker
+# second, so a gen failure leaves the marker exactly as it was; the
+# prior marker state is reported back so a command that never gets
+# sent can undo only its own optimistic marker.
 _cx_bump_body() {
+    _prior=0
+    cx_marker_user && _prior=1
     _g=$(cat "$CX_GEN" 2>/dev/null) || _g=0
     case $_g in ''|*[!0-9]*) _g=0 ;; esac
     _g=$((_g + 1))
     printf '%s\n' "$_g" > "$CX_GEN.tmp.$$" 2>/dev/null &&
-        mv "$CX_GEN.tmp.$$" "$CX_GEN" 2>/dev/null
+        mv "$CX_GEN.tmp.$$" "$CX_GEN" 2>/dev/null ||
+        { rm -f "$CX_GEN.tmp.$$" 2>/dev/null; return 1; }
     # cx60-netswitch4: user-off marker (teardown writes empty)
-    [ "$_cx_pending" = off ] && printf 'user\n' > "$CX_MARKER" 2>/dev/null
-    printf '%s' "$_g"
+    if [ "$_cx_pending" = off ]; then
+        printf 'user\n' > "$CX_MARKER" 2>/dev/null || return 1
+    fi
+    printf '%s %s' "$_g" "$_prior"
 }
 cx_bump() {
     if ( exec 7>>"$CX_GEN.lock" ) 2>/dev/null; then
-        _cx_gen=$( exec 7>>"$CX_GEN.lock"
-            flock -w 5 7 2>/dev/null
-            _cx_bump_body )
+        _out=$( exec 7>>"$CX_GEN.lock"
+            flock -w 5 7 2>/dev/null || exit 1
+            _cx_bump_body ) || return 1
     else
-        _cx_gen=$(_cx_bump_body)
+        _out=$(_cx_bump_body) || return 1
     fi
-    case $_cx_gen in ''|*[!0-9]*) _cx_gen=0 ;; esac
+    _cx_gen=${_out%% *}
+    _cx_marker_prior=${_out##* }
+    case $_cx_gen in ''|*[!0-9]*) return 1 ;; esac
+    case $_cx_marker_prior in 0|1) ;; *) return 1 ;; esac
 }
 
 cx_at_query() { # $1 = command; internal, bounded
@@ -157,9 +174,14 @@ cx_helper() { # $1 = off|on, $2 = generation this helper belongs to
     # Poll for the expected radio state instead of one fixed sleep:
     # typically landed in ~1-2 s, and a slow SFUN gets up to _delay+10 s
     # rather than being judged (and skipped) at exactly _delay.
+    # Wall-clock deadline alongside the poll cap: each cx_at_query can
+    # burn its whole 10 s timeout, so counting sleeps alone stretched
+    # this ~16 s poll past a minute.
     _s=
     _cx_poll=0
-    while [ $_cx_poll -lt 6 ]; do
+    _cx_start=$(date +%s)
+    _cx_deadline=$((_cx_start + _delay + 10))
+    while [ $_cx_poll -lt 6 ] && [ "$(date +%s)" -lt "$_cx_deadline" ]; do
         [ $_cx_poll -eq 0 ] && sleep 1 || sleep 2
         _cx_poll=$((_cx_poll + 1))
         if cx_stale "$2"; then
@@ -173,7 +195,7 @@ cx_helper() { # $1 = off|on, $2 = generation this helper belongs to
         esac
         # Past the old fixed delay with a definitive opposite state:
         # judge now, exactly as the single check did.
-        if [ $((_cx_poll * 2)) -gt "$_delay" ]; then
+        if [ $(( $(date +%s) - _cx_start )) -gt "$_delay" ]; then
             case $_s in *"+CFUN: "*) break ;; esac
         fi
     done
@@ -238,16 +260,23 @@ cx_helper() { # $1 = off|on, $2 = generation this helper belongs to
                     break
                 fi
                 ifup wan >/dev/null 2>&1
-                _cx_wait=0; _cx_ok=0
-                while [ $_cx_wait -lt 60 ]; do
-                    sleep 5; _cx_wait=$((_cx_wait + 5))
+                # 60 s of wall clock, not twelve 5 s naps: each round
+                # also runs a 10 s-timeout AT query plus ping/wget, so
+                # counting naps stretched one verify past 3 minutes.
+                _cx_ok=0
+                _cx_deadline=$(( $(date +%s) + 60 ))
+                while :; do
+                    _cx_rem=$((_cx_deadline - $(date +%s)))
+                    [ "$_cx_rem" -gt 0 ] || break
+                    [ "$_cx_rem" -gt 5 ] && _cx_rem=5
+                    sleep "$_cx_rem"
                     if cx_stale "$2" || cx_marker_user; then
                         cx_log "on-helper: superseded during verify (gen $2), abort"
                         break
                     fi
                     if cx_at_query 'AT+CGACT?' | grep -q 'CGACT:1,1' &&
                        { ping -c1 -W2 223.5.5.5 >/dev/null 2>&1 ||
-                         wget -q -T5 -O /dev/null http://www.baidu.com/ 2>/dev/null; }; then
+                         timeout 8 wget -q -T5 -O /dev/null http://www.baidu.com/ 2>/dev/null; }; then
                         _cx_ok=1; break
                     fi
                 done
@@ -268,6 +297,19 @@ cx_helper() { # $1 = off|on, $2 = generation this helper belongs to
 cx_spawn_helper() {
     [ -n "$_cx_pending" ] || return 0
     _p=$_cx_pending; _cx_pending=
+    if [ "$_cx_sent" != 1 ]; then
+        # The SFUN never reached the modem (lock busy, daemon gone):
+        # the helper judges by radio state alone, so an on-helper
+        # would bounce a healthy wan for a switch-on that never
+        # happened. Undo only this command's optimistic marker; a
+        # marker that predates it is an earlier user-off and stays.
+        cx_log "$_p-helper: AT not sent (gen $_cx_gen), skip"
+        if [ "$_p" = off ] && [ "$_cx_marker_prior" != 1 ]; then
+            ( exec 7>>"$CX_GEN.lock" && flock -w 5 7 &&
+              { cx_stale "$_cx_gen" || ! cx_marker_user || rm -f "$CX_MARKER"; } ) 2>/dev/null
+        fi
+        return 0
+    fi
     ( cx_helper "$_p" "$_cx_gen" ) </dev/null >>"$CX_LOG" 2>&1 8<&- 9<&- &
 }
 
@@ -280,7 +322,14 @@ if [ "${CX60_AT_INTERNAL:-}" != 1 ]; then
             _cx_pending=on ;;
     esac
     if [ -n "$_cx_pending" ]; then
-        cx_bump
+        if ! cx_bump; then
+            # No generation/marker, no SFUN: sending it anyway would
+            # switch the radio with watch unmuted (off) or a stale
+            # helper still armed (on). Nothing was sent, no helper.
+            echo "changxing60-at: cannot record the switch (generation/marker write failed); not sending $cmd" >&2
+            cx_log "$_cx_pending cmd=[$cmd] bump failed, not sent"
+            exit 1
+        fi
         cx_log "$_cx_pending cmd=[$cmd] gen=$_cx_gen ppid=$PPID parent=[$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null)]"
         trap cx_spawn_helper EXIT
     fi
@@ -453,6 +502,7 @@ if [ -p "$DIR/cmd" ]; then
     end=$(( $(now_s) + budget ))
     printf '%s %s %s %s\n' "$T" "$end" "$answer" "$cmd" >&9 || {
         echo "changxing60-at: the daemon is not reading commands" >&2; exit 1; }
+    _cx_sent=1
     # Fast poll: the daemon typically answers in ~20 ms, so a 1 s sleep adds a full second to every AT round trip.
     # The image's busybox sleep rejects fractions when called as /bin/sleep, which used to sink the chain into
     # `sleep 1` (measured: 30 commands in 30.6 s). The static busybox next to us accepts them ($bb, nap).
@@ -499,7 +549,7 @@ stty raw -echo <&3 2>/dev/null || true
 # bounded drain: a chattering channel must not hold this forever
 drain_end=$(( $(now_s) + 5 ))
 while [ "$(now_s)" -lt "$drain_end" ]; do j=; IFS= read -r -t 1 j <&3 || break; done
-printf '%s\r' "$cmd" >&3
+printf '%s\r' "$cmd" >&3 && _cx_sent=1
 end=$(( $(now_s) + T + 1 ))   # at least T whole seconds (see collect in changxing60-atd)
 # the same contract as through the daemon: success only with a final result code (kanoqwq/mu300-linux@25f8d0c;
 # this path used to end with status 0 after a timeout, and callers took the silence for an answer)
