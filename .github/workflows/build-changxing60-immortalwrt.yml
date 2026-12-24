@@ -353,6 +353,12 @@ jobs:
           # Outputs: out/Image, out/modules/*.ko, out/modules.builtin*.
           sh kernel/build-all.sh
           ls -la out/Image out/modules/ | head -20
+          # Gate: the shipped sprdbt_tty must be the SDIO build, never PCIe.
+          test -f out/modules/sprdbt_tty.ko
+          if strings out/modules/sprdbt_tty.ko | grep -q 'PCIE device link error'; then
+            echo '::error::sprdbt_tty.ko is still the tty-pcie build'
+            exit 1
+          fi
 
 
       # A kernel build that fails on top of a successfully restored
