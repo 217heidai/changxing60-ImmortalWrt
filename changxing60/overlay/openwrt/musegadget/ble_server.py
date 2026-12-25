@@ -102,7 +102,11 @@ class Advertisement(ServiceInterface):
 
     @dbus_property(access=PropertyAccess.READ)
     def ManufacturerData(self) -> 'a{qv}':
-        return {PAIRED_FLAG_COMPANY_ID: Variant("ay", bytes([0]))}
+        # changxing60 Marlin3 legacy advertising caps at 31 bytes:
+        # name + 128-bit UUID + manufacturer data overflows and BlueZ
+        # rejects registration. The app lists by ble_name, so drop the
+        # paired-flag manufacturer data on this controller.
+        return {}
 
     @dbus_property(access=PropertyAccess.READ)
     def Includes(self) -> 'as':
