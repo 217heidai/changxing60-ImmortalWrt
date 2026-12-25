@@ -28,11 +28,10 @@ import logging
 import signal
 import threading
 from pathlib import Path
-from typing import Annotated, Callable
+from typing import Callable
 
 from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
-from dbus_fast.annotations import DBusBool, DBusByte, DBusDict, DBusObjectPath, DBusSignature, DBusStr, DBusUInt16
 from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method, signal as dbus_signal
 
 from musegadget.ble_framing import CHUNK_STAGGER_S, MAX_PACKET_BYTES
@@ -90,23 +89,23 @@ class Advertisement(ServiceInterface):
         self._local_name = local_name
 
     @dbus_property(access=PropertyAccess.READ)
-    def Type(self) -> DBusStr:
+    def Type(self) -> 's':
         return "peripheral"
 
     @dbus_property(access=PropertyAccess.READ)
-    def LocalName(self) -> DBusStr:
+    def LocalName(self) -> 's':
         return self._local_name
 
     @dbus_property(access=PropertyAccess.READ)
-    def ServiceUUIDs(self) -> Annotated[list[str], DBusSignature('as')]:
+    def ServiceUUIDs(self) -> 'as':
         return [SERVICE_UUID]
 
     @dbus_property(access=PropertyAccess.READ)
-    def ManufacturerData(self) -> Annotated[dict, DBusSignature('a{qv}')]:
+    def ManufacturerData(self) -> 'a{qv}':
         return {PAIRED_FLAG_COMPANY_ID: Variant("ay", bytes([0]))}
 
     @dbus_property(access=PropertyAccess.READ)
-    def Includes(self) -> Annotated[list[str], DBusSignature('as')]:
+    def Includes(self) -> 'as':
         return []
 
     @method()
@@ -127,31 +126,31 @@ class Characteristic(ServiceInterface):
         self._value = b""
 
     @dbus_property(access=PropertyAccess.READ)
-    def Service(self) -> DBusObjectPath:
+    def Service(self) -> 'o':
         return self._service_path
 
     @dbus_property(access=PropertyAccess.READ)
-    def UUID(self) -> DBusStr:
+    def UUID(self) -> 's':
         return self._uuid
 
     @dbus_property(access=PropertyAccess.READ)
-    def Flags(self) -> Annotated[list[str], DBusSignature('as')]:
+    def Flags(self) -> 'as':
         return self._flags
 
     @dbus_property(access=PropertyAccess.READ)
-    def Descriptors(self) -> Annotated[list[str], DBusSignature('ao')]:
+    def Descriptors(self) -> 'ao':
         return []
 
     @dbus_property(access=PropertyAccess.READ)
-    def Value(self) -> Annotated[bytes, DBusSignature('ay')]:
+    def Value(self) -> 'ay':
         return self._value
 
     @method()
-    def ReadValue(self, options: Annotated[dict, DBusSignature('a{sv}')]) -> Annotated[bytes, DBusSignature('ay')]:
+    def ReadValue(self, options: 'a{sv}') -> 'ay':
         return self._value
 
     @method()
-    def WriteValue(self, value: Annotated[bytes, DBusSignature('ay')], options: Annotated[dict, DBusSignature('a{sv}')]):
+    def WriteValue(self, value: 'ay', options: 'a{sv}'):
         if self._on_write:
             self._on_write(bytes(value), {k: v.value for k, v in options.items()})
 
@@ -178,15 +177,15 @@ class Service(ServiceInterface):
         self.characteristics: list[Characteristic] = []
 
     @dbus_property(access=PropertyAccess.READ)
-    def UUID(self) -> DBusStr:
+    def UUID(self) -> 's':
         return self._uuid
 
     @dbus_property(access=PropertyAccess.READ)
-    def Primary(self) -> DBusBool:
+    def Primary(self) -> 'b':
         return True
 
     @dbus_property(access=PropertyAccess.READ)
-    def Characteristics(self) -> Annotated[list[str], DBusSignature('ao')]:
+    def Characteristics(self) -> 'ao':
         return [c.path for c in self.characteristics]
 
 
@@ -196,7 +195,7 @@ class Application(ServiceInterface):
         self._services = services
 
     @method()
-    def GetManagedObjects(self) -> Annotated[dict, DBusSignature('a{oa{sa{sv}}}')]:
+    def GetManagedObjects(self) -> 'a{oa{sa{sv}}}':
         objects = {}
         for service in self._services:
             objects[service.path] = {GATT_SERVICE_IFACE: {
