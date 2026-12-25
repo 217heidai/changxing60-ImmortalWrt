@@ -83,6 +83,51 @@ def bluetooth_block(adapter: str | None = None) -> str | None:
     return None
 
 
+# changxing60: BlueZ extended advertising registers but never reaches the
+# air on the 5.4 vendor kernel / Marlin3 controller, so drive the HCI
+# extended advertising commands directly (legacy PDU, name in adv data).
+def _hci_ext_advertise(local_name: str, enable: bool) -> None:
+    import ctypes, os, select, struct, time
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.socket(31, 3, 1)
+    addr = struct.pack("<HHH", 31, 0, 0) + b"\0" * 10
+    if libc.bind(fd, addr, len(addr)) != 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    flt = struct.pack("<IIIH", 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    libc.setsockopt(fd, 0, 2, flt, len(flt))
+    def cmd(op, params):
+        os.write(fd, bytes([1]) + struct.pack("<HB", op, len(params)) + params)
+        end = time.time() + 3
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if not r:
+                continue
+            data = os.read(fd, 256)
+            if data[0] == 4 and data[1] == 0x0E:
+                if data[6] != 0:
+                    raise OSError(f"HCI {op:#x} status {data[6]}")
+                return
+        raise OSError(f"HCI {op:#x} timeout")
+    try:
+        cmd(0x2039, bytes([0, 0]))
+        if not enable:
+            return
+        cmd(0x203C, bytes([0]))
+        params = struct.pack("<BH", 0, 0x0013)
+        params += (160).to_bytes(3, "little") + (160).to_bytes(3, "little")
+        params += bytes([7, 0, 0]) + b"\0" * 6 + bytes([0, 127, 1, 0, 1, 0, 0])
+        cmd(0x2036, params)
+        name = local_name.replace("MuseGadget", "MuseGadget-", 1).encode()
+        uuid_le = bytes.fromhex("0c245fcf4e31468bcf46ea381c3ddd7f")
+        adv = bytes.fromhex("020106") + bytes([0x11, 0x07]) + uuid_le + bytes.fromhex("04ffffff00")
+        cmd(0x2037, bytes([0, 3, 1, len(adv)]) + adv)
+        scan = bytes([len(name) + 1, 0x09]) + name
+        cmd(0x2038, bytes([0, 3, 1, len(scan)]) + scan)
+        cmd(0x2039, bytes([1, 1, 0, 0, 0]))
+    finally:
+        os.close(fd)
+
+
 class Advertisement(ServiceInterface):
     def __init__(self, local_name: str) -> None:
         super().__init__(LE_ADV_IFACE)
@@ -374,7 +419,7 @@ class BleServer:
             try:
                 await adapter_obj.get_interface(GATT_MANAGER_IFACE).call_register_application(APP_PATH, {})
                 log.info("GATT service registered")
-                await adapter_obj.get_interface(LE_ADV_MANAGER_IFACE).call_register_advertisement(ADV_PATH, {})
+                _hci_ext_advertise(self._local_name, True)
                 log.info("advertising as %s", self._local_name)
             except Exception as err:
                 log.error("registration failed: %s", err)
@@ -425,8 +470,11 @@ class BleServer:
         try:
             introspection = await bus.introspect(BLUEZ_SERVICE, self._adapter_path)
             adapter_obj = bus.get_proxy_object(BLUEZ_SERVICE, self._adapter_path, introspection)
+            try:
+                _hci_ext_advertise(self._local_name, False)
+            except Exception:
+                pass
             for iface, method_name, path in (
-                (LE_ADV_MANAGER_IFACE, "call_unregister_advertisement", ADV_PATH),
                 (GATT_MANAGER_IFACE, "call_unregister_application", APP_PATH),
             ):
                 try:
