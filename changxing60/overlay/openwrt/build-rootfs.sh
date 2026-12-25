@@ -755,6 +755,8 @@ chmod +x /usr/bin/musegadget
 # BlueZ GATT MTU: Android pairing fails at the Wi-Fi step without 256.
 sed -i "s/^#ExchangeMTU = 517/ExchangeMTU = 256/" /etc/bluetooth/main.conf
 grep -qx "ExchangeMTU = 256" /etc/bluetooth/main.conf || { echo "build-rootfs: ExchangeMTU not set" >&2; exit 1; }
+# SDK refuses a trust store holding compromised emSign roots; strip them.
+python3 /in/musegadget/strip-emsign.py /etc/ssl/certs/ca-certificates.crt || { echo "build-rootfs: strip-emsign failed" >&2; exit 1; }
 # ujail drops CAP_PERFMON (38), which this 5.4 kernel does not know: jailed services (dnsmasq, ntpd) crash-loop.
 # Online firmware upgrades flash whole-disk armsr images: that would overwrite the eMMC, so remove them.
 # Delete one package at a time: a single apk del naming a package that is not installed (owut) or is
