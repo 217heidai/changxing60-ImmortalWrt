@@ -731,7 +731,8 @@ test -x /usr/bin/flock
 apk_retry add python3-light >/dev/null
 # Muse Gadget SDK (latest, pinned): full python3 + cryptography + dbus-fast
 # from the feed, SDK + websockets vendored at build time with sha256 pins.
-# ble_server.py is our dbus-fast port (overlay/openwrt/musegadget/), replacing
+# Adaptation lives in 217heidai/luci-muse-gadget (pinned below):
+# ble_server.py dbus-fast port + raw HCI advertising, LuCI page, init script.
 # the SDK dbus-python/GLib original -- ImmortalWrt has no python3-dbus/gi.
 # Pairing uses its own Bluetooth; state in /etc/musegadget (kept
 # across menu-6 via sysupgrade.conf). Commands run as root by owner choice.
@@ -745,18 +746,22 @@ curl -fsL -o /tmp/muse-sdk.tar.gz "https://github.com/meta/muse-gadget-sdk/archi
 echo "$MUSE_SDK_SHA256  /tmp/muse-sdk.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: muse sdk sha256 mismatch" >&2; exit 1; }
 tar -xzf /tmp/muse-sdk.tar.gz -C /tmp "muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" || { echo "build-rootfs: muse sdk extract failed" >&2; exit 1; }
 cp -r "/tmp/muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" /usr/lib/musegadget/
-cp /in/musegadget/ble_server.py /usr/lib/musegadget/musegadget/ble_server.py
+LUCI_MUSE_REV=a9f0e44f7dc835cb4ec0c73dfe6ecd7e42293659
+curl -fsL -o /tmp/luci-muse.tar.gz "https://github.com/217heidai/luci-muse-gadget/archive/$LUCI_MUSE_REV.tar.gz" || { echo "build-rootfs: luci-muse-gadget download failed" >&2; exit 1; }
+tar -xzf /tmp/luci-muse.tar.gz -C /tmp "luci-muse-gadget-$LUCI_MUSE_REV/files" || { echo "build-rootfs: luci-muse-gadget extract failed" >&2; exit 1; }
+cp -r "/tmp/luci-muse-gadget-$LUCI_MUSE_REV/files/." /
+chmod +x /usr/libexec/rpcd/musegadget /etc/init.d/musegadget
 curl -fsL -o /tmp/websockets.whl "https://files.pythonhosted.org/packages/py3/w/websockets/websockets-15.0.1-py3-none-any.whl" || { echo "build-rootfs: websockets download failed" >&2; exit 1; }
 echo "$WEBSOCKETS_SHA256  /tmp/websockets.whl" | sha256sum -c - >/dev/null || { echo "build-rootfs: websockets sha256 mismatch" >&2; exit 1; }
 python3 -m zipfile -e /tmp/websockets.whl /usr/lib/musegadget/
-rm -rf /tmp/muse-sdk.tar.gz /tmp/websockets.whl "/tmp/muse-gadget-sdk-$MUSE_SDK_REV"
+rm -rf /tmp/muse-sdk.tar.gz /tmp/websockets.whl "/tmp/muse-gadget-sdk-$MUSE_SDK_REV" /tmp/luci-muse.tar.gz "/tmp/luci-muse-gadget-$LUCI_MUSE_REV"
 printf "#!/bin/sh\nexport PYTHONPATH=/usr/lib/musegadget\nexport MUSEGADGET_STATE_DIR=/etc/musegadget\nexec python3 -m musegadget \"\$@\"\n" > /usr/bin/musegadget
 chmod +x /usr/bin/musegadget
 # BlueZ GATT MTU: Android pairing fails at the Wi-Fi step without 256.
 sed -i "s/^#ExchangeMTU = 517/ExchangeMTU = 256/" /etc/bluetooth/main.conf
 grep -qx "ExchangeMTU = 256" /etc/bluetooth/main.conf || { echo "build-rootfs: ExchangeMTU not set" >&2; exit 1; }
 # SDK refuses a trust store holding compromised emSign roots; strip them.
-python3 /in/musegadget/strip-emsign.py /etc/ssl/certs/ca-certificates.crt || { echo "build-rootfs: strip-emsign failed" >&2; exit 1; }
+python3 /usr/lib/musegadget/strip-emsign.py /etc/ssl/certs/ca-certificates.crt || { echo "build-rootfs: strip-emsign failed" >&2; exit 1; }
 # ujail drops CAP_PERFMON (38), which this 5.4 kernel does not know: jailed services (dnsmasq, ntpd) crash-loop.
 # Online firmware upgrades flash whole-disk armsr images: that would overwrite the eMMC, so remove them.
 # Delete one package at a time: a single apk del naming a package that is not installed (owut) or is
