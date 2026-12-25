@@ -46,4 +46,15 @@ if [ -f /etc/board.json ]; then
 fi
 # rpcd falls back to sysinfo model when board.json has none; align this boot too.
 [ -d /tmp/sysinfo ] && echo 'ZTE Changxing 60 (7552N)' > /tmp/sysinfo/model
+# sysupgrade.conf lists itself, so a menu-6 settings restore overwrites the
+# new package copy with the old one and entries added since (e.g.
+# /etc/musegadget/ in #126) never land. Re-assert every required entry on
+# first boot; keep.d covers the transition itself, this stops the stale
+# file from perpetuating. Keep in sync with the build-rootfs gate list.
+for entry in /etc/sysupgrade.conf /etc/changxing60/ /etc/unisoc-modem/ \
+	/etc/crontabs/ /opt/changxing60/charge-cap /opt/changxing60/charge-floor \
+	/etc/changxing60/bdaddr /etc/changxing60/bluetooth.conf /etc/musegadget/; do
+	grep -qx "$entry" /etc/sysupgrade.conf 2>/dev/null || \
+		echo "$entry" >> /etc/sysupgrade.conf || fail=1
+done
 exit $fail
