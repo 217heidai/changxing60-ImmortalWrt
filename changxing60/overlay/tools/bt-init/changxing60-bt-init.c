@@ -3,7 +3,7 @@
  *
  * Android's libbt-sprd_suite uploads two parameter blocks from /vendor/etc before the
  * stack sends its first standard HCI command, then enables the controller:
- *   0xFCA0  PSKey   (bt_configure_pskey.ini, 160 bytes, includes the BD address)
+ *   0xFCA0  PSKey   (bt_configure_pskey.ini, 176 bytes, includes the BD address)
  *   0xFCA2  RF      (bt_configure_rf.ini, 252 bytes)
  *   0xFCA1  enable  (mode 0 = dual, 1 = enable)
  * Without this the firmware answers only a subset of HCI commands and BlueZ fails to
@@ -443,7 +443,7 @@ int main(int argc, char **argv)
 	}
 	uint8_t pskey_buf2[256], rf_buf2[256];
 	int pskey_n = serialize(pskey_fields, pv, pskey_buf2, sizeof pskey_buf2);
-	if (pskey_n != 160) { fprintf(stderr, "PSKey block is %d bytes, expected 160\n", pskey_n); return 1; }
+	if (pskey_n != 176) { fprintf(stderr, "PSKey block is %d bytes, expected 176\n", pskey_n); return 1; }
 	int rf_n = serialize(rf_fields, rv, rf_buf2, sizeof rf_buf2);
 	if (rf_n != 252) { fprintf(stderr, "RF block is %d bytes, expected 252\n", rf_n); return 1; }
 
@@ -460,7 +460,7 @@ int main(int argc, char **argv)
 	if ((st = hci_cmd(fd, 0xfca0, pskey_buf2, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
 	if ((st = hci_cmd(fd, 0xfca2, rf_buf2, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
 	/* the enable reply carries mode (2 bytes) before the status */
-	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 2);
+	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 0);
 	if (st != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
 	for (int i = 0; i < nextra; i++) {
 		st = hci_cmd(fd, extra_op[i], extra_pb[i], extra_pl[i]);

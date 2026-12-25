@@ -109,10 +109,11 @@ if [ -z "$BDADDR" ]; then
 fi
 
 # power-cycle the BT function of the combo chip so the controller starts from its ROM defaults
-rfkill block bluetooth || echo "bluetooth-start: rfkill block failed (continuing)" >&2
+# no rfkill applet in this rootfs: drive sysfs directly (soft=1 block, 0 unblock)
+bt_rfkill() { for d in /sys/class/rfkill/*; do [ "$(cat "$d/type" 2>/dev/null)" = bluetooth ] && echo "$1" > "$d/soft" 2>/dev/null; done; }
+bt_rfkill 1
 sleep 1
-# set -e must not turn an rfkill hiccup into a dead Bluetooth service
-rfkill unblock bluetooth || echo "bluetooth-start: rfkill unblock failed (continuing)" >&2
+bt_rfkill 0
 sleep 2
 $TO /opt/changxing60/bin/changxing60-bt-init -d /dev/ttyBT0 -p "$FW/bt_configure_pskey.ini" -r "$FW/bt_configure_rf.ini" -a "$BDADDR"
 exec btattach -B /dev/ttyBT0 -P h4
