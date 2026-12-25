@@ -39,10 +39,26 @@
 - **UFI 控制台**（:2333）：充电控制（起充/停充阈值）、短信收发、流量历史
   （只算蜂窝）、基站列表、频段/网络选择、WiFi 设置。WiFi 页只保留有真实消费者的项，
   厂商 hostapd 不支持的 WPA3/OWE/6GHz/160MHz 会被拒绝。
+- **蓝牙**：WCN 走 SDIO，`sprdbt_tty` 必须是 tty-sdio 构建（CI 有门禁拦截
+  mu300 的 tty-pcie 版，那是此前蓝牙从未起来的根因）。`bluetooth-start` 拉起
+  `/dev/ttyBT0`、上传 PSKey/RF 配置、`btattach` H4 接入 BlueZ 得到 `hci0`。
+  2026-12-25 真机验证：扫描、配对均通，WiFi/WAN 不受影响。蓝牙只在配对时用，
+  **不自启动**（出厂禁用，需要时手动或经 LuCI 配对流程拉起）。
+- **Muse Gadget**：内置 Muse Gadget SDK（构建时按 commit 锁定拉取），
+  适配层在 [217heidai/luci-muse-gadget](https://github.com/217heidai/luci-muse-gadget)
+  （dbus-fast 移植的 BLE 配对服务 + raw HCI 扩展广播，BlueZ 扩展广播在本机
+  5.4 内核/Marlin3 上注册成功但不发空中），本仓库构建时按 pin 引用、不存副本。
+  LuCI「服务 → Muse Gadget」页可看状态、填 token、配对/解绑、启停、自启开关、看日志；
+  配对广播名为 `MuseGadget<MAC后缀>`（无连字符）。状态存 `/etc/musegadget/`，
+  菜单 6 更新经 keep.d 保留配对。2026-12-25 已用本机蓝牙配对成功并上线
+  （`device.health` 验证通），服务经网络自启、与蓝牙无关。
+  注意：服务以 root 运行、SDK 内置 `system.run`/`file.*` 全开（机主明确选择的最大权限），
+  token 由机主自行生成，不要把 token 贴到不可信的地方。
 - **其它**：PassWall（Xray）、LuCI、短信守护、关机掉电修复（照搬安卓高级关机，
   过夜约掉 1%）、日志降噪、守护进程去 fork/AT 唤醒削减。
-- **已知限制**：蓝牙从未启动成功（WCN SDIO 故障），自启保持禁用，暂缓处理；
-  WAN 数据面偶发楔死（注册/PDP 正常但流量不通），守护会自愈重启 CP。
+- **已知限制**：WAN 数据面偶发楔死（注册/PDP 正常但流量不通），守护会自愈重启 CP；
+  蓝牙配对完成后是否自动关闭尚未确认；#125 包之后的蓝牙/Muse 修复已在 main、
+  尚未编译进 Release 包（现机为热替换文件验证）。
 
 ## 截图
 
@@ -102,6 +118,9 @@ docs/                          7552N 文档与截图
 - [humanxp/changxing60-openwrt-tools](https://github.com/humanxp/changxing60-openwrt-tools) —
   工具层：build-boot-for-target、屏幕 UI 基础、fw4 flowtable/RPS 调优。
 - [kanoqwq/openwrt-tools](https://github.com/kanoqwq/openwrt-tools) — 安装器。
+- [meta/muse-gadget-sdk](https://github.com/meta/muse-gadget-sdk) — Muse Gadget SDK；
+  OpenWrt 适配源自 burndown/luci-muse-gadget，现维护在
+  [217heidai/luci-muse-gadget](https://github.com/217heidai/luci-muse-gadget)。
 
 ## 许可
 
