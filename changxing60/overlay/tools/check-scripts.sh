@@ -355,12 +355,16 @@ check_settings() {
     done
     [ -n "$stage" ] || { fail=$((fail + 1)); echo "FAIL settings (stage script missing)"; return; }
     tmp=$(mktemp -d) || { fail=$((fail + 1)); echo "FAIL settings (mktemp)"; return; }
-    mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/changxing60" "$tmp/root/etc/passwall" \
+    mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/changxing60" "$tmp/root/etc/musegadget" "$tmp/root/etc/passwall" \
         "$tmp/root/etc/smartdns" "$tmp/root/etc/nixio" "$tmp/root/lib/upgrade/keep.d" \
         "$tmp/root/lib/apk/packages" "$tmp/root/opt/changxing60" "$tmp/root/etc/foo bar" \
         "$tmp/root/realdir"
     echo wifi > "$tmp/root/etc/config/wireless"
     echo sms > "$tmp/root/etc/changxing60/sms.txt"
+    # Old root predating Muse Gadget: sysupgrade.conf below has no
+    # /etc/musegadget/ line and keep.d has no musegadget file, so only
+    # the stage script's transition fallback can save the pairing.
+    echo paired > "$tmp/root/etc/musegadget/pairing.json"
     echo stamp > "$tmp/root/etc/changxing60/overlay-marker"
     echo node > "$tmp/root/etc/passwall/nodes"
     echo changed > "$tmp/root/etc/smartdns/custom.conf"
@@ -382,7 +386,7 @@ check_settings() {
         fail=$((fail + 1)); echo "FAIL settings manifest run: $out"; rm -rf "$tmp"; return; }
     local members; members=$(tar -tf "$tmp/settings.tar")
     local want
-    for want in etc/config/wireless etc/changxing60/sms.txt etc/passwall/nodes \
+    for want in etc/config/wireless etc/changxing60/sms.txt etc/musegadget/pairing.json etc/passwall/nodes \
             etc/smartdns/custom.conf etc/nixio/cert.pem opt/changxing60/charge-cap \
             "etc/foo bar/baz" etc/linkdir/inner; do
         case "

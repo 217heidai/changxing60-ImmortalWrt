@@ -115,7 +115,8 @@ rm -f "$exclude.raw"
     # luci-add-conffiles dynamically adds nixio certs; mirror it.
     echo /etc/nixio/
     printf '%s\n' /etc/changxing60/ /etc/unisoc-modem/ /etc/crontabs/ \
-        /opt/changxing60/charge-cap /opt/changxing60/charge-floor
+        /opt/changxing60/charge-cap /opt/changxing60/charge-floor \
+        /etc/musegadget/
     if [ "${E5_NV_POLICY:-preserve}" = original ] || [ ! -d opt/e5/nv ]; then
         echo /etc/e5-nv
     fi

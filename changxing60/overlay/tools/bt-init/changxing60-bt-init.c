@@ -459,9 +459,9 @@ int main(int argc, char **argv)
 
 	if ((st = hci_cmd(fd, 0xfca0, pskey_buf2, pskey_n)) != 0) { fprintf(stderr, "PSKey upload failed (%d)\n", st); return 1; }
 	if ((st = hci_cmd(fd, 0xfca2, rf_buf2, rf_n)) != 0) { fprintf(stderr, "RF parameters failed (%d)\n", st); return 1; }
-	/* the enable reply carries mode (2 bytes) before the status */
-	st = hci_cmd_off(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3, 0);
-	if (st != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
+	/* status is the first return byte, like the uploads above
+	 * (hardware-verified 2026-12-25; offset 2 read the mode echo) */
+	if ((st = hci_cmd(fd, 0xfca1, (const uint8_t[]){ 0x00, 0x00, 0x01 }, 3)) != 0) { fprintf(stderr, "enable failed (%d)\n", st); return 1; }
 	for (int i = 0; i < nextra; i++) {
 		st = hci_cmd(fd, extra_op[i], extra_pb[i], extra_pl[i]);
 		printf("0x%04x -> status %d\n", extra_op[i], st);

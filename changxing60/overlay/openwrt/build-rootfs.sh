@@ -734,7 +734,8 @@ apk_retry add python3-light >/dev/null
 # ble_server.py dbus-fast port + raw HCI advertising, LuCI page, init script.
 # the SDK dbus-python/GLib original -- ImmortalWrt has no python3-dbus/gi.
 # Pairing uses its own Bluetooth; state in /etc/musegadget (kept
-# across menu-6 via sysupgrade.conf). Commands run as root by owner choice.
+# across menu-6 via keep.d + the stage-script transition fallback).
+# Commands run as root by owner choice.
 apk_retry add python3 python3-cryptography python3-dbus-fast >/dev/null
 MUSE_SDK_REV=cfb626ae3accf8a4318f892ef7febc1e2c67dc26
 MUSE_SDK_SHA256=689e8fb732be66c7aa55b8b78752468edd1f1cf24ce9ae0102ebd573fc016010
@@ -746,7 +747,9 @@ echo "$MUSE_SDK_SHA256  /tmp/muse-sdk.tar.gz" | sha256sum -c - >/dev/null || { e
 tar -xzf /tmp/muse-sdk.tar.gz -C /tmp "muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" || { echo "build-rootfs: muse sdk extract failed" >&2; exit 1; }
 cp -r "/tmp/muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" /usr/lib/musegadget/
 LUCI_MUSE_REV=7f0607ba1d51e6d35511443ec796e29794ac817d
+LUCI_MUSE_SHA256=c244178a37850c59b566d32a7dca6716bc771b9c770a24c9abd425bca94c1588
 curl -fsL -o /tmp/luci-muse.tar.gz "https://github.com/217heidai/luci-muse-gadget/archive/$LUCI_MUSE_REV.tar.gz" || { echo "build-rootfs: luci-muse-gadget download failed" >&2; exit 1; }
+echo "$LUCI_MUSE_SHA256  /tmp/luci-muse.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: luci-muse-gadget sha256 mismatch" >&2; exit 1; }
 tar -xzf /tmp/luci-muse.tar.gz -C /tmp "luci-muse-gadget-$LUCI_MUSE_REV/files" || { echo "build-rootfs: luci-muse-gadget extract failed" >&2; exit 1; }
 cp -r "/tmp/luci-muse-gadget-$LUCI_MUSE_REV/files/." /
 chmod +x /usr/libexec/rpcd/musegadget /etc/init.d/musegadget
@@ -1280,6 +1283,25 @@ ln -sf ../init.d/dbus $R/etc/rc.d/S15dbus
 # scripts present, no autostart link.
 test -e $R/etc/init.d/changxing60-bluetooth || { echo "build-rootfs: changxing60-bluetooth init missing" >&2; exit 1; }
 if ls $R/etc/rc.d/S*bluetooth* >/dev/null 2>&1; then echo "build-rootfs: bluetooth autostart link present, must ship disabled" >&2; exit 1; fi
+# Muse Gadget payload gate: the fork files/ copy above is the only source
+# of the dbus-fast ble_server, LuCI page and rpcd backend; a layout change
+# there must fail the build, not ship the SDK dbus-python original.
+grep -q "from dbus_fast" $R/usr/lib/musegadget/musegadget/ble_server.py || { echo "build-rootfs: ble_server.py is not the dbus-fast port" >&2; exit 1; }
+test -x $R/usr/libexec/rpcd/musegadget || { echo "build-rootfs: musegadget rpcd backend missing" >&2; exit 1; }
+test -e $R/usr/share/luci/menu.d/luci-app-musegadget.json || { echo "build-rootfs: musegadget LuCI menu missing" >&2; exit 1; }
+test -e $R/usr/share/rpcd/acl.d/luci-app-musegadget.json || { echo "build-rootfs: musegadget LuCI acl missing" >&2; exit 1; }
+test -e $R/www/luci-static/resources/view/musegadget/main.js || { echo "build-rootfs: musegadget LuCI view missing" >&2; exit 1; }
+grep -qx "/etc/musegadget/" $R/lib/upgrade/keep.d/musegadget || { echo "build-rootfs: keep.d/musegadget missing or wrong" >&2; exit 1; }
+# Autostart ships enabled: the init script exits quietly when unpaired,
+# and neither the settings manifest nor the fork preserves an rc.d link
+# across menu-6, so without this the gadget goes offline after upgrade.
+rm -f $R/etc/rc.d/*musegadget
+ln -sf ../init.d/musegadget $R/etc/rc.d/S99musegadget
+set -- $R/etc/rc.d/S*musegadget
+if [ $# -ne 1 ] || [ ! -L "$1" ] || [ "$(readlink "$1")" != "../init.d/musegadget" ]; then
+    echo "build-rootfs: musegadget must have exactly one rc.d link to ../init.d/musegadget (found: $*)" >&2
+    exit 1
+fi
 # PassWall + Argon hard gate: Xray core, passwall init and the argon theme must ship,
 # and the purged non-Xray cores must not.
 test -x $R/usr/bin/xray || { echo "build-rootfs: xray missing" >&2; exit 1; }

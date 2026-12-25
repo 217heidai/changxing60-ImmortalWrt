@@ -110,7 +110,18 @@ fi
 
 # power-cycle the BT function of the combo chip so the controller starts from its ROM defaults
 # no rfkill applet in this rootfs: drive sysfs directly (soft=1 block, 0 unblock)
-bt_rfkill() { for d in /sys/class/rfkill/*; do [ "$(cat "$d/type" 2>/dev/null)" = bluetooth ] && echo "$1" > "$d/soft" 2>/dev/null; done; }
+# set -e must not turn an rfkill hiccup (or a non-bluetooth node sorting
+# last, which made the loop return 1) into a dead Bluetooth service.
+bt_rfkill() {
+    _hit=0
+    for d in /sys/class/rfkill/*; do
+        [ "$(cat "$d/type" 2>/dev/null)" = bluetooth ] || continue
+        _hit=1
+        echo "$1" > "$d/soft" 2>/dev/null || echo "bluetooth-start: rfkill soft=$1 write failed (continuing)" >&2
+    done
+    [ "$_hit" = 1 ] || echo "bluetooth-start: no bluetooth rfkill node (continuing)" >&2
+    return 0
+}
 bt_rfkill 1
 sleep 1
 bt_rfkill 0
