@@ -663,7 +663,6 @@ set --
 docker run --rm --platform linux/arm64 \
   -v "$TOP/rootfs/overlay/opt/changxing60":/in/opt-changxing60:ro -v "$TOP/openwrt/overlay":/in/overlay:ro \
   -v "$TOP/tools":/in/tools:ro \
-  -v "$TOP/openwrt/musegadget":/in/musegadget:ro \
   -v "$TOP/openwrt/patches/fw4-sipa-offload.patch":/in/fw4-sipa-offload.patch:ro \
   -v "$TOP/openwrt/patches/fw4-old-kernel-flowtable.patch":/in/fw4-old-kernel-flowtable.patch:ro \
   -v "$TOP/openwrt/patches/wifi-scripts-no-dfs.patch":/in/wifi-scripts-no-dfs.patch:ro \
