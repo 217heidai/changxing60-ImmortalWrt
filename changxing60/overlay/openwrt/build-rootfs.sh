@@ -745,7 +745,7 @@ curl -fsL -o /tmp/muse-sdk.tar.gz "https://github.com/meta/muse-gadget-sdk/archi
 echo "$MUSE_SDK_SHA256  /tmp/muse-sdk.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: muse sdk sha256 mismatch" >&2; exit 1; }
 tar -xzf /tmp/muse-sdk.tar.gz -C /tmp "muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" || { echo "build-rootfs: muse sdk extract failed" >&2; exit 1; }
 cp -r "/tmp/muse-gadget-sdk-$MUSE_SDK_REV/linux/src/musegadget" /usr/lib/musegadget/
-LUCI_MUSE_REV=a9f0e44f7dc835cb4ec0c73dfe6ecd7e42293659
+LUCI_MUSE_REV=99f96d1cbd1bfe6fbea8361b0cf6650e93da0eef
 curl -fsL -o /tmp/luci-muse.tar.gz "https://github.com/217heidai/luci-muse-gadget/archive/$LUCI_MUSE_REV.tar.gz" || { echo "build-rootfs: luci-muse-gadget download failed" >&2; exit 1; }
 tar -xzf /tmp/luci-muse.tar.gz -C /tmp "luci-muse-gadget-$LUCI_MUSE_REV/files" || { echo "build-rootfs: luci-muse-gadget extract failed" >&2; exit 1; }
 cp -r "/tmp/luci-muse-gadget-$LUCI_MUSE_REV/files/." /
