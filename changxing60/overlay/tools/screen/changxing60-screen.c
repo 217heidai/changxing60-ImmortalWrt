@@ -1943,16 +1943,16 @@ static void draw_battery_box(int right, int y)
 		     batt_cap >= 0 && batt_cap <= 15 ? UX_RED : UX_TEXT, num, 1);
 	if (strcmp(batt_status, "Charging") == 0 || strcmp(batt_status, "Full") == 0) {
 		/* bolt at the left inside the box, number stays centred */
-		static const char *bolt[16] = {
+		static const char *bolt[14] = {
 			"     ## ", "    ##  ", "   ##   ", "  ##    ",
 			" ##     ", "########", "     ## ", "    ##  ",
 			"   ##   ", "  ##    ", " ##     ", "##      ",
-			"#       ", "#       ", "        ", "        ",
+			"#       ", "#       ",
 		};
 		for (int r = 0; r < 14; r++)
 			for (int c = 0; c < 8; c++)
 				if (bolt[r][c] == '#')
-					fill_rect(x + 5 + c, y + 7 + r, 1, 1, UX_GREEN);
+					fill_rect(x + 4 + c, y + 7 + r, 1, 1, UX_GREEN);
 	}
 }
 
