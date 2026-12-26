@@ -1050,10 +1050,13 @@ standby_cleanup() {
 # gaps dodge the 3 s SIPA release-alarm phase. Returns 0 if it slept,
 # 1 if every attempt was refused (caller backs off awake-closed).
 standby_sleep_once() {
-	# Lengthen, don't disable: sleep + 300 s margin. Readback must
-	# show the new timeout; a refused write falls back to full
+	# Lengthen, don't disable: 2x sleep + 300 s margin. The WDF
+	# pretimeout wakes mem at timeout/2 (measured 2026-12-26:
+	# timeout=3300 woke every round at 1651 s, 30/30 rounds), so
+	# sleep+300 woke standby halfway through every round. Readback
+	# must show the new timeout; a refused write falls back to full
 	# disable (hung resume then needs a long power press).
-	_want=$((STANDBY_SLEEP + 300))
+	_want=$((STANDBY_SLEEP * 2 + 300))
 	echo "$_want" > "$WDF_TIMEOUT" 2>/dev/null
 	case $(cat "$WDF_TIMEOUT" 2>/dev/null) in
 	*"timeout=$_want "*) log "standby: wdf_timeout lengthened to $_want" ;;
