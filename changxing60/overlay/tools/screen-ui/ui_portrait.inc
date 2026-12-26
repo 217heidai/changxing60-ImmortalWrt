@@ -1713,6 +1713,16 @@ static void render_portrait(void)
 		fill_rrect(bx + 2, 19, 20, 8, 2, 0x000A1526);
 		int cap = batt_cap < 0 ? 0 : (batt_cap > 100 ? 100 : batt_cap);
 		if (cap > 0) fill_rrect(bx + 2, 19, 20 * cap / 100, 8, 2, cap <= 15 ? BAD : (cap <= 30 ? WARN : OK));
+		if (batt_charging) {	/* bolt over the battery fill */
+			static const char *bolt[8] = {
+				"    ##", "   ## ", "  ##  ", " #####",
+				"   ## ", "  ##  ", " ##   ", "##    ",
+			};
+			for (int r = 0; r < 8; r++)
+				for (int c = 0; c < 6; c++)
+					if (bolt[r][c] == '#')
+						fill_rect(bx + 9 + c, 19 + r, 1, 1, 0x00FFFFFF);
+		}
 		snprintf(b, sizeof b, "%d%%", batt_cap >= 0 ? batt_cap : 0);
 		draw_text(bx + 32, 15, 1, cap <= 15 ? BAD : TXT, b);
 	}
