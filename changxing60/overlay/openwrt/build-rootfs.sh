@@ -1222,7 +1222,7 @@ for p in sing-box haproxy smartdns geoview shadowsocks-rust-sslocal shadowsocks-
     done < /tmp/apk-files.txt
 done
 rm -f /tmp/apk-files.txt
-rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy
+rm -f $R/etc/rc.d/*smartdns $R/etc/rc.d/*haproxy $R/etc/rc.d/*sing-box
 # attendedsysupgrade/owut payload purge: apk del above is refused while the
 # luci collection depends on these packages, so the payload was always still
 # here -- the old gate deleted it with find -exec rm and then checked the
