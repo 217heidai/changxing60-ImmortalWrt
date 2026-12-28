@@ -1314,6 +1314,11 @@ for b in usr/bin/sing-box usr/sbin/haproxy usr/bin/smartdns usr/bin/geoview \
          usr/bin/sslocal usr/bin/ssserver usr/bin/v2ray-plugin usr/bin/obfs-local; do
     test ! -e $R/$b || { echo "build-rootfs: $b not purged" >&2; exit 1; }
 done
+# No dangling rc.d link may ship (S99sing-box survived the purge above
+# until 2026-12-27: its init script was purged, the link was not).
+for l in $R/etc/rc.d/*; do
+    [ -e "$l" ] || { echo "build-rootfs: dangling rc.d link $l" >&2; exit 1; }
+done
 # Record the package set this image was built from, in the image and in the build log:
 # the feed moves under us, and "which version shipped" is otherwise unanswerable after
 # the fact. This is the apk db record, so it still lists the payload-purged packages
