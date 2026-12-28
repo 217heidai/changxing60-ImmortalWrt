@@ -55,7 +55,10 @@ boot() {
 	done
 	[ -w "$R" ] && echo reset > "$R"
 	# cfg80211 looked for regulatory.db before the rootfs was mounted; load it now so hostapd sees the country rules
-	/opt/changxing60/bin/regdb-load >>/tmp/changxing60-wifi-start.log 2>&1
+	# Backgrounded: iw reg reload retries sleep 1x10 when the firmware request is still
+	# pending, blocking boot ~10 s (measured 2026-12-28, screen 34.1->23.6 s). Country is
+	# set explicitly below; hostapd starts after netifd either way.
+	( /opt/changxing60/bin/regdb-load >>/tmp/changxing60-wifi-start.log 2>&1 & )
 	# The board's factory MAC, out of prodnv, into the driver -- see wifi-mac. It has to be applied
 	# before netifd starts hostapd, before the pin below reads the address back, and before
 	# openwrt-wifi-config derives the default SSID suffix from the wlan0 address: that ran first

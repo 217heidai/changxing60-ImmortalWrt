@@ -33,7 +33,9 @@ fail() { echo "wifi-mac: $*"; touch "$FAIL" 2>/dev/null; exit 1; }
 
 [ -e /sys/class/net/wlan0 ] || fail "no wlan0"
 mkdir -p "$MNT"
-grep -q " $MNT " /proc/mounts || mount -o ro "$NV" "$MNT" 2>/dev/null ||
+# block-mount automounts prodnv at /mnt/sda1; a second mount fails busy (measured
+# 2026-12-28: wifi-mac never applied, random MAC every boot). Bind that mount first.
+grep -q " $MNT " /proc/mounts || mount --bind /mnt/sda1 "$MNT" 2>/dev/null || mount -o ro "$NV" "$MNT" 2>/dev/null ||
 	fail "cannot mount $NV at $MNT"
 [ -s "$MNT/wifimac.txt" ] || fail "$MNT/wifimac.txt is missing or empty"
 /usr/bin/wifimac || fail "wifimac ioctl failed"
