@@ -72,4 +72,5 @@ jobs:
             src/out-linux/arch/arm64/boot/Image
             src/out-linux/arch/arm64/boot/dts/**/*.dtb
             src/out-linux/System.map
+            src/out-linux/**/*.ko
           retention-days: 14
