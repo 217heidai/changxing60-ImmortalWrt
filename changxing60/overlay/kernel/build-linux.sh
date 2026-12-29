@@ -7,6 +7,10 @@ mkdir -p $OUT
 # 7552n-port: CROSS_COMPILE=aarch64-linux-gnu- enables the x86_64 cross build
 # (route A of docs/changxing60/port-design.md); unset keeps the original arm64-native call.
 M="make O=$OUT ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld ${CROSS_COMPILE:+CROSS_COMPILE=$CROSS_COMPILE} -j${JOBS:-10}"
+# UMS9620: 4xCortex-A76@2.21G + 4xCortex-A55@2.0G, ISA armv8.2-a+dotprod
+# (verified /proc/cpuinfo Features). march = common subset so A55 never
+# sees illegal insns; mtune=A76 for the big cores that run the heavy work.
+export KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76"
 cp /work/device.config $OUT/.config
 ./scripts/config --file $OUT/.config --enable THINLTO
 KCONFIG_CONFIG=$OUT/.config ./scripts/kconfig/merge_config.sh -m -O $OUT $OUT/.config /work/changxing60-linux.fragment > /work/merge.log 2>&1
