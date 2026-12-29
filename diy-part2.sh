@@ -61,6 +61,14 @@ config_package_add coreutils-stty
 config_package_add ethtool
 config_package_add strace
 
+# Speed: rootfs-only build, vendor kernel on device; kernel debug info/BTF
+# makes target/linux compile take hours on a 4-core runner (run #3).
+config_del KERNEL_DEBUG_INFO
+config_del KERNEL_DEBUG_INFO_BTF
+config_del KERNEL_DEBUG_KERNEL
+config_del KERNEL_DEBUG_FS
+config_del USE_LTO
+
 # Pin optimization explicitly: no -mcpu=generic (conflicts with -march,
 # broke gcc libitm under -Werror in run #1). defconfig keeps this value.
 sed -i '/^CONFIG_TARGET_OPTIMIZATION=/d' .config
