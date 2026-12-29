@@ -720,46 +720,28 @@ apk_retry add bluez-utils bluez-daemon dbus >/dev/null
 # theme at first boot, bootstrap stays installed to switch back.
 apk_retry add uhttpd ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-socket liblucihttp-ucode ca-bundle >/dev/null
 apk_retry add luci-app-passwall luci-i18n-passwall-zh-cn luci-theme-argon luci-i18n-argon-config-zh-cn >/dev/null
-# NestingDNS (217heidai/NestingDNS luci branch, pinned): three-layer DNS
-# AdGuard Home + MosDNS + SmartDNS orchestrated by luci-app-nestingdns.
-# Binaries from the feed (same versions its own CI packages); the LuCI app
-# is vendored from the pinned tarball, disabled by default (enabled=0,
-# takeover=0) so first boot keeps dnsmasq until the user turns it on.
-apk_retry add adguardhome mosdns smartdns curl zoneinfo-asia python3-light >/dev/null
-NESTINGDNS_REV=8f219eb0d7bbaa1aac01a8e6312458b245803428
-NESTINGDNS_SHA256=9cb0ff07d48c6ed7486513aa21057ba099e9d86aed3b5f995539c90e8bae3da7
-curl -fsL -o /tmp/nestingdns.tar.gz "https://github.com/217heidai/NestingDNS/archive/$NESTINGDNS_REV.tar.gz" || { echo "build-rootfs: nestingdns download failed" >&2; exit 1; }
-echo "$NESTINGDNS_SHA256  /tmp/nestingdns.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: nestingdns sha256 mismatch" >&2; exit 1; }
-tar -xzf /tmp/nestingdns.tar.gz -C /tmp "NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns" || { echo "build-rootfs: nestingdns extract failed" >&2; exit 1; }
-cp -r "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/root/." /
-mkdir -p /www/luci-static/resources/view/nestingdns
-cp "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/htdocs/luci-static/resources/view/nestingdns/nestingdns.js" /www/luci-static/resources/view/nestingdns/
-chmod +x /etc/init.d/nestingdns /usr/libexec/nestingdns-update /usr/libexec/nestingdns-trace /usr/libexec/nestingdns-takeover
-# zh-cn catalog: no po2lmo in the rootfs; compile the .po with the repo
-# lmo.py (python3-light is installed below, so use the feed python3 here
-# only if present -- otherwise ship English and let the app still work).
-if command -v python3 >/dev/null; then
-    curl -fsL -o /tmp/lmo.py "https://raw.githubusercontent.com/217heidai/changxing60-ImmortalWrt/main/changxing60/overlay/tools/i18n/lmo.py" && \
-    python3 - "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/po/zh_Hans/nestingdns.po" <<PYEOF || echo "build-rootfs: nestingdns zh-cn lmo skipped" >&2
-import sys, re, struct
-sys.path.insert(0, "/tmp")
-import lmo
-po = open(sys.argv[1]).read()
-entries = []
-for m in re.finditer(r"msgid "((?:[^"\\]|\\.)*)"\nmsgstr "((?:[^"\\]|\\.)*)"", po):
-    i, s = m.group(1), m.group(2)
-    if i and s:
-        e = lmo.build_entry(i.encode().decode("unicode_escape"), s.encode().decode("unicode_escape"))
-        if e: entries.append(e)
-blob = bytes(); idx = []
-for kid, vid, vb in sorted(entries):
-    idx.append((kid, vid, len(blob), len(vb)))
-    blob += vb + bytes(1) * ((-len(vb)) % 4)
-out = blob + bytes().join(struct.pack(">IIII", *x) for x in idx) + struct.pack(">I", len(blob))
-open("/usr/lib/lua/luci/i18n/nestingdns.zh-cn.lmo", "wb").write(out)
-PYEOF
-fi
-rm -rf /tmp/nestingdns.tar.gz "/tmp/NestingDNS-$NESTINGDNS_REV" /tmp/lmo.py
+# NestingDNS (217heidai/NestingDNS Release 20261229, pinned): three-layer DNS
+# AdGuard Home + MosDNS + SmartDNS orchestrated by luci-app-nestingdns,
+# disabled by default (enabled=0, takeover=0) so first boot keeps dnsmasq
+# until the user turns it on. The five 25.12-aarch64_generic apk packages
+# come from that Release, verified against its SHA256SUMS, and install as
+# local untrusted packages; curl/zoneinfo-asia still come from the feed.
+apk_retry add curl zoneinfo-asia >/dev/null
+NESTINGDNS_REL=20261229
+NESTINGDNS_STAMP=20261229084750
+mkdir -p /tmp/nestingdns-apk
+for f in \
+    "25.12-aarch64_generic-adguardhome-1.0.3-r1-$NESTINGDNS_STAMP.apk" \
+    "25.12-aarch64_generic-luci-app-nestingdns-0-$NESTINGDNS_STAMP.apk" \
+    "25.12-aarch64_generic-luci-i18n-nestingdns-zh-cn-0-$NESTINGDNS_STAMP.apk" \
+    "25.12-aarch64_generic-mosdns-5.3.4-r1-$NESTINGDNS_STAMP.apk" \
+    "25.12-aarch64_generic-smartdns-48.5-r2-$NESTINGDNS_STAMP.apk" \
+    "SHA256SUMS-25.12-aarch64_generic-$NESTINGDNS_STAMP"; do
+    curl -fsL -o "/tmp/nestingdns-apk/$f" "https://github.com/217heidai/NestingDNS/releases/download/$NESTINGDNS_REL/$f" || { echo "build-rootfs: nestingdns download failed: $f" >&2; exit 1; }
+done
+(cd /tmp/nestingdns-apk && sha256sum -c "SHA256SUMS-25.12-aarch64_generic-$NESTINGDNS_STAMP" >/dev/null) || { echo "build-rootfs: nestingdns sha256 mismatch" >&2; exit 1; }
+apk_retry add --allow-untrusted /tmp/nestingdns-apk/*.apk >/dev/null
+rm -rf /tmp/nestingdns-apk
 test -e /usr/share/luci/menu.d/luci-app-nestingdns.json || { echo "build-rootfs: nestingdns LuCI menu missing" >&2; exit 1; }
 test -x /usr/bin/AdGuardHome && test -x /usr/bin/mosdns && test -x /usr/sbin/smartdns || { echo "build-rootfs: nestingdns binaries missing" >&2; exit 1; }
 # flock ships as /usr/bin/util-linux-flock; the ALTERNATIVES symlink apk
