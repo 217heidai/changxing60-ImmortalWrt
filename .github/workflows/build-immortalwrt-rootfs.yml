@@ -11,7 +11,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
+      # diy-part1.sh / diy-part2.sh live on the ImmortalWrt-25.12 branch;
+      # this workflow lives on main, so checkout that branch explicitly.
       - uses: actions/checkout@v5
+        with:
+          ref: ImmortalWrt-25.12
 
       - name: Free disk
         run: |
@@ -21,7 +25,7 @@ jobs:
       - name: Install host deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl ccache zstd > /dev/null
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl
           echo ok
 
       - name: Clone ImmortalWrt openwrt-25.12 (latest, no pin)
@@ -30,20 +34,27 @@ jobs:
           git -C owrt log --oneline -1
           echo "OWRT_REV=$(git -C owrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
+      - name: diy-part1
+        working-directory: owrt
+        run: bash ../diy-part1.sh
+
       - name: Feeds
         working-directory: owrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Seed config + A76 tuning
+      - name: diy-part2 + defconfig
         working-directory: owrt
         run: |
-          cp ../changxing60/immortalwrt-seed.config .config
-          sed -i 's|^CONFIG_TARGET_OPTIMIZATION=.*|CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"|' .config
-          grep TARGET_OPTIMIZATION .config || echo 'CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"' >> .config
+          touch .config
+          bash ../diy-part2.sh
           make defconfig
           grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall' .config
+          if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then
+            echo 'ERROR: -mcpu in TARGET_OPTIMIZATION conflicts with -march (run #1 libitm failure)'
+            exit 1
+          fi
 
       - name: ccache
         uses: actions/cache@v4
@@ -71,6 +82,6 @@ jobs:
 
       - uses: actions/upload-artifact@v6
         with:
-          name: immortalwrt-armsr-rootfs-${{ env.OWRT_REV }}
-          path: out/*
-          if-no-files-found: error
+          name: immortalwrt-rootfs-${{ env.OWRT_REV }}
+          path: out/
+          retention-days: 30
