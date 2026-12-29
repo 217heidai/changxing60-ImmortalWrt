@@ -50,7 +50,7 @@ jobs:
           touch .config
           bash ../diy-part2.sh
           make defconfig
-          grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall' .config
+          grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall|KERNEL_DEBUG_INFO|USE_LTO' .config || true
           if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then
             echo 'ERROR: -mcpu in TARGET_OPTIMIZATION conflicts with -march (run #1 libitm failure)'
             exit 1
@@ -67,11 +67,16 @@ jobs:
         working-directory: owrt
         run: make download -j8
 
+      # No '|| make -j1 V=s' fallback: it also fires on cancellation and
+      # then rebuilds single-threaded for hours, ignoring the cancel
+      # (run #2). On failure, re-run with V=s manually.
       - name: Build
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          make -j$(nproc) || make -j1 V=s
+          date -u
+          make -j$(nproc)
+          date -u
 
       - name: Collect rootfs
         run: |
