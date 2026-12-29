@@ -30,20 +30,23 @@ jobs:
           git -C owrt log --oneline -1
           echo "OWRT_REV=$(git -C owrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
+      - name: diy-part1
+        working-directory: owrt
+        run: bash ../diy-part1.sh
+
       - name: Feeds
         working-directory: owrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Seed config + A76 tuning
+      - name: diy-part2 + defconfig
         working-directory: owrt
         run: |
-          cp ../changxing60/immortalwrt-seed.config .config
-          sed -i 's|^CONFIG_TARGET_OPTIMIZATION=.*|CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"|' .config
-          grep TARGET_OPTIMIZATION .config || echo 'CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"' >> .config
+          touch .config
+          bash ../diy-part2.sh
           make defconfig
-          grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall' .config
+          grep -E 'TARGET_armsr|PACKAGE_luci-app-passwall|PACKAGE_luci-theme-argon' .config
 
       - name: ccache
         uses: actions/cache@v4
