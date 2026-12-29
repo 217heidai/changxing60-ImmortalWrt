@@ -253,14 +253,14 @@ if [ -e "$IN/firmware/SHA256SUMS" ] || [ -L "$IN/firmware/SHA256SUMS" ]; then
     # stale). README.md/.gitkeep are the repo placeholders CI strips.
     python3 - "$IN/firmware" $FW_FILES <<'PYEOF' || exit 1
 import os, sys
-root, want = sys.argv[1], set(sys.argv[2:]) | {'SHA256SUMS', 'README.md', '.gitkeep'}
+root, want = sys.argv[1], set(sys.argv[2:]) | {"SHA256SUMS", "README.md", ".gitkeep"}
 for name in sorted(os.listdir(root)):
     path = os.path.join(root, name)
     if name not in want:
-        sys.exit('build-rootfs: extra file in firmware inputs: %s '
-                 '(want exactly the 8 gated files + SHA256SUMS)' % path)
+        sys.exit("build-rootfs: extra file in firmware inputs: %s "
+                 "(want exactly the 8 gated files + SHA256SUMS)" % path)
     if os.path.islink(path) or not os.path.isfile(path):
-        sys.exit('build-rootfs: firmware input is not a regular file: ' + path)
+        sys.exit("build-rootfs: firmware input is not a regular file: " + path)
 PYEOF
     # wifi_board_config_aa.ini and wifi_board_config_aa.xpe.ini are
     # byte-identical on the 7552N (same sha256 in the manifest): if
@@ -467,19 +467,19 @@ arm64_elf() {
 interp_ok() {
     python3 - "$1" <<'PYEOF'
 import struct, sys
-d = open(sys.argv[1], 'rb').read()
-if len(d) < 64 or d[:4] != b'\x7fELF':
+d = open(sys.argv[1], "rb").read()
+if len(d) < 64 or d[:4] != b"\x7fELF":
     sys.exit(1)
-phoff, = struct.unpack_from('<Q', d, 32)
-phentsize, phnum = struct.unpack_from('<HH', d, 54)
+phoff, = struct.unpack_from("<Q", d, 32)
+phentsize, phnum = struct.unpack_from("<HH", d, 54)
 for i in range(phnum):
     off = phoff + i * phentsize
-    p_type, = struct.unpack_from('<I', d, off)
+    p_type, = struct.unpack_from("<I", d, off)
     if p_type == 3:
-        p_offset, = struct.unpack_from('<Q', d, off + 8)
-        p_filesz, = struct.unpack_from('<Q', d, off + 32)
-        interp = d[p_offset:p_offset + p_filesz].rstrip(b'\0').decode()
-        sys.exit(0 if interp in ('/lib/ld-musl-aarch64.so.1', '/system/bin/linker64') else 1)
+        p_offset, = struct.unpack_from("<Q", d, off + 8)
+        p_filesz, = struct.unpack_from("<Q", d, off + 32)
+        interp = d[p_offset:p_offset + p_filesz].rstrip(b"\0").decode()
+        sys.exit(0 if interp in ("/lib/ld-musl-aarch64.so.1", "/system/bin/linker64") else 1)
 sys.exit(0)
 PYEOF
 }
@@ -612,23 +612,23 @@ echo "ufi-tools: plugin $UFI_REV, ufi-vroot $(stat -c%s "$UFI_DIR/ufi-vroot" 2>/
 OVERLAY_SHA=$(python3 - "$TOP/openwrt/overlay" "$TOP/rootfs/overlay/opt/changxing60" <<'PYEOF'
 import hashlib, os, sys
 h = hashlib.sha256()
-for label, root in zip(('openwrt/overlay', 'rootfs/overlay/opt/changxing60'), sys.argv[1:]):
+for label, root in zip(("openwrt/overlay", "rootfs/overlay/opt/changxing60"), sys.argv[1:]):
     if not os.path.isdir(root):
-        sys.exit('overlay tree missing: ' + root)
+        sys.exit("overlay tree missing: " + root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         for name in sorted(dirnames + filenames):
             path = os.path.join(dirpath, name)
-            rel = label + '/' + os.path.relpath(path, root)
+            rel = label + "/" + os.path.relpath(path, root)
             if os.path.islink(path):
-                h.update(rel.encode() + b'\0l\0' + os.readlink(path).encode() + b'\0')
+                h.update(rel.encode() + b"\0l\0" + os.readlink(path).encode() + b"\0")
             elif os.path.isdir(path):
-                h.update(rel.encode() + b'\0d\0')
+                h.update(rel.encode() + b"\0d\0")
             elif os.path.isfile(path):
-                h.update(rel.encode() + b'\0f' + (b'x' if os.access(path, os.X_OK) else b'-') + b'\0')
-                h.update(hashlib.sha256(open(path, 'rb').read()).digest())
+                h.update(rel.encode() + b"\0f" + (b"x" if os.access(path, os.X_OK) else b"-") + b"\0")
+                h.update(hashlib.sha256(open(path, "rb").read()).digest())
             else:
-                sys.exit('overlay entry of unsupported type: ' + path)
+                sys.exit("overlay entry of unsupported type: " + path)
 print(h.hexdigest())
 PYEOF
 ) || { echo "build-rootfs: cannot hash overlay content under $TOP" >&2; exit 1; }
@@ -720,6 +720,48 @@ apk_retry add bluez-utils bluez-daemon dbus >/dev/null
 # theme at first boot, bootstrap stays installed to switch back.
 apk_retry add uhttpd ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-socket liblucihttp-ucode ca-bundle >/dev/null
 apk_retry add luci-app-passwall luci-i18n-passwall-zh-cn luci-theme-argon luci-i18n-argon-config-zh-cn >/dev/null
+# NestingDNS (217heidai/NestingDNS luci branch, pinned): three-layer DNS
+# AdGuard Home + MosDNS + SmartDNS orchestrated by luci-app-nestingdns.
+# Binaries from the feed (same versions its own CI packages); the LuCI app
+# is vendored from the pinned tarball, disabled by default (enabled=0,
+# takeover=0) so first boot keeps dnsmasq until the user turns it on.
+apk_retry add adguardhome mosdns smartdns curl zoneinfo-asia python3-light >/dev/null
+NESTINGDNS_REV=8f219eb0d7bbaa1aac01a8e6312458b245803428
+NESTINGDNS_SHA256=9cb0ff07d48c6ed7486513aa21057ba099e9d86aed3b5f995539c90e8bae3da7
+curl -fsL -o /tmp/nestingdns.tar.gz "https://github.com/217heidai/NestingDNS/archive/$NESTINGDNS_REV.tar.gz" || { echo "build-rootfs: nestingdns download failed" >&2; exit 1; }
+echo "$NESTINGDNS_SHA256  /tmp/nestingdns.tar.gz" | sha256sum -c - >/dev/null || { echo "build-rootfs: nestingdns sha256 mismatch" >&2; exit 1; }
+tar -xzf /tmp/nestingdns.tar.gz -C /tmp "NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns" || { echo "build-rootfs: nestingdns extract failed" >&2; exit 1; }
+cp -r "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/root/." /
+mkdir -p /www/luci-static/resources/view/nestingdns
+cp "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/htdocs/luci-static/resources/view/nestingdns/nestingdns.js" /www/luci-static/resources/view/nestingdns/
+chmod +x /etc/init.d/nestingdns /usr/libexec/nestingdns-update /usr/libexec/nestingdns-trace /usr/libexec/nestingdns-takeover
+# zh-cn catalog: no po2lmo in the rootfs; compile the .po with the repo
+# lmo.py (python3-light is installed below, so use the feed python3 here
+# only if present -- otherwise ship English and let the app still work).
+if command -v python3 >/dev/null; then
+    curl -fsL -o /tmp/lmo.py "https://raw.githubusercontent.com/217heidai/changxing60-ImmortalWrt/main/changxing60/overlay/tools/i18n/lmo.py" && \
+    python3 - "/tmp/NestingDNS-$NESTINGDNS_REV/luci-app-nestingdns/po/zh_Hans/nestingdns.po" <<PYEOF || echo "build-rootfs: nestingdns zh-cn lmo skipped" >&2
+import sys, re, struct
+sys.path.insert(0, "/tmp")
+import lmo
+po = open(sys.argv[1]).read()
+entries = []
+for m in re.finditer(r"msgid "((?:[^"\\]|\\.)*)"\nmsgstr "((?:[^"\\]|\\.)*)"", po):
+    i, s = m.group(1), m.group(2)
+    if i and s:
+        e = lmo.build_entry(i.encode().decode("unicode_escape"), s.encode().decode("unicode_escape"))
+        if e: entries.append(e)
+blob = bytes(); idx = []
+for kid, vid, vb in sorted(entries):
+    idx.append((kid, vid, len(blob), len(vb)))
+    blob += vb + bytes(1) * ((-len(vb)) % 4)
+out = blob + bytes().join(struct.pack(">IIII", *x) for x in idx) + struct.pack(">I", len(blob))
+open("/usr/lib/lua/luci/i18n/nestingdns.zh-cn.lmo", "wb").write(out)
+PYEOF
+fi
+rm -rf /tmp/nestingdns.tar.gz "/tmp/NestingDNS-$NESTINGDNS_REV" /tmp/lmo.py
+test -e /usr/share/luci/menu.d/luci-app-nestingdns.json || { echo "build-rootfs: nestingdns LuCI menu missing" >&2; exit 1; }
+test -x /usr/bin/AdGuardHome && test -x /usr/bin/mosdns && test -x /usr/sbin/smartdns || { echo "build-rootfs: nestingdns binaries missing" >&2; exit 1; }
 # flock ships as /usr/bin/util-linux-flock; the ALTERNATIVES symlink apk
 # creates is absolute, so it dangles once the rootfs is extracted elsewhere
 # (package.sh cp failed on it, run #25) and on the device layout. Force a
