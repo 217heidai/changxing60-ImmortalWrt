@@ -8,8 +8,7 @@ permissions:
 
 jobs:
   build:
-    # arm64 runner: x86 runner spent 3.5h+ in target/linux compile (run #3)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
       # diy-part1.sh / diy-part2.sh live on the ImmortalWrt-25.12 branch;
@@ -27,7 +26,7 @@ jobs:
       - name: Install host deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl
           echo ok
 
       - name: Clone ImmortalWrt openwrt-25.12 (latest, no pin)
@@ -51,12 +50,15 @@ jobs:
         run: |
           touch .config
           bash ../diy-part2.sh
+          # +crypto required by mbedtls AESCE (run #3 parallel failure)
+          sed -i 's/armv8.2-a+dotprod /armv8.2-a+dotprod+crypto /; s/armv8.2-a+dotprod"/armv8.2-a+dotprod+crypto"/' .config
           make defconfig
           grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall|KERNEL_DEBUG_INFO|USE_LTO' .config || true
           if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then
             echo 'ERROR: -mcpu in TARGET_OPTIMIZATION conflicts with -march (run #1 libitm failure)'
             exit 1
           fi
+          grep -E '^CONFIG_TARGET_OPTIMIZATION=.*\+crypto' .config
 
       - name: ccache
         uses: actions/cache@v4
@@ -69,14 +71,21 @@ jobs:
         working-directory: owrt
         run: make download -j8
 
-      # No '|| make -j1 V=s' fallback: it also fires on cancellation and
-      # then rebuilds single-threaded for hours, ignoring the cancel
-      # (run #2). Split steps so progress/timing per phase is visible.
+      # No '|| make -j1 V=s' fallback: it hides the real parallel error and
+      # rebuilds single-threaded verbose for hours (run #3: mbedtls failed
+      # in parallel, fallback ran 4h+ until log truncation). Split steps so
+      # progress/timing per phase is visible; mbedtls first, verbose.
       - name: Build tools+toolchain
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
           date -u; make tools/compile toolchain/compile -j$(nproc); date -u
+
+      - name: Build mbedtls (verbose, early failure check)
+        working-directory: owrt
+        run: |
+          export CCACHE_DIR=$PWD/.ccache
+          date -u; make package/libs/mbedtls/compile -j1 V=s; date -u
 
       - name: Build target (kernel)
         working-directory: owrt
