@@ -8,7 +8,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    # kernel/Dockerfile.cross is the x86_64 cross-build env (route A);
+    # build-linux.sh needs CROSS_COMPILE=aarch64-linux-gnu- there.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +55,7 @@ jobs:
       - name: Build kernel (self-built docker image)
         run: |
           docker build -f kernel/Dockerfile.cross -t cx60-kernel .
-          docker run --rm -v $PWD/kernel:/work -v $PWD/src:/src cx60-kernel bash -c 'bash /work/build-linux.sh'
+          docker run --rm -e CROSS_COMPILE=aarch64-linux-gnu- -v $PWD/kernel:/work -v $PWD/src:/src cx60-kernel bash -c 'bash /work/build-linux.sh'
 
       - name: Verify artifacts
         run: |
