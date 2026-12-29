@@ -60,6 +60,11 @@ config_package_add ip-full
 config_package_add coreutils-stty
 config_package_add ethtool
 config_package_add strace
+
+# Pin optimization explicitly: no -mcpu=generic (conflicts with -march,
+# broke gcc libitm under -Werror in run #1). defconfig keeps this value.
+sed -i '/^CONFIG_TARGET_OPTIMIZATION=/d' .config
+echo 'CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"' >> .config
 config_package_add lsof
 config_package_add iperf3
 config_package_add mtr
