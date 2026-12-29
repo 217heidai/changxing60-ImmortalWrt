@@ -242,3 +242,15 @@ CONFIG_CRC_ITU_T=y
 # USB-Ethernet adapters killed 2026-12-21 (asix/ax88179, device.config has them =m)
 # CONFIG_USB_NET_AX8817X is not set
 # CONFIG_USB_NET_AX88179_178A is not set
+# trim unused (2026-12-29): BT BCM/QCA (Marlin3 SDIO only), extra TCP cong, USB host net, kheaders
+# CONFIG_BT_BCM is not set
+# CONFIG_BT_QCA is not set
+# CONFIG_BT_HCIUART_BCM is not set
+# CONFIG_BT_HCIUART_QCA is not set
+# CONFIG_TCP_CONG_BIC is not set
+# CONFIG_TCP_CONG_WESTWOOD is not set
+# CONFIG_TCP_CONG_HTCP is not set
+# CONFIG_USB_NET_HUAWEI_CDC_NCM is not set
+# CONFIG_USB_NET_QMI_WWAN is not set
+# CONFIG_USB_NET_CDC_MBIM is not set
+# CONFIG_IKHEADERS is not set
