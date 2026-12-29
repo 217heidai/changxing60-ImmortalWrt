@@ -6,5 +6,10 @@ set -e
 # UMS9620 tuning: 4xCortex-A76 + 4xCortex-A55, ISA armv8.2-a+dotprod.
 # march = common subset (A55-safe), mtune = A76. Same place OpenWrt-Builder
 # puts its x86-64-v2 sed.
+# The armsr default is "-Os -pipe -mcpu=generic"; -mcpu=generic conflicts
+# with -march=armv8.2-a+dotprod (gcc: switch -mcpu=generic conflicts with
+# -march=... switch), which libitm's -Werror turns into a build failure
+# (run #1). Strip any -mcpu= token so only -march/-mtune remain.
 sed -i 's,Os,O2 -march=armv8.2-a+dotprod -mtune=cortex-a76,g' include/target.mk
+sed -i -E 's/[[:space:]]-mcpu=[^[:space:]]+//g' include/target.mk
 grep -m1 'march=armv8.2' include/target.mk
