@@ -19,8 +19,25 @@ jobs:
         run: |
           REV=$(tr -d '[:space:]' < mu300-rev.txt)
           echo "mu300-linux rev: $REV"
-          git clone https://github.com/dikeckaan/mu300-linux.git src/zte-u30air
-          git -C src/zte-u30air checkout "$REV"
+          # mu300-linux itself is not the kernel tree: its kernel/build-all.sh
+          # fetches the Enceka vendor kernel into /src/zte-u30air and applies
+          # kernel/patches (KPATCHES) before calling build-linux.sh, which
+          # does `cd /src/zte-u30air`. Reproduce that fetch+patch stage here
+          # so $PWD/src:/src provides a real kernel tree at /src/zte-u30air
+          # and build output lands in src/out-linux as Verify expects.
+          git clone https://github.com/dikeckaan/mu300-linux.git mu300
+          git -C mu300 checkout "$REV"
+          KERNEL_REV=b50db5b6224c11db42a246e8fcdaa1d1d59f478
+          git init -q src/zte-u30air
+          git -C src/zte-u30air remote add origin https://github.com/Enceka/android_kernel_zte_ums9620_mifi_u30air.git
+          git -C src/zte-u30air fetch -q --depth 1 origin "$KERNEL_REV"
+          git -C src/zte-u30air checkout -q FETCH_HEAD
+          for p in bluetooth-marlin3-link-policy of-reserved-mem-skip regdb-wens-certificate sipa-delegate-einprogress wcn-pcie-scan-timeout sipc-base-addr-attr sipa-delegate-pm-runtime sipc-debug-once sprdwcn-mbuf-pool-deinit-null logspam-quiet sipa-wcn-logspam-quiet wcn-pcie-rx-push-cursor sprdwcn-tx-pending-backpressure xfrm-sysctl-fragment-per-netns sdhci-sprd-dma-ordering; do
+            patch -d src/zte-u30air -p1 -s -f < "mu300/kernel/patches/$p.patch"
+          done
+          echo -gb50db5b6224c > src/zte-u30air/.scmversion
+          test -x src/zte-u30air/scripts/config
+          ls src/zte-u30air | head
 
       - name: Cache ccache
         uses: actions/cache@v4
