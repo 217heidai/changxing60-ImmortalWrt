@@ -111,9 +111,6 @@ CONFIG_USB_SERIAL_PL2303=m
 CONFIG_USB_SERIAL_CH341=m
 CONFIG_USB_SERIAL_CP210X=m
 CONFIG_USB_NET_RNDIS_HOST=m
-CONFIG_USB_NET_QMI_WWAN=m
-CONFIG_USB_NET_HUAWEI_CDC_NCM=m
-CONFIG_USB_NET_CDC_MBIM=m
 CONFIG_USB_WDM=m
 CONFIG_SND_USB_AUDIO=y
 CONFIG_USB_PRINTER=m
@@ -127,7 +124,6 @@ CONFIG_TLS=y
 
 # --- vendor modules are rebuilt from this tree, so forced signatures are no longer needed
 # CONFIG_MODULE_SIG_FORCE is not set
-CONFIG_IKHEADERS=m
 
 # --- USB gadget serial console (CDC-ACM) for recovery access over USB
 CONFIG_USB_CONFIGFS_ACM=y
