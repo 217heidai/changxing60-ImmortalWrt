@@ -1185,6 +1185,9 @@ int main(int argc, char **argv)
 
 		if (!failed) {
 			int target10 = stage_target[stage] * 10;
+			/* Stage 5 reboots ~1s later; easing 80->100 needs
+			 * ~7s, so the bar never showed full. Snap. */
+			if (stage == 5) disp10 = target10;
 			if (disp10 < target10) {
 				int step = (target10 - disp10) / 8;
 				if (step < 5) step = 5;
