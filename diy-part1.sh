@@ -14,3 +14,10 @@ set -e
 sed -i 's,Os,O2 -march=armv8.2-a+dotprod+crypto -mtune=cortex-a76,g' include/target.mk
 sed -i -E 's/[[:space:]]-mcpu=[^[:space:]]+//g' include/target.mk
 grep -m1 'march=armv8.2' include/target.mk
+
+# mbedtls sha512.c: fortify memset always_inline fails with
+# 'target specific option mismatch' under -march=+crypto (runs #7/#8;
+# CONFIG_PKG_FORTIFY_SOURCE_0 in diy-part2 did not take effect).
+# Undefine fortify for this package only.
+sed -i 's/^define Package\/libmbedtls/TARGET_CFLAGS += -U_FORTIFY_SOURCE -fno-builtin-memset\n\ndefine Package\/libmbedtls/' package/libs/mbedtls/Makefile
+grep -n 'U_FORTIFY_SOURCE' package/libs/mbedtls/Makefile
