@@ -12,35 +12,47 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: mu300-linux
 
       - name: Fetch mu300 kernel source (pinned)
-        run: ./tools/fetch-mu300.sh
-
-      - name: Build kernel (vendor docker image)
         run: |
-          docker run --rm -v "$PWD:/work" -w /work -e KERNEL_CCACHE_DIR=/work/.ccache \
-            zhangzhishan/mu300-linux-builder:v1.0.0 \
-            bash -c 'git config --global --add safe.directory /work && ./kernel/build.sh'
+          REV=$(tr -d '[:space:]' < mu300-rev.txt)
+          echo "mu300-linux rev: $REV"
+          git clone https://github.com/dikeckaan/mu300-linux.git mu300
+          git -C mu300 checkout "$REV"
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: mu300-ccache-${{ hashFiles('kernel/mu300.lock') }}
+          key: mu300-ccache-${{ hashFiles('mu300-rev.txt') }}
           restore-keys: mu300-ccache-
+
+      - name: Build kernel (vendor docker image)
+        run: |
+          mkdir -p .ccache
+          docker run --rm \
+            -v "$PWD/kernel:/work" \
+            -v "$PWD/mu300:/src" \
+            -v "$PWD/.ccache:/ccache" \
+            -e KERNEL_CCACHE_DIR=/ccache \
+            zhangzhishan/mu300-linux-builder:v1.0.0 \
+            bash -c 'git config --global --add safe.directory /src && git config --global --add safe.directory /work && bash /work/build-linux.sh'
 
       - name: Verify artifacts
         run: |
-          ls -lh out/
-          file out/Image out/*.dtb
-          strings out/Image | grep -m1 'Linux version'
+          ls -lh mu300/out-linux/arch/arm64/boot/Image
+          file mu300/out-linux/arch/arm64/boot/Image
+          strings mu300/out-linux/arch/arm64/boot/Image | grep -m1 'Linux version'
+          find mu300/out-linux/arch/arm64/boot/dts -name '*.dtb' | head -20
 
       - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
           name: changxing60-kernel-${{ github.run_number }}
           path: |
-            out/Image
-            out/*.dtb
-            out/modules.tar.gz
+            mu300/out-linux/arch/arm64/boot/Image
+            mu300/out-linux/arch/arm64/boot/dts/**/*.dtb
+            mu300/out-linux/System.map
           retention-days: 14
