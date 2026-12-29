@@ -65,8 +65,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: owrt/.ccache
-          key: owrt-ccache-${{ runner.arch }}-${{ env.OWRT_REV }}
-          restore-keys: owrt-ccache-${{ runner.arch }}-
+          key: owrt-ccache-${{ env.OWRT_REV }}
+          restore-keys: owrt-ccache-
 
       - name: Download
         working-directory: owrt
