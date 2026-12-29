@@ -7,46 +7,40 @@ permissions:
   contents: read
 
 jobs:
-  kernel:
-    runs-on: ubuntu-22.04
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v4
 
-      - name: Install toolchain
+      - name: Fetch mu300 kernel source (pinned)
+        run: ./tools/fetch-mu300.sh
+
+      - name: Build kernel (vendor docker image)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            bc bison flex libssl-dev libelf-dev \
-            device-tree-compiler u-boot-tools \
-            python3 rsync cpio kmod ccache
+          docker run --rm -v "$PWD:/work" -w /work -e KERNEL_CCACHE_DIR=/work/.ccache \
+            zhangzhishan/mu300-linux-builder:v1.0.0 \
+            bash -c 'git config --global --add safe.directory /work && ./kernel/build.sh'
 
       - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
-          key: ccache-kernel-${{ hashFiles('mu300-rev.txt') }}
-          restore-keys: ccache-kernel-
+          path: .ccache
+          key: mu300-ccache-${{ hashFiles('kernel/mu300.lock') }}
+          restore-keys: mu300-ccache-
 
-      - name: Build kernel + dtb
+      - name: Verify artifacts
         run: |
-          export USE_CCACHE=1
-          ccache --set-config=max_size=2G
-          ccache --zero-stats || true
-          scripts/build-kernel.sh
-          ccache --show-stats || true
+          ls -lh out/
+          file out/Image out/*.dtb
+          strings out/Image | grep -m1 'Linux version'
 
-      - name: Verify image identity
-        run: |
-          strings kernel/out/arch/arm64/boot/Image | grep -m1 'Linux version'
-          ls -lh kernel/out/arch/arm64/boot/Image kernel/out/arch/arm64/boot/dts/qcom/*.dtb
-
-      - name: Upload artifacts
+      - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
           name: changxing60-kernel-${{ github.run_number }}
           path: |
-            kernel/out/arch/arm64/boot/Image
-            kernel/out/arch/arm64/boot/dts/qcom/*.dtb
-            kernel/out/System.map
+            out/Image
+            out/*.dtb
+            out/modules.tar.gz
           retention-days: 14
