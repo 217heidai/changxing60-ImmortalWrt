@@ -26,7 +26,7 @@ grep -qF -- "-I $D" $D/Makefile || { echo "build-display: self include rewrite d
 cd $K
 $M M=$D \
   CONFIG_DRM_SPRD=m CONFIG_DRM_SPRD_DPU0=y CONFIG_DRM_SPRD_DSI=y CONFIG_DRM_SPRD_DPU1=y CONFIG_DRM_SPRD_DP=y CONFIG_DRM_SPRD_GSP= \
-  KCFLAGS="-DCONFIG_DRM_SPRD_MODULE=1 -DCONFIG_DRM_SPRD_DPU0=1 -DCONFIG_DRM_SPRD_DSI=1 -DCONFIG_DRM_SPRD_DPU1=1 -DCONFIG_DRM_SPRD_DP=1 -I$D" modules
+  KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76 -DCONFIG_DRM_SPRD_MODULE=1 -DCONFIG_DRM_SPRD_DPU0=1 -DCONFIG_DRM_SPRD_DSI=1 -DCONFIG_DRM_SPRD_DPU1=1 -DCONFIG_DRM_SPRD_DP=1 -I$D" modules
 
 # sc27xx_pd: PMIC USB Power Delivery PHY for the TCPM (needed to enter DisplayPort alt mode)
 P=/src/ext-sc27xx-pd
@@ -94,7 +94,7 @@ assert 'changxing60_connector_props' in s and 'fwnode_create_software_node' in s
 open(p, 'w').write(s)
 PY
 echo 'obj-m += sc27xx_pd.o' > $P/Makefile
-$M M=$P KCFLAGS="-DCONFIG_SC27XX_PD_MODULE=1" modules
+$M M=$P KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76 -DCONFIG_SC27XX_PD_MODULE=1" modules
 
 for f in $D/sprd-drm.ko $P/sc27xx_pd.ko; do llvm-strip --strip-debug -o $OUT/$(basename $f) $f; done
 ls -la $OUT

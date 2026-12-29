@@ -2,6 +2,7 @@
 # Build sprd_wlan_combo (SC2355 Wi-Fi) as an external module against out-linux.
 # Source: realme C51/C53 AndroidT kernel_modules/kernel5.4/wcn/wlan/wlan_combo (GPL), patched for the changxing60.
 set -euo pipefail
+export KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76"
 WSRC=${WSRC:-/src/ext-wlan_combo}
 # build-all.sh hands over a tree that already carries the patches (.mu300-patches); a tree prepared by hand (BUILD.md)
 # gets them here, in order, and a patch that does not apply stops the build (as upstream/build.sh). A tree whose marker

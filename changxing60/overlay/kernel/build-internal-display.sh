@@ -19,6 +19,7 @@
 # Nothing here touches the kernel image, so the 109 boot modules keep their CRCs untouched.
 # Run inside changxing60-kbuild with the changxing60-kernel volume on /src and changxing60-linux/kernel on /work.
 set -e
+export KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76"
 K=/src/zte-u30air
 OUT=/src/out-display
 # CROSS_COMPILE=aarch64-linux-gnu- is required when the host is x86_64 (route A of
@@ -65,7 +66,7 @@ cd $K
 $M M=$D \
   CONFIG_DRM_SPRD=m CONFIG_DRM_SPRD_DPU0=y CONFIG_DRM_SPRD_DSI=y \
   CONFIG_DRM_SPRD_DPU1= CONFIG_DRM_SPRD_DP= CONFIG_DRM_SPRD_GSP= CONFIG_DRM_SPRD_DUMMY= \
-  KCFLAGS="-DCONFIG_DRM_SPRD_MODULE=1 -DCONFIG_DRM_SPRD_DPU0=1 -DCONFIG_DRM_SPRD_DSI=1 -I$D" \
+  KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76 -DCONFIG_DRM_SPRD_MODULE=1 -DCONFIG_DRM_SPRD_DPU0=1 -DCONFIG_DRM_SPRD_DSI=1 -I$D" \
   modules
 
 # ---------------------------------------------------------------- sprd-vpu-pd (genpd provider)

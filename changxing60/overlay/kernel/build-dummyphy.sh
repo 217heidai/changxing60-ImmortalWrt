@@ -4,6 +4,7 @@
 # has no dummy-phy driver, so dwc3-sprd glue defers forever on usb-phy[0]. Source is the
 # realme C51/C53 phy-sprd-dummy.c (Unisoc, GPL), self-contained against usb/phy.h.
 set -e
+export KCFLAGS="-march=armv8.2-a+dotprod -mtune=cortex-a76"
 DSRC=${DSRC:-/src/ext-dummy-phy}
 cd /src/zte-u30air
 make O=/src/out-linux ARCH=arm64 LLVM=1 LLVM_IAS=1 CC=clang LD=ld.lld ${CROSS_COMPILE:+CROSS_COMPILE=$CROSS_COMPILE} -j"$(nproc)" M="$DSRC" modules
