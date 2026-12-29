@@ -111,3 +111,14 @@ config_package_add automount
 config_package_add block-mount
 config_package_add e2fsprogs
 config_package_add ntfs3-mount
+
+# mbedtls sha512.c: fortify memset always_inline target mismatch with
+# -march=armv8.2-a+dotprod+crypto (run #7). Disable fortify.
+config_del PKG_FORTIFY_SOURCE_1
+config_del PKG_FORTIFY_SOURCE_2
+config_add PKG_FORTIFY_SOURCE_0
+
+
+
+
+
