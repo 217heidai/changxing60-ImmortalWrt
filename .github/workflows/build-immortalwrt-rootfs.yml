@@ -95,8 +95,7 @@ jobs:
       # rebuilds single-threaded verbose for hours (run #3: mbedtls failed
       # in parallel, fallback ran 4h+ until log truncation). Split steps so
       # progress/timing per phase is visible; mbedtls first, verbose.
-      # No separate target/kernel step: rootfs only, vendor kernel on device;
-      # target/install in the packages step builds what the tarball needs.
+      # No separate target/kernel step: rootfs only, vendor kernel on device.
       - name: Build tools+toolchain
         working-directory: owrt
         run: |
@@ -113,6 +112,13 @@ jobs:
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
+          # Completely disable kernel/kmod packages: vendor kernel on
+          # device, rootfs only. package/kernel/linux failed in run #13.
+          rm -rf package/kernel/linux
+          sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d' .config
+          echo '# CONFIG_PACKAGE_kernel is not set' >> .config
+          make defconfig
+          grep -E '^CONFIG_PACKAGE_(kernel|kmod-)' .config || echo 'no kernel/kmod packages selected'
           date -u; make package/compile package/install target/install -j$(nproc); date -u
           cp .config config.final
 
