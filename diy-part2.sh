@@ -195,5 +195,26 @@ config_package_del grub2-efi-arm
 config_package_del kernel
 sed -i '/^CONFIG_PACKAGE_kmod-/d' .config
 
+# --- Finalize config (all config changes live here; CI only calls scripts) ---
+# +crypto required by mbedtls AESCE (run #3 parallel failure)
+sed -i 's/armv8.2-a+dotprod /armv8.2-a+dotprod+crypto /; s/armv8.2-a+dotprod"/armv8.2-a+dotprod+crypto"/' .config
+make defconfig
+grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall|KERNEL_DEBUG_INFO|USE_LTO' .config || true
+if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then
+  echo 'ERROR: -mcpu in TARGET_OPTIMIZATION conflicts with -march (run #1 libitm failure)'
+  exit 1
+fi
+grep -E '^CONFIG_TARGET_OPTIMIZATION=.*\+crypto' .config
+# Completely disable kernel/kmod/fullconenat: vendor kernel on device,
+# rootfs only. package/kernel/linux failed in run #13, kmod-nft-fullcone
+# (defined by fullconenat-nft itself) failed run #15.
+rm -rf package/kernel package/network/utils/fullconenat package/network/utils/fullconenat-nft
+sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d; /^CONFIG_PACKAGE_fullconenat/d' .config
+echo '# CONFIG_PACKAGE_kernel is not set' >> .config
+make defconfig
+if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
+sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
+grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 ' .config || { echo 'ERROR: TARGET_OPTIMIZATION is not -O3'; grep TARGET_OPTIMIZATION .config; exit 1; }
+
 
 
