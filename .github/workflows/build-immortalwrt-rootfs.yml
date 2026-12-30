@@ -199,7 +199,3 @@ jobs:
           name: immortalwrt-rootfs-${{ env.OWRT_REV }}
           path: out/
           retention-days: 30
-
-      # Dev packaging: merge latest successful kernel artifact with
-      # this run's rootfs artifact into one package. continue-on-error
-      # so a missing kernel artifact never loses the rootfs artifact.
