@@ -202,3 +202,16 @@ echo "selected empty kmods: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config || tru
 grep -E '^CONFIG_PACKAGE_kmod-' .config | head -50 || true
 if grep -E '^CONFIG_PACKAGE_(kernel|fullconenat)=' .config; then echo 'ERROR: kernel/fullconenat still selected'; exit 1; fi
 sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
+
+# Run #25: package/install apk add failed 'kernel=' with empty version:
+# package/Makefile hardcodes kernel=$(cat $(STAGING_DIR)/kernel.version)
+# into the apk world, and the stub kernel package was not selected.
+# Select the empty kernel stub and write its apk version (5.4-r1).
+sed -i '/^CONFIG_PACKAGE_kernel=/d; /^# CONFIG_PACKAGE_kernel is not set/d' .config
+echo 'CONFIG_PACKAGE_kernel=y' >> .config
+make defconfig
+grep -E '^CONFIG_PACKAGE_kernel=y' .config
+mkdir -p staging_dir/target-aarch64_generic_musl
+echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
+cat staging_dir/target-aarch64_generic_musl/kernel.version
+sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
