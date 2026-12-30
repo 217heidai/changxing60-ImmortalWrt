@@ -194,7 +194,11 @@ jobs:
           echo '# CONFIG_PACKAGE_kernel is not set' >> .config
           make defconfig
           if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
-          date -u; make package/compile package/install target/install -j$(nproc); date -u
+          date -u; make package/compile package/install -j$(nproc); date -u
+          # drop upstream 6.12 modules from rootfs (vendor 5.4 kernel)
+          find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
+          make target/install -j$(nproc); date -u
+          if tar -tzf bin/targets/armsr/armv8/*rootfs*.tar.gz | grep -q 'lib/modules/6.12'; then echo 'ERROR: lib/modules/6.12 still in rootfs tarball'; exit 1; fi
           cp .config config.final
 
       - name: Save ccache (after packages)
