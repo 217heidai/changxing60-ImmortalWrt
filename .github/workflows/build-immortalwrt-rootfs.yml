@@ -50,6 +50,7 @@ jobs:
         working-directory: owrt
         run: |
           touch .config
+          cp .config config.default
           bash ../diy-part2.sh
           # +crypto required by mbedtls AESCE (run #3 parallel failure)
           sed -i 's/armv8.2-a+dotprod /armv8.2-a+dotprod+crypto /; s/armv8.2-a+dotprod"/armv8.2-a+dotprod+crypto"/' .config
@@ -113,12 +114,14 @@ jobs:
         run: |
           export CCACHE_DIR=$PWD/.ccache
           date -u; make package/compile package/install target/install -j$(nproc); date -u
+          cp .config config.final
 
       - name: Collect rootfs
         run: |
           ls -lh owrt/bin/targets/armsr/armv8/
           mkdir -p out
           cp owrt/bin/targets/armsr/armv8/*rootfs.tar.gz out/
+          cp owrt/config.default owrt/config.final out/
           ls -lh out/
 
       - uses: actions/upload-artifact@v6
