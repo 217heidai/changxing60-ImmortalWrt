@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
       # diy-part1.sh / diy-part2.sh live on the ImmortalWrt-25.12 branch;
@@ -65,8 +65,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: owrt/.ccache
-          key: owrt-ccache-arm64-${{ env.OWRT_REV }}
-          restore-keys: owrt-ccache-arm64-
+          key: owrt-ccache--${{ env.OWRT_REV }}
+          restore-keys: owrt-ccache-
 
       - name: Download
         working-directory: owrt
