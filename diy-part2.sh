@@ -137,6 +137,10 @@ rm -rf package/network/utils/fullconenat package/network/utils/fullconenat-nft
 find package/kernel -mindepth 1 -maxdepth 1 ! -name linux -exec rm -rf {} +
 cat > package/kernel/linux/Makefile <<'EOF'
 include $(TOPDIR)/rules.mk
+PKG_NAME:=kernel
+PKG_VERSION:=5.4
+PKG_RELEASE:=1
+PKG_BUILD_DIR:=$(BUILD_DIR)/kernel-stub
 include $(INCLUDE_DIR)/package.mk
 define Package/kernel
   SECTION:=kernel
