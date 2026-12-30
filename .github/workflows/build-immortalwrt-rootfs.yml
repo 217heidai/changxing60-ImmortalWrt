@@ -77,6 +77,8 @@ jobs:
           echo '# CONFIG_PACKAGE_kernel is not set' >> .config
           make defconfig
           if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
+          sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
+          grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 ' .config || { echo 'ERROR: TARGET_OPTIMIZATION is not -O3'; grep TARGET_OPTIMIZATION .config; exit 1; }
 
       # Explicit cache/restore + cache/save after every build step with
       # if: always(), so caches are saved even when a step fails (the
@@ -194,6 +196,8 @@ jobs:
           echo '# CONFIG_PACKAGE_kernel is not set' >> .config
           make defconfig
           if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
+          sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
+          grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 ' .config || { echo 'ERROR: TARGET_OPTIMIZATION is not -O3'; grep TARGET_OPTIMIZATION .config; exit 1; }
           date -u; make package/compile package/install -j$(nproc); date -u
           # drop upstream 6.12 modules from rootfs (vendor 5.4 kernel)
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
