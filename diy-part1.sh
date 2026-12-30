@@ -22,6 +22,7 @@ grep -m1 'march=armv8.2' include/target.mk
 sed -i 's/^define Package\/libmbedtls/TARGET_CFLAGS += -U_FORTIFY_SOURCE -fno-builtin-memset\n\ndefine Package\/libmbedtls/' package/libs/mbedtls/Makefile
 grep -n 'U_FORTIFY_SOURCE' package/libs/mbedtls/Makefile
 
-# Extra packages feed (passwall/nestingdns etc.), branch 25.12.
-grep -q '^src-git openwrt_packages ' feeds.conf.default || echo 'src-git openwrt_packages https://github.com/217heidai/OpenWrt-Packages.git;;openwrt-25.12' >> feeds.conf.default
-grep '^src-git openwrt_packages ' feeds.conf.default
+# zz_openwrtpackages (must precede official feeds: feeds install
+# first-come-first-served for same-name packages), branch openwrt-25.12.
+{ echo 'src-git zz_openwrtpackages https://github.com/217heidai/OpenWrt-Packages.git;openwrt-25.12'; cat feeds.conf.default; } > feeds.conf.default.tmp && mv feeds.conf.default.tmp feeds.conf.default
+grep '^src-git zz_openwrtpackages ' feeds.conf.default
