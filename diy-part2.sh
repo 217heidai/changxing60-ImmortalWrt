@@ -170,3 +170,35 @@ grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 ' .config || { echo 'ERROR: TARGET_OPT
 
 
 
+
+# Run #24: package/compile passed, package/install failed immediately.
+# Selected userspace packages depend on deleted kmod-* packages, so apk
+# cannot install them into the rootfs. Generate empty kmod-* stub
+# packages (no files, vendor 5.4 modules on device) for every kmod
+# referenced in package metadata that no remaining Makefile defines.
+grep -RhoE '^define KernelPackage/[A-Za-z0-9._+-]+' package --include='Makefile' --include='*.mk' 2>/dev/null | sed 's#.*KernelPackage/#kmod-#' | sort -u > /tmp/kmod-existing.txt || true
+grep -RhoE '^define Package/kmod-[A-Za-z0-9._+-]+' package --include='Makefile' --include='*.mk' 2>/dev/null | sed 's#.*Package/##' | sort -u >> /tmp/kmod-existing.txt || true
+sort -u /tmp/kmod-existing.txt -o /tmp/kmod-existing.txt
+grep -hoE 'kmod-[A-Za-z0-9._+-]+' tmp/.packageinfo | sort -u > /tmp/kmod-wanted.txt
+echo kmod-nft-fullcone >> /tmp/kmod-wanted.txt
+sort -u /tmp/kmod-wanted.txt -o /tmp/kmod-wanted.txt
+comm -23 /tmp/kmod-wanted.txt /tmp/kmod-existing.txt > /tmp/kmod-empty.txt
+echo "empty kmod stubs: $(wc -l < /tmp/kmod-empty.txt)"
+while read -r k; do
+  [ -n "$k" ] || continue
+  cat >> package/kernel/linux/Makefile <<EOF2
+define Package/$k
+  SECTION:=kernel
+  CATEGORY:=Kernel modules
+  TITLE:=$k (empty stub, vendor 5.4 on device)
+endef
+define Package/$k/install
+endef
+\$(eval \$(call BuildPackage,$k))
+EOF2
+done < /tmp/kmod-empty.txt
+make defconfig
+echo "selected empty kmods: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config || true)"
+grep -E '^CONFIG_PACKAGE_kmod-' .config | head -50 || true
+if grep -E '^CONFIG_PACKAGE_(kernel|fullconenat)=' .config; then echo 'ERROR: kernel/fullconenat still selected'; exit 1; fi
+sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
