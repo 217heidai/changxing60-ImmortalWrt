@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -71,6 +72,11 @@ jobs:
             exit 1
           fi
           grep -E '^CONFIG_TARGET_OPTIMIZATION=.*\+crypto' .config
+          rm -rf package/kernel package/network/utils/fullconenat package/network/utils/fullconenat-nft
+          sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d; /^CONFIG_PACKAGE_fullconenat/d' .config
+          echo '# CONFIG_PACKAGE_kernel is not set' >> .config
+          make defconfig
+          if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
 
       # Explicit cache/restore + cache/save after every build step with
       # if: always(), so caches are saved even when a step fails (the
@@ -183,11 +189,11 @@ jobs:
           export CCACHE_DIR=$PWD/.ccache
           # Completely disable kernel/kmod packages: vendor kernel on
           # device, rootfs only. package/kernel/linux failed in run #13.
-          rm -rf package/kernel/linux
-          sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d' .config
+          rm -rf package/kernel package/network/utils/fullconenat package/network/utils/fullconenat-nft
+          sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d; /^CONFIG_PACKAGE_fullconenat/d' .config
           echo '# CONFIG_PACKAGE_kernel is not set' >> .config
           make defconfig
-          grep -E '^CONFIG_PACKAGE_(kernel|kmod-)' .config || echo 'no kernel/kmod packages selected'
+          if grep -E '^CONFIG_PACKAGE_(kernel|kmod-|fullconenat)' .config; then echo 'ERROR: kernel/kmod/fullconenat still selected'; exit 1; fi
           date -u; make package/compile package/install target/install -j$(nproc); date -u
           cp .config config.final
 
