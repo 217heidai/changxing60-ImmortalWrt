@@ -1,0 +1,69 @@
+name: Build dev pack (kernel + rootfs + overlay)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'build-kernel run id (empty = latest successful)'
+        required: false
+        type: string
+      rootfs_run_id:
+        description: 'build-immortalwrt-rootfs run id (empty = latest successful)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download kernel artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: build-kernel.yml
+          workflow_conclusion: success
+          run_id: ${{ inputs.kernel_run_id }}
+          name: changxing60-kernel-.*
+          name_is_regexp: true
+          path: artifacts/kernel
+
+      - name: Download rootfs artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: build-immortalwrt-rootfs.yml
+          workflow_conclusion: success
+          run_id: ${{ inputs.rootfs_run_id }}
+          name: immortalwrt-rootfs-.*
+          name_is_regexp: true
+          path: artifacts/rootfs
+
+      - name: Overlay overwrite and package
+        run: |
+          set -eux
+          ls -R artifacts | head -100
+          mkdir -p pack/rootfs pack/kernel
+          rootfs_tar=$(find artifacts/rootfs -name '*rootfs.tar.gz' | head -1)
+          test -n "$rootfs_tar"
+          tar -xzf "$rootfs_tar" -C pack/rootfs
+          # kernel Image / dtb / System.map / modules
+          find artifacts/kernel -type f \( -name Image -o -name '*.dtb' -o -name System.map -o -name '*.ko' \) -exec cp -v {} pack/kernel/ \;
+          test -f pack/kernel/Image
+          # overlay overwrite on top of rootfs
+          cp -a changxing60/overlay/. pack/rootfs/
+          cp -a artifacts/rootfs/config.default artifacts/rootfs/config.final pack/ 2>/dev/null || true
+          tar -czf changxing60-dev-pack-${{ github.run_number }}.tar.gz -C pack .
+          ls -lh changxing60-dev-pack-*.tar.gz
+          tar -tzf changxing60-dev-pack-${{ github.run_number }}.tar.gz | head -50
+
+      - name: Upload dev pack artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: changxing60-dev-pack-${{ github.run_number }}
+          path: changxing60-dev-pack-*.tar.gz
+          retention-days: 30
