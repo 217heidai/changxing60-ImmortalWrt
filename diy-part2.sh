@@ -22,7 +22,7 @@ config_add DEVEL
 
 # --- Optimization ---
 sed -i '/^CONFIG_TARGET_OPTIMIZATION=/d' .config
-echo 'CONFIG_TARGET_OPTIMIZATION="-O2 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"' >> .config
+echo 'CONFIG_TARGET_OPTIMIZATION="-O3 -pipe -march=armv8.2-a+dotprod -mtune=cortex-a76"' >> .config
 config_del KERNEL_DEBUG_INFO
 config_del KERNEL_DEBUG_INFO_BTF
 config_del KERNEL_DEBUG_KERNEL
