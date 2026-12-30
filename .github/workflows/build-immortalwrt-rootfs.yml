@@ -5,7 +5,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   build:
@@ -78,13 +77,6 @@ jobs:
           key: owrt-ccache-${{ github.run_id }}
           restore-keys: owrt-ccache-
 
-      - name: Restore toolchain cache
-        uses: actions/cache/restore@v4
-        with:
-          path: owrt/staging_dir/toolchain*
-          key: owrt-toolchain-${{ github.run_id }}
-          restore-keys: owrt-toolchain-
-
       - name: Restore staging cache
         uses: actions/cache/restore@v4
         with:
@@ -120,13 +112,6 @@ jobs:
         run: |
           export CCACHE_DIR=$PWD/.ccache
           date -u; make tools/compile toolchain/compile -j$(nproc); date -u
-
-      - name: Save toolchain cache (after tools+toolchain)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/staging_dir/toolchain*
-          key: owrt-toolchain-${{ github.run_id }}-tools
 
       - name: Save staging cache (after tools+toolchain)
         if: always()
@@ -173,8 +158,6 @@ jobs:
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          # all config changes live in diy-part2.sh; CI only calls it
-          bash ../diy-part2.sh
           date -u; make package/compile package/install -j$(nproc); date -u
           # drop upstream 6.12 modules from rootfs (vendor 5.4 kernel)
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
@@ -195,13 +178,6 @@ jobs:
         with:
           path: owrt/staging_dir
           key: owrt-staging-${{ github.run_id }}-packages
-
-      - name: Save toolchain cache (after packages)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/staging_dir/toolchain*
-          key: owrt-toolchain-${{ github.run_id }}-packages
 
       - name: Save dl cache (after packages)
         if: always()
@@ -227,39 +203,3 @@ jobs:
       # Dev packaging: merge latest successful kernel artifact with
       # this run's rootfs artifact into one package. continue-on-error
       # so a missing kernel artifact never loses the rootfs artifact.
-      - name: Download kernel artifact (latest successful build-kernel)
-  
-
-
-
-
-        continue-on-error: true
-        uses: dawidd6/action-download-artifact@v6
-        with:
-          workflow: build-kernel.yml
-          workflow_conclusion: success
-          name: changxing60-kernel-.*
-          name_is_regexp: true
-          path: merged/kernel
-
-      - name: Download rootfs artifact (this run)
-        continue-on-error: true
-        uses: actions/download-artifact@v6
-        with:
-          name: immortalwrt-rootfs-${{ env.OWRT_REV }}
-          path: merged/rootfs
-
-      - name: Merge kernel + rootfs package
-        continue-on-error: true
-        run: |
-          ls -R merged || true
-          tar -czf changxing60-merged-${{ github.run_number }}.tar.gz -C merged .
-          ls -lh changxing60-merged-*.tar.gz
-
-      - name: Upload merged kernel+rootfs artifact
-        continue-on-error: true
-        uses: actions/upload-artifact@v6
-        with:
-          name: changxing60-merged-${{ github.run_number }}
-          path: changxing60-merged-*.tar.gz
-          retention-days: 30
