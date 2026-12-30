@@ -120,6 +120,10 @@ config_package_del grub2-efi-arm
 
 
 # --- Finalize config (all config changes live here; CI only calls scripts) ---
+# AdGuardHome go.mod requires go >= 1.27.5, default host golang is 1.26
+# (run #23). GO_HOST_VERSION is derived from PKG_BUILD_DEPENDS.
+sed -i 's|PKG_BUILD_DEPENDS:=golang/host|PKG_BUILD_DEPENDS:=golang1.27/host|' feeds/zz_openwrtpackages/adguardhome/Makefile
+grep -m1 PKG_BUILD_DEPENDS feeds/zz_openwrtpackages/adguardhome/Makefile
 make defconfig
 grep -E 'TARGET_armsr|TARGET_OPTIMIZATION|PACKAGE_luci-app-passwall|KERNEL_DEBUG_INFO|USE_LTO' .config || true
 if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then
