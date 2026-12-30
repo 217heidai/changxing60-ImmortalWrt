@@ -19,6 +19,8 @@ config_del TARGET_ROOTFS_SQUASHFS
 config_del TARGET_ROOTFS_EXT4FS
 config_add CCACHE
 config_add DEVEL
+# vendor kernel is 5.4 (rootfs only, no 6.12 kernel/kmod)
+config_add LINUX_5_4
 
 # --- Optimization ---
 sed -i '/^CONFIG_TARGET_OPTIMIZATION=/d' .config
