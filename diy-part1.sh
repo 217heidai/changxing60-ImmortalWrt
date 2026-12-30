@@ -23,5 +23,5 @@ sed -i 's/^define Package\/libmbedtls/TARGET_CFLAGS += -U_FORTIFY_SOURCE -fno-bu
 grep -n 'U_FORTIFY_SOURCE' package/libs/mbedtls/Makefile
 
 # Extra packages feed (passwall/nestingdns etc.), branch 25.12.
-grep -q '^src-git openwrt_packages ' feeds.conf.default || echo 'src-git openwrt_packages https://github.com/217heidai/OpenWrt-Packages.git;25.12' >> feeds.conf.default
+grep -q '^src-git openwrt_packages ' feeds.conf.default || echo 'src-git openwrt_packages https://github.com/217heidai/OpenWrt-Packages.git;;openwrt-25.12' >> feeds.conf.default
 grep '^src-git openwrt_packages ' feeds.conf.default
