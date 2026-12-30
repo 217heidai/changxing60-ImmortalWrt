@@ -130,7 +130,29 @@ grep -E '^CONFIG_TARGET_OPTIMIZATION=.*\+crypto' .config
 # Completely disable kernel/kmod/fullconenat: vendor kernel on device,
 # rootfs only. package/kernel/linux failed in run #13, kmod-nft-fullcone
 # (defined by fullconenat-nft itself) failed run #15.
-rm -rf package/kernel package/network/utils/fullconenat package/network/utils/fullconenat-nft
+rm -rf package/network/utils/fullconenat package/network/utils/fullconenat-nft
+# package/Makefile hardcodes 'package-y += kernel/linux' (run #20: deleting
+# the dir breaks package/compile), so stub it out: no kernel build, no
+# kmod definitions. Other package/kernel/* (mac80211 etc.) go away.
+find package/kernel -mindepth 1 -maxdepth 1 ! -name linux -exec rm -rf {} +
+cat > package/kernel/linux/Makefile <<'EOF'
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/package.mk
+define Package/kernel
+  SECTION:=kernel
+  CATEGORY:=Kernel
+  TITLE:=kernel (disabled, vendor 5.4 on device)
+endef
+define Build/Prepare
+endef
+define Build/Configure
+endef
+define Build/Compile
+endef
+define Package/kernel/install
+endef
+$(eval $(call BuildPackage,kernel))
+EOF
 sed -i '/^CONFIG_PACKAGE_kernel=/d; /^CONFIG_PACKAGE_kmod-/d; /^CONFIG_PACKAGE_fullconenat/d' .config
 echo '# CONFIG_PACKAGE_kernel is not set' >> .config
 make defconfig
