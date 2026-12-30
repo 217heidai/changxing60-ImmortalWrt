@@ -3,7 +3,12 @@
 # 217heidai/OpenWrt-Builder). Runs inside the ImmortalWrt tree.
 set -e
 
-# CPU optimization lives only in .config (diy-part2: -O3+crypto).
+# defconfig derives TARGET_OPTIMIZATION from the target.mk default and
+# overwrites .config (run #19: back to -Os -mcpu=generic), so set the
+# default here as well as in .config (diy-part2): -O3+crypto, no -mcpu.
+sed -i 's/-Os/-O3 -march=armv8.2-a+dotprod+crypto -mtune=cortex-a76/' include/target.mk
+sed -i -E 's/[[:space:]]-mcpu=[^[:space:]]+//g' include/target.mk
+grep -m1 'march=armv8.2' include/target.mk
 # mbedtls sha512.c: fortify memset always_inline fails with
 # 'target specific option mismatch' under -march=+crypto (runs #7/#8;
 # CONFIG_PKG_FORTIFY_SOURCE_0 in diy-part2 did not take effect).
