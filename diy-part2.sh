@@ -188,3 +188,10 @@ config_package_del unzip
 config_package_del attendedsysupgrade 
 config_package_del luci-i18n-attendedsysupgrade-zh-cn 
 config_package_del grub2-efi-arm
+
+# Completely disable kernel/kmod: vendor kernel on device, rootfs only.
+config_package_del kernel
+sed -i '/^CONFIG_PACKAGE_kmod-/d' .config
+
+
+
