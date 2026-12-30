@@ -17,9 +17,19 @@ jobs:
         with:
           ref: ImmortalWrt-25.12
 
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
       - name: Free disk
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
           uname -a; nproc
 
@@ -191,7 +201,6 @@ jobs:
       - name: Save staging cache (after packages)
         if: always()
         uses: actions/cache/save@v4
-          
         with:
           path: owrt/staging_dir
           key: owrt-staging-${{ github.run_id }}-packages
