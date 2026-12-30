@@ -117,7 +117,9 @@ config_package_add ntfs3-mount
 config_del PKG_FORTIFY_SOURCE_1
 config_del PKG_FORTIFY_SOURCE_2
 config_add PKG_FORTIFY_SOURCE_0
-
+# openwrt_packages feed packages
+config_package_add passwall
+config_package_add nestingdns
 
 
 
