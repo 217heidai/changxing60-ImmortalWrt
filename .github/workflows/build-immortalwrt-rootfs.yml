@@ -62,26 +62,36 @@ jobs:
           fi
           grep -E '^CONFIG_TARGET_OPTIMIZATION=.*\+crypto' .config
 
-      # Fixed-prefix keys + restore-keys prefix match: upstream rev changes
-      # must not invalidate caches. run_id suffix lets each run save an
-      # updated cache; restore-keys picks the latest with the prefix.
-      - name: ccache
-        uses: actions/cache@v4
+      # Explicit cache/restore + cache/save after every build step with
+      # if: always(), so caches are saved even when a step fails (the
+      # combined actions/cache post step is skipped on cancellation and
+      # only runs once at job end). Fixed-prefix keys + restore-keys
+      # prefix match: upstream rev changes must not invalidate caches;
+      # run_id + step suffix lets every save create a fresh cache entry,
+      # restore-keys picks the latest with the prefix.
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
         with:
           path: owrt/.ccache
           key: owrt-ccache-${{ github.run_id }}
           restore-keys: owrt-ccache-
 
-      # Toolchain rarely changes: fixed key, saved once, exact-hit after.
-      - name: Toolchain cache
-        uses: actions/cache@v4
+      - name: Restore toolchain cache
+        uses: actions/cache/restore@v4
         with:
           path: owrt/staging_dir/toolchain*
-          key: owrt-toolchain-v1
+          key: owrt-toolchain-${{ github.run_id }}
           restore-keys: owrt-toolchain-
 
-      - name: dl cache
-        uses: actions/cache@v4
+      - name: Restore staging cache
+        uses: actions/cache/restore@v4
+        with:
+          path: owrt/staging_dir
+          key: owrt-staging-${{ github.run_id }}
+          restore-keys: owrt-staging-
+
+      - name: Restore dl cache
+        uses: actions/cache/restore@v4
         with:
           path: owrt/dl
           key: owrt-dl-${{ github.run_id }}
@@ -90,6 +100,13 @@ jobs:
       - name: Download
         working-directory: owrt
         run: make download -j8
+
+      - name: Save dl cache (after download)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/dl
+          key: owrt-dl-${{ github.run_id }}-download
 
       # No '|| make -j1 V=s' fallback: it hides the real parallel error and
       # rebuilds single-threaded verbose for hours (run #3: mbedtls failed
@@ -102,11 +119,53 @@ jobs:
           export CCACHE_DIR=$PWD/.ccache
           date -u; make tools/compile toolchain/compile -j$(nproc); date -u
 
+      - name: Save toolchain cache (after tools+toolchain)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/staging_dir/toolchain*
+          key: owrt-toolchain-${{ github.run_id }}-tools
+
+      - name: Save staging cache (after tools+toolchain)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/staging_dir
+          key: owrt-staging-${{ github.run_id }}-tools
+
+      - name: Save ccache (after tools+toolchain)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/.ccache
+          key: owrt-ccache-${{ github.run_id }}-tools
+
+      - name: Save dl cache (after tools+toolchain)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/dl
+          key: owrt-dl-${{ github.run_id }}-tools
+
       - name: Build mbedtls (verbose, early failure check)
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
           date -u; make package/libs/mbedtls/compile -j1 V=s; date -u
+
+      - name: Save ccache (after mbedtls)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/.ccache
+          key: owrt-ccache-${{ github.run_id }}-mbedtls
+
+      - name: Save staging cache (after mbedtls)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/staging_dir
+          key: owrt-staging-${{ github.run_id }}-mbedtls
 
       - name: Build packages + rootfs
         working-directory: owrt
@@ -121,6 +180,35 @@ jobs:
           grep -E '^CONFIG_PACKAGE_(kernel|kmod-)' .config || echo 'no kernel/kmod packages selected'
           date -u; make package/compile package/install target/install -j$(nproc); date -u
           cp .config config.final
+
+      - name: Save ccache (after packages)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/.ccache
+          key: owrt-ccache-${{ github.run_id }}-packages
+
+      - name: Save staging cache (after packages)
+        if: always()
+        uses: actions/cache/save@v4
+          
+        with:
+          path: owrt/staging_dir
+          key: owrt-staging-${{ github.run_id }}-packages
+
+      - name: Save toolchain cache (after packages)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/staging_dir/toolchain*
+          key: owrt-toolchain-${{ github.run_id }}-packages
+
+      - name: Save dl cache (after packages)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/dl
+          key: owrt-dl-${{ github.run_id }}-packages
 
       - name: Collect rootfs
         run: |
