@@ -159,6 +159,7 @@ jobs:
         run: |
           export CCACHE_DIR=$PWD/.ccache
           make package/kernel/linux/compile V=s
+          make package/feeds/zz_openwrtpackages/adguardhome/compile V=s
           date -u; make package/compile package/install -j$(nproc); date -u
           # drop upstream 6.12 modules from rootfs (vendor 5.4 kernel)
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
