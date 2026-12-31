@@ -8,6 +8,8 @@ permissions:
 
 jobs:
   build:
+    # arm64 runner: upstream docker image is built for an arm64 host
+    # (native gcc accepts -mlittle-endian; x86 gcc rejects it).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
@@ -48,6 +50,7 @@ jobs:
 
       - name: Seed docker image + src volume from cache
         run: |
+          mkdir -p .cache/mu300/.git/objects
           if [ -f .cache/docker/mu300-mainline-build.tar ]; then
             docker load -i .cache/docker/mu300-mainline-build.tar
           else
@@ -62,9 +65,21 @@ jobs:
           fi
           df -h /
 
+      # Clear host toolchain env so nothing leaks into the docker
+      # build (upstream build.sh sets its own ARCH/CROSS_COMPILE;
+      # a stray KCFLAGS/CROSS_COMPILE makes host gcc see arm flags
+      # like -mlittle-endian). Docker runs exactly as upstream.
       - name: Build kernel 6.18
         env:
           GIT_ALTERNATE_OBJECT_DIRECTORIES: ${{ github.workspace }}/.cache/mu300/.git/objects
+          CROSS_COMPILE: ''
+          KCFLAGS: ''
+          KAFLAGS: ''
+          HOSTCFLAGS: ''
+          HOSTLDFLAGS: ''
+          ARCH: ''
+          CC: ''
+          LD: ''
         run: bash kernel-6.18/build-6.18.sh
 
       # Artifacts land under mu300/upstream (docker /work mount).
