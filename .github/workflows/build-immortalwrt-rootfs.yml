@@ -75,12 +75,15 @@ jobs:
             owrt/config.final
           if-no-files-found: warn
 
-      # Split caches, explicit restore + stepwise save with if: always():
-      # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
-      # toolchain/staging keys use fixed owrt-toolchain-/owrt-staging-
-      # prefixes to match old caches. run_id + step
-      # suffix: exact keys never repeat, every save creates a fresh entry;
-      # restore-keys prefix-matches the newest.
+      # Split caches: toolchain (toolchain-* + host) / staging (target-*)
+      # / dl / ccache. Fixed owrt-toolchain-/owrt-staging- prefixes match
+      # old caches. run_id + step suffix: exact keys never repeat, every
+      # save creates a fresh entry; restore-keys prefix-matches newest.
+      # Poison-cache guard: toolchain/staging saves run only on success
+      # (no if: always()) after validating gcc / non-empty staging, so a
+      # cancelled/failed run cannot overwrite good caches with partial
+      # staging. dl/ccache keep if: always() (content-addressed, a
+      # partial save is harmless).
       - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
@@ -148,8 +151,15 @@ jobs:
             date -u
           fi
 
+      - name: Validate toolchain before cache save
+        working-directory: owrt
+        run: |
+          ls staging_dir/toolchain-*/bin/*-gcc
+          ls staging_dir/toolchain-*/bin/*-g++
+          test -n "$(ls -A staging_dir/host 2>/dev/null)"
+          echo toolchain-cache-ok
+
       - name: Save toolchain cache (after tools+toolchain)
-        if: always()
         uses: actions/cache/save@v4
         with:
           path: |
@@ -196,8 +206,14 @@ jobs:
           path: owrt/.ccache
           key: owrt-ccache-${{ github.run_id }}-packages
 
+      - name: Validate staging before cache save
+        working-directory: owrt
+        run: |
+          test -n "$(ls -A staging_dir/target-aarch64_generic_musl 2>/dev/null)"
+          ls staging_dir/toolchain-*/bin/*-gcc
+          echo staging-cache-ok
+
       - name: Save staging cache (after packages)
-        if: always()
         uses: actions/cache/save@v4
         with:
           path: owrt/staging_dir/target-*
