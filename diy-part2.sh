@@ -173,6 +173,8 @@ endef
 define Build/Compile
 endef
 define Package/kernel/install
+	$(INSTALL_DIR) $(1)/etc/changxing60-stubs
+	touch $(1)/etc/changxing60-stubs/kernel
 endef
 $(eval $(call BuildPackage,kernel))
 EOF
@@ -199,6 +201,8 @@ define Package/$k
   TITLE:=$k (empty stub, vendor 5.4 on device)
 endef
 define Package/$k/install
+	\$(INSTALL_DIR) \$(1)/etc/changxing60-stubs
+	touch \$(1)/etc/changxing60-stubs/$k
 endef
 \$(eval \$(call BuildPackage,$k))
 EOF2
@@ -216,6 +220,13 @@ echo 'CONFIG_PACKAGE_kernel=y' >> .config
 mkdir -p staging_dir/target-aarch64_generic_musl
 echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
 cat staging_dir/target-aarch64_generic_musl/kernel.version
+
+# Run #29: dependency selection did not pull kmod stubs, and empty
+# install produced no apk. Explicitly select the kmods selected
+# packages depend on (vendor 5.4 has them built-in).
+for k in kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun; do
+  echo "CONFIG_PACKAGE_$k=y" >> .config
+done
 
 # --- Final config: package add/del + kernel stub ---
 make defconfig
