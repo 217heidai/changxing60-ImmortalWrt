@@ -54,22 +54,12 @@ cp .config config.default
 echo 'config.default: platform+optimization defconfig saved'
 
 # --- LuCI / PassWall / NestingDNS ---
-config_package_add luci
 config_package_add luci-app-passwall
 config_package_add luci-i18n-passwall-zh-cn
 config_package_add luci-app-nestingdns
 config_package_add luci-theme-argon
 config_package_add luci-i18n-argon-config-zh-cn
-config_package_add luci-i18n-base-zh-cn
-config_package_add luci-i18n-firewall-zh-cn
-config_package_add luci-i18n-package-manager-zh-cn
-config_package_add uhttpd
-config_package_add ucode-mod-fs
-config_package_add ucode-mod-ubus
-config_package_add ucode-mod-uci
-config_package_add ucode-mod-uloop
 config_package_add ucode-mod-socket
-config_package_add liblucihttp-ucode
 
 # --- WiFi / network ---
 config_package_add wpad-basic-mbedtls
@@ -79,8 +69,6 @@ config_package_add wireless-regdb
 config_package_add iw
 config_package_add ip-full
 config_package_add ethtool
-config_package_add dnsmasq-full
-config_package_add ca-bundle
 config_package_add curl
 config_package_add zoneinfo-asia
 
@@ -90,7 +78,6 @@ config_package_add coreutils-stty
 config_package_add strace
 config_package_add lsof
 config_package_add iperf3
-config_package_add mtr
 config_package_add socat
 config_package_add drill
 config_package_add usbutils
@@ -106,12 +93,6 @@ config_package_add patch
 config_package_add bluez-utils
 config_package_add bluez-daemon
 config_package_add dbus
-config_package_add default-settings
-config_package_add default-settings-chn
-config_package_add autocore
-config_package_add automount
-config_package_add block-mount
-config_package_add e2fsprogs
 
 # --- Python (musegadget) ---
 config_package_add python3
@@ -119,25 +100,43 @@ config_package_add python3-light
 config_package_add python3-cryptography
 config_package_add python3-dbus-fast
 
-# --- Delete: armsr default NIC kmods (vendor 5.4, unused) ---
+# --- PassWall INCLUDE (same as 217heidai/OpenWrt-Builder router) ---
+config_package_del luci-app-passwall_Iptables_Transparent_Proxy
+config_package_add luci-app-passwall_Nftables_Transparent_Proxy
+config_package_del luci-app-passwall_INCLUDE_Geoview
+config_package_del luci-app-passwall_INCLUDE_SmartDNS
+config_package_del luci-app-passwall_INCLUDE_Haproxy
+config_package_del luci-app-passwall_INCLUDE_Hysteria
+config_package_del luci-app-passwall_INCLUDE_NaiveProxy
+config_package_del luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client
+config_package_del luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server
+config_package_del luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client
+config_package_del luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server
+config_package_del luci-app-passwall_INCLUDE_Shadow_TLS
+config_package_del luci-app-passwall_INCLUDE_Simple_Obfs
+config_package_del luci-app-passwall_INCLUDE_SingBox
+config_package_del luci-app-passwall_INCLUDE_V2ray_Geodata
+config_package_del luci-app-passwall_INCLUDE_V2ray_Plugin
+config_package_add luci-app-passwall_INCLUDE_Xray
+config_package_del luci-app-passwall_INCLUDE_Xray_Plugin
 
-# --- Delete: fs / USB storage ---
-config_package_del ntfs3-mount
-
-# --- Delete: PPP ---
+# --- Delete: default-y but unused on changxing60 ---
 config_package_del ppp
 config_package_del ppp-mod-pppoe
-config_package_del luci-proto-ppp
+config_package_del u-boot-qemu_armv8
+config_package_del shellsync
+config_package_del knot-resolver_dnstap
+config_package_del luci-app-rclone_INCLUDE_rclone-webui
+config_package_del luci-app-rclone_INCLUDE_rclone-ng
+config_package_del wget-ssl
+config_package_del python3-unittest
+config_package_del python3-pydoc
+config_package_del python3-dbm
 
-# --- Delete: misc ---
+# luci collection hard-depends on bootstrap theme; point it at argon
+# (same as OpenWrt-Builder) so bootstrap can actually be dropped.
+sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/Makefile
 config_package_del luci-theme-bootstrap
-config_package_del haproxy
-config_package_del geoview
-config_package_del tcping
-config_package_del unzip
-config_package_del attendedsysupgrade
-config_package_del luci-i18n-attendedsysupgrade-zh-cn
-config_package_del grub2-efi-arm
 
 # --- Finalize: all config changes live here; CI only calls scripts ---
 # AdGuardHome go.mod requires go >= 1.27.5, default host golang is 1.26
