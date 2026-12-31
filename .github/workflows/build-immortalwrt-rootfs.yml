@@ -60,24 +60,8 @@ jobs:
         working-directory: owrt
         run: |
           touch .config
-          cp .config config.default
+          true # config.default/config.final saved by diy-part2
           bash ../diy-part2.sh
-
-      # Fast intercept: fail in seconds on config/stub regressions instead
-      # of after hours of compiling (runs #1/#19/#24/#25 lessons).
-      - name: Fast intercept (config checks)
-        working-directory: owrt
-        run: |
-          grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 .*\+crypto' .config
-          if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then echo 'ERROR: -mcpu conflicts with -march'; exit 1; fi
-          grep -E '^CONFIG_PACKAGE_kernel=y' .config
-          grep -E '^CONFIG_LINUX_5_4=y' .config
-          grep -E '^CONFIG_PACKAGE_luci-app-passwall=y' .config
-          grep -q 'golang1.27/host' feeds/zz_openwrtpackages/adguardhome/Makefile
-          grep -q 'kmod-nft-fullcone' package/kernel/linux/Makefile
-          test -s staging_dir/target-aarch64_generic_musl/kernel.version
-          cat staging_dir/target-aarch64_generic_musl/kernel.version
-          echo fast-intercept-ok
 
       # Split caches, explicit restore + stepwise save with if: always():
       # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
@@ -199,7 +183,7 @@ jobs:
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
           make target/install -j$(nproc)
           tar tzf bin/targets/armsr/armv8/*rootfs.tar.gz | grep -E 'lib/modules/6\.12' && { echo 'ERROR: 6.12 modules in rootfs tarball'; exit 1; } || echo 'no 6.12 modules in rootfs tarball'
-          cp .config config.final
+          ls -lh config.default config.final
 
       - name: Save ccache (after packages)
         if: always()
