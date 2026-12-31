@@ -263,6 +263,7 @@ define Package/kernel
 					done < /tmp/kmod-empty.txt
 					grep -c KernelPackage package/changxing60-stubs/Makefile
 					
+mv package/changxing60-stubs package/utils/changxing60-stubs
 rm -f tmp/.packageinfo tmp/info/.packageinfo-*
 
 # --- Final config: package add/del + kernel stub ---
