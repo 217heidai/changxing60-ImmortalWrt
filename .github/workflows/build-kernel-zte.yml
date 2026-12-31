@@ -1,0 +1,249 @@
+name: Build ZTE 7552N kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernel-zte
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ZTE vendor kernel 5.4
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      KDIR: zte-src/bsp/kernel5.4/kernel5.4
+      DEFCONFIG: sprd_qogirn6pro_defconfig
+      # Target-only optimisation. KCFLAGS is appended by kbuild to the
+      # target C flags only; it must never reach host tools.
+      KCFLAGS: "-O3 -march=armv8.2-a+dotprod -mtune=cortex-a76"
+      # Host tools are x86_64: plain host flags, no cross/arch flags,
+      # so nothing from KCFLAGS can leak into fixdep/dtc/etc.
+      HOSTCFLAGS: "-O2 -std=gnu89"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "true"
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
+    steps:
+      # Workflow lives on main; the ZTE build inputs live on this branch.
+      - name: Checkout zte-7552n-kernel
+        uses: actions/checkout@v4
+        with:
+          ref: zte-7552n-kernel
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: false
+          haskell: false
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      # Cache keys: the exact key carries the run-unique suffix
+      # (${{ github.run_id }} plus a step suffix on save) so a save never
+      # collides with an existing immutable cache entry -- a fixed key
+      # would silently stop updating. restore-keys prefix-matches the
+      # newest entry instead. All saves are at the end, after a fully
+      # successful build + validation, with no if: always(), so a
+      # failed/cancelled run cannot poison any cache.
+      - name: Restore ZTE source cache
+        uses: actions/cache/restore@v4
+        with:
+          path: zte-src
+          key: owrt-zte-src-${{ github.run_id }}
+          restore-keys: owrt-zte-src-
+
+      - name: Clone or update ZTE-7552N-Kernel
+        run: |
+          set -euo pipefail
+          if [ -d zte-src/.git ] && git -C zte-src rev-parse --git-dir >/dev/null 2>&1; then
+            echo 'restored source cache; fetching latest main'
+            git -C zte-src fetch --depth 1 origin main
+            git -C zte-src reset --hard FETCH_HEAD
+            git -C zte-src clean -fdx
+          else
+            echo 'no usable source cache; cloning fresh'
+            rm -rf zte-src
+            git clone --depth 1 https://github.com/217heidai/ZTE-7552N-Kernel.git zte-src
+          fi
+          # Validate the fetched tree before anything builds on it.
+          test -f "$KDIR/Makefile"
+          test -f "$KDIR/arch/arm64/configs/$DEFCONFIG"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' "$KDIR/Makefile"
+          echo "ZTE_REV=$(git -C zte-src rev-parse HEAD)" >> "$GITHUB_ENV"
+          git -C zte-src log -1 --oneline
+          du -sh zte-src
+
+      - name: Restore toolchain cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .toolchain
+          key: owrt-zte-toolchain-${{ github.run_id }}
+          restore-keys: owrt-zte-toolchain-
+
+      # The defconfig was generated with Android clang 12.0.5 / LLD
+      # (CONFIG_CC_IS_CLANG, LTO_CLANG, CFI_CLANG), so fetch that exact
+      # prebuilt toolchain and cache the extracted tree.
+      - name: Fetch and validate toolchain
+        run: |
+          set -euo pipefail
+          TC=.toolchain/clang-r416183b
+          validate() {
+            [ -x "$TC/bin/clang" ] && [ -x "$TC/bin/ld.lld" ] && [ -x "$TC/bin/llvm-ar" ] \
+              && "$TC/bin/clang" --version | head -1 | grep -q '12\.0\.5'
+          }
+          if validate; then
+            echo 'toolchain cache hit'
+          else
+            echo 'no usable toolchain cache; downloading clang-r416183b'
+            rm -rf .toolchain /tmp/clang.tar.gz
+            ok=0
+            for url in \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/master/clang-r416183b.tar.gz' \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r416183b.tar.gz' \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r416183b.tar.gz'; do
+              echo "trying $url"
+              if curl -fL --retry 3 -o /tmp/clang.tar.gz "$url" && tar -tzf /tmp/clang.tar.gz >/dev/null; then
+                ok=1; break
+              fi
+            done
+            [ "$ok" = 1 ] || { echo 'ERROR: toolchain download/validate failed'; exit 1; }
+            mkdir -p "$TC"
+            tar -xzf /tmp/clang.tar.gz -C "$TC"
+            rm -f /tmp/clang.tar.gz
+            validate || { echo 'ERROR: extracted toolchain failed validation'; "$TC/bin/clang" --version || true; exit 1; }
+          fi
+          "$TC/bin/clang" --version | head -1
+          "$TC/bin/ld.lld" --version | head -1
+          echo "$PWD/$TC/bin" >> "$GITHUB_PATH"
+          du -sh .toolchain
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex ccache dwarves kmod cpio rsync xz-utils zstd \
+            libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          ccache --version | head -1
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Restore ccache cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: owrt-zte-ccache-${{ github.run_id }}
+          restore-keys: owrt-zte-ccache-
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          mkdir -p .ccache
+          ccache --max-size="$CCACHE_MAXSIZE"
+          echo "KCFLAGS=$KCFLAGS"
+          echo "HOSTCFLAGS=$HOSTCFLAGS"
+          args=(ARCH=arm64 LLVM=1 LLVM_IAS=1
+                CROSS_COMPILE=aarch64-linux-gnu-
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CC='ccache clang' HOSTCC=gcc HOSTCXX=g++
+                KCFLAGS="$KCFLAGS" HOSTCFLAGS="$HOSTCFLAGS")
+          make -C "$KDIR" "${args[@]}" "$DEFCONFIG"
+          grep -E '^CONFIG_(ARM64|CC_IS_CLANG|LTO_CLANG|CFI_CLANG)=' "$KDIR/.config" || true
+          grep -q '^CONFIG_ARM64=y' "$KDIR/.config"
+
+      - name: Build Image and modules
+        run: |
+          set -euo pipefail
+          ccache --zero-stats || true
+          args=(ARCH=arm64 LLVM=1 LLVM_IAS=1
+                CROSS_COMPILE=aarch64-linux-gnu-
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CC='ccache clang' HOSTCC=gcc HOSTCXX=g++
+                KCFLAGS="$KCFLAGS" HOSTCFLAGS="$HOSTCFLAGS")
+          echo "make ${args[*]} -j$(nproc) Image modules"
+          make -C "$KDIR" "${args[@]}" -j"$(nproc)" Image modules
+          ccache --show-stats || true
+
+      - name: Verify and collect artifacts
+        run: |
+          set -euo pipefail
+          test -s "$KDIR/arch/arm64/boot/Image"
+          ls -lh "$KDIR/arch/arm64/boot/Image"
+          file "$KDIR/arch/arm64/boot/Image"
+          strings "$KDIR/arch/arm64/boot/Image" | grep -m1 'Linux version' || true
+          ko_count=$(find "$KDIR" -name '*.ko' | wc -l)
+          echo "modules built: $ko_count"
+          args=(ARCH=arm64 LLVM=1 LLVM_IAS=1
+                CROSS_COMPILE=aarch64-linux-gnu-
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CC='ccache clang' HOSTCC=gcc HOSTCXX=g++
+                KCFLAGS="$KCFLAGS" HOSTCFLAGS="$HOSTCFLAGS")
+          rm -rf out && mkdir -p out
+          make -C "$KDIR" "${args[@]}" INSTALL_MOD_PATH="$PWD/out/modules" INSTALL_MOD_STRIP=1 modules_install
+          cp -v "$KDIR/arch/arm64/boot/Image" out/
+          cp -v "$KDIR/System.map" out/ 2>/dev/null || true
+          cp -v "$KDIR/.config" out/kernel.config
+          find "$KDIR/arch/arm64/boot/dts" -name '*.dtb' -exec cp -v {} out/ \; 2>/dev/null || true
+          {
+            echo "zte_rev=$ZTE_REV"
+            echo "defconfig=$DEFCONFIG"
+            echo "clang=$(clang --version | head -1)"
+            echo "KCFLAGS=$KCFLAGS"
+            echo "HOSTCFLAGS=$HOSTCFLAGS"
+            echo "modules=$ko_count"
+          } | tee out/build-info.txt
+          find out -type f | sort | head -100
+          du -sh out
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: changxing60-kernel-zte-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      # Saves below run only when every step above succeeded
+      # (no if: always()): a failed/cancelled run saves nothing.
+      # Clean the source tree first so the cached copy is pristine
+      # source, never build output.
+      - name: Validate caches before save
+        run: |
+          set -euo pipefail
+          git -C zte-src reset --hard HEAD
+          git -C zte-src clean -fdx
+          test -f "$KDIR/Makefile"
+          test -f "$KDIR/arch/arm64/configs/$DEFCONFIG"
+          test ! -e "$KDIR/.config"
+          test -x .toolchain/clang-r416183b/bin/clang
+          .toolchain/clang-r416183b/bin/clang --version | head -1 | grep -q '12\.0\.5'
+          test -d .ccache
+          ccache --show-stats || true
+          du -sh zte-src .toolchain .ccache
+          echo cache-validate-ok
+
+      - name: Save ZTE source cache
+        uses: actions/cache/save@v4
+        with:
+          path: zte-src
+          key: owrt-zte-src-${{ github.run_id }}-build
+
+      - name: Save toolchain cache
+        uses: actions/cache/save@v4
+        with:
+          path: .toolchain
+          key: owrt-zte-toolchain-${{ github.run_id }}-build
+
+      - name: Save ccache cache
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: owrt-zte-ccache-${{ github.run_id }}-build
