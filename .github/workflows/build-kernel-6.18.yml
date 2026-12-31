@@ -17,7 +17,54 @@ jobs:
         with:
           ref: mu300-linux-6.18
 
+      # Staged caches (prefix owrt-618-), saves only on success so a
+      # failed/cancelled run cannot poison them:
+      #  1) mu300 clone: restored as git alternate objects, the
+      #     script's own `git clone ... mu300` reuses them.
+      #  2) docker image: tar restored + docker load, the script's
+      #     `docker build` then hits cached layers.
+      #  3) kernel src/dl volume (mu300-mainline:/src): restored to
+      #     .cache/src and seeded into the volume before the script.
+      - name: Restore mu300 clone cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/mu300
+          key: owrt-618-mu300-${{ github.run_id }}
+          restore-keys: owrt-618-mu300-
+
+      - name: Restore docker image cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/docker
+          key: owrt-618-docker-${{ github.run_id }}
+          restore-keys: owrt-618-docker-
+
+      - name: Restore kernel src volume cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/src
+          key: owrt-618-src-${{ github.run_id }}
+          restore-keys: owrt-618-src-
+
+      - name: Seed docker image + src volume from cache
+        run: |
+          if [ -f .cache/docker/mu300-mainline-build.tar ]; then
+            docker load -i .cache/docker/mu300-mainline-build.tar
+          else
+            echo 'no cached docker image'
+          fi
+          docker volume create mu300-mainline
+          if [ -n "$(ls -A .cache/src 2>/dev/null)" ] && docker image inspect mu300-mainline-build >/dev/null 2>&1; then
+            docker run --rm -v mu300-mainline:/src -v "$PWD/.cache/src":/backup mu300-mainline-build sh -c 'cp -a /backup/. /src/'
+            echo 'seeded mu300-mainline volume from cache'
+          else
+            echo 'no cached src volume content to seed'
+          fi
+          df -h /
+
       - name: Build kernel 6.18
+        env:
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: ${{ github.workspace }}/.cache/mu300/.git/objects
         run: bash kernel-6.18/build-6.18.sh
 
       # Artifacts land under mu300/upstream (docker /work mount).
@@ -53,3 +100,37 @@ jobs:
           path: out/
           if-no-files-found: warn
           retention-days: 14
+
+      # Cache saves run only when every step above succeeded
+      # (no if: always()), each after a non-empty validation.
+      - name: Validate caches before save
+        run: |
+          test -d mu300/.git
+          rm -rf .cache/mu300 && mkdir -p .cache && cp -a mu300 .cache/mu300
+          docker image inspect mu300-mainline-build >/dev/null
+          mkdir -p .cache/docker .cache/src
+          docker save mu300-mainline-build -o .cache/docker/mu300-mainline-build.tar
+          test -s .cache/docker/mu300-mainline-build.tar
+          rm -rf .cache/src/*
+          docker run --rm -v mu300-mainline:/src -v "$PWD/.cache/src":/backup mu300-mainline-build sh -c 'cp -a /src/. /backup/'
+          test -n "$(ls -A .cache/src)"
+          du -sh mu300 .cache/docker .cache/src
+          echo cache-validate-ok
+
+      - name: Save mu300 clone cache
+        uses: actions/cache/save@v4
+        with:
+                    path: .cache/mu300
+          key: owrt-618-mu300-${{ github.run_id }}-build
+
+      - name: Save docker image cache
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/docker
+          key: owrt-618-docker-${{ github.run_id }}-build
+
+      - name: Save kernel src volume cache
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/src
+          key: owrt-618-src-${{ github.run_id }}-build
