@@ -120,7 +120,7 @@ jobs:
       - name: Save mu300 clone cache
         uses: actions/cache/save@v4
         with:
-                    path: .cache/mu300
+          path: .cache/mu300
           key: owrt-618-mu300-${{ github.run_id }}-build
 
       - name: Save docker image cache
