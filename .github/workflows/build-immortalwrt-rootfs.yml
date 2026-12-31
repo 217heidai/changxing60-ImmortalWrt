@@ -17,16 +17,18 @@ jobs:
         with:
           ref: ImmortalWrt-25.12
 
+      # Optimized: only the big wins (android/docker/large-packages);
+      # dotnet/haskell/swap removal is slow and not needed here.
       - name: Free disk space
         uses: jlumbroso/free-disk-space@v2
         with:
           tool-cache: false
           android: true
-          dotnet: true
-          haskell: true
+          dotnet: false
+          haskell: false
           large-packages: true
           docker-images: true
-          swap-storage: true
+          swap-storage: false
 
       - name: Free disk
         run: |
@@ -51,11 +53,26 @@ jobs:
         working-directory: owrt
         run: bash ../diy-part1.sh
 
+      # Feeds clone cache: restore feed clones, update in place, save
+      # only on success (no if: always() poison).
+      - name: Restore feeds cache
+        uses: actions/cache/restore@v4
+        with:
+          path: owrt/feeds
+          key: owrt-feeds-${{ github.run_id }}
+          restore-keys: owrt-feeds-
+
       - name: Feeds
         working-directory: owrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: Save feeds cache
+        uses: actions/cache/save@v4
+        with:
+          path: owrt/feeds
+          key: owrt-feeds-${{ github.run_id }}-feeds
 
       # diy-part2 also does the fast-intercept config checks and saves
       # config.default (platform+optimization) / config.final (packages).
@@ -75,16 +92,36 @@ jobs:
             owrt/config.final
           if-no-files-found: warn
 
-      # Split caches: toolchain (toolchain-* + host) / staging (target-*)
-      # / dl / ccache / builddir (target build stamps + bin/packages).
-      # Fixed prefixes match old caches. run_id + step suffix: exact keys
-      # never repeat, every save creates a fresh entry; restore-keys
-      # prefix-matches newest. Poison-cache guard: toolchain/staging/
-      # builddir saves run only on success (no if: always()) after
-      # validating gcc / non-empty staging, so a cancelled/failed run
-      # cannot overwrite good caches with partial staging. dl/ccache
-      # keep if: always() (content-addressed, partial save harmless).
-      - name: Restore toolchain cache
+      # Dependency-closure fast intercept: every selected kmod-* must
+      # have a stub definition (kernel/linux Makefile) or a real
+      # KernelPackage/Package definition, else apk install fails hours
+      # later (run #29). Fail here in seconds instead.
+      - name: Fast intercept (kmod stub closure)
+        working-directory: owrt
+        run: |
+          fail=0
+          for k in $(sed -n 's/^CONFIG_PACKAGE_\(kmod-[^=]*\)=y/\1/p' .config); do
+            if grep -q "^define Package/$k$" package/kernel/linux/Makefile; then
+              continue
+            fi
+            if grep -RqsE "^define (KernelPackage/${k#kmod-}|Package/$k)$" package --include='Makefile' --include='*.mk'; then
+              continue
+            fi
+            echo "ERROR: selected $k has no stub/real definition"
+            fail=1
+          done
+          grep -q '^define Package/kernel$' package/kernel/linux/Makefile || fail=1
+          echo "selected kmods: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config || true)"
+          exit $fail
+
+      # Split caches: toolchain+host staging / staging target / dl /
+      # builddir (target+host build stamps + bin/packages). No ccache.
+      # Fixed prefixes match old caches. run_id + step suffix: exact
+      # keys never repeat; restore-keys prefix-matches newest. Saves
+      # run only on success (no if: always()) after validation, so a
+      # cancelled/failed run cannot poison caches with partial staging.
+      # dl keeps if: always() (content-addressed, partial harmless).
+      - name: Restore toolchain+host staging cache
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -109,15 +146,8 @@ jobs:
           key: owrt-dl-${{ github.run_id }}
           restore-keys: owrt-dl-
 
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: owrt/.ccache
-          key: owrt-ccache-${{ github.run_id }}
-          restore-keys: owrt-ccache-
-
       # Restored stamps are older than the fresh clone, so make would
-      # rebuild tools/toolchain anyway; touch them newer. Also rewrite
+      # rebuild anyway; touch staging stamps newer. Also rewrite
       # kernel.version in case the staging restore overwrote it.
       - name: Touch staging stamps
         working-directory: owrt
@@ -141,7 +171,6 @@ jobs:
       - name: Build tools+toolchain (skip when cached)
         working-directory: owrt
         run: |
-          export CCACHE_DIR=$PWD/.ccache
           if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then
             echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'
             ls staging_dir/toolchain-*/bin/*-gcc
@@ -159,7 +188,7 @@ jobs:
           test -n "$(ls -A staging_dir/host 2>/dev/null)"
           echo toolchain-cache-ok
 
-      - name: Save toolchain cache (after tools+toolchain)
+      - name: Save toolchain+host staging cache
         uses: actions/cache/save@v4
         with:
           path: |
@@ -167,37 +196,37 @@ jobs:
             owrt/staging_dir/host
           key: owrt-toolchain-${{ github.run_id }}-tools
 
-      - name: Save ccache (after tools+toolchain)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/.ccache
-          key: owrt-ccache-${{ github.run_id }}-tools
-
-      # Fast intercept: kernel stub only (mbedtls/adguardhome build in
-      # the parallel packages step, no serial precompile).
-      - name: Fast intercept (kernel stub)
+      # Stub single-compile verification, front-loaded before packages:
+      # builds kernel + every selected empty kmod stub in that Makefile.
+      - name: Fast intercept (kernel/kmod stub compile)
         working-directory: owrt
-        run: |
-          export CCACHE_DIR=$PWD/.ccache
-          make package/kernel/linux/compile V=s
+        run: make package/kernel/linux/compile V=s
 
       - name: Restore builddir cache (before packages)
         uses: actions/cache/restore@v4
         with:
           path: |
             owrt/build_dir/target-aarch64_generic_musl/stamp
+            owrt/build_dir/host/stamp
             owrt/bin/packages
           key: owrt-builddir-${{ github.run_id }}
           restore-keys: owrt-builddir-
 
+      # Touch restored build stamps so make does not rebuild packages
+      # whose apks came back with bin/packages.
+      - name: Touch builddir stamps
+        working-directory: owrt
+        run: |
+          find build_dir -type d -name stamp -exec sh -c 'for f in "$1"/*; do [ -e "$f" ] && touch "$f"; done' _ {} \; 2>/dev/null || true
+          ls bin/packages 2>/dev/null || echo 'no cached bin/packages'
+
       - name: Build packages + rootfs
         working-directory: owrt
         run: |
-          export CCACHE_DIR=$PWD/.ccache
           date -u
           make package/compile -j$(nproc)
-          make package/install V=s
+          rm -rf bin/targets/armsr/armv8/packages
+          make package/install -j$(nproc)
           date -u
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
           make target/install -j$(nproc)
@@ -208,20 +237,21 @@ jobs:
           echo 'no 6.12 modules in rootfs tarball'
           ls -lh config.default config.final
 
+      - name: Validate builddir before cache save
+        working-directory: owrt
+        run: |
+          test -n "$(ls -A bin/packages 2>/dev/null)"
+          test -d build_dir/target-aarch64_generic_musl/stamp
+          echo builddir-cache-ok
+
       - name: Save builddir cache (after packages)
         uses: actions/cache/save@v4
         with:
           path: |
             owrt/build_dir/target-aarch64_generic_musl/stamp
+            owrt/build_dir/host/stamp
             owrt/bin/packages
           key: owrt-builddir-${{ github.run_id }}-packages
-
-      - name: Save ccache (after packages)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/.ccache
-          key: owrt-ccache-${{ github.run_id }}-packages
 
       - name: Validate staging before cache save
         working-directory: owrt
