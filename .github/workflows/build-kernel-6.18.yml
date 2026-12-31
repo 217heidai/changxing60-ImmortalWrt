@@ -1,0 +1,55 @@
+name: Build changxing60 kernel 6.18 (mainline, mu300 upstream)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      # kernel-6.18/build-6.18.sh lives on mu300-linux-6.18;
+      # this workflow lives on main, so checkout that branch.
+      - uses: actions/checkout@v5
+        with:
+          ref: mu300-linux-6.18
+
+      - name: Build kernel 6.18
+        run: bash kernel-6.18/build-6.18.sh
+
+      # Artifacts land under mu300/upstream (docker /work mount).
+      # Collect Image / System.map / modules / dtb wherever they are;
+      # if nothing is found, ls the tree so the log shows what exists.
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -d mu300/upstream ]; then
+            find mu300/upstream -type f \( -name Image -o -name 'Image.*' -o -name System.map -o -name '*.ko' -o -name '*.dtb' -o -name 'modules.*' \) -print0 |
+              while IFS= read -r -d '' f; do
+                rel="${f#mu300/upstream/}"
+                mkdir -p "out/$(dirname "$rel")"
+                cp -v "$f" "out/$rel"
+              done
+          fi
+          if [ -z "$(ls -A out 2>/dev/null)" ]; then
+            echo 'ERROR: no Image/modules/System.map found under mu300/upstream'
+            ls -la
+            ls -la mu300 2>/dev/null || true
+            ls -laR mu300/upstream 2>/dev/null | head -n 300 || true
+            exit 1
+          fi
+          find out -type f | sort
+          du -sh out
+
+      - name: Upload kernel 6.18 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: changxing60-kernel-6.18-${{ github.run_number }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
