@@ -115,6 +115,7 @@ jobs:
           test -f "$KDIR/drivers/vendor/soc/sprd/Kconfig"
           ls -la "$KDIR/drivers/vendor/common" "$KDIR/drivers/vendor/soc/sprd"
           echo 'ccflags-y += -I$(srctree)/drivers/trusty' >> "$KDIR/drivers/trusty/Makefile"
+          echo 'ccflags-y += -I$(srctree)/drivers/soc/sprd/performance' >> "$KDIR/drivers/soc/sprd/Makefile"
           echo 'stubbing any other missing Kconfig sources'
           grep -rhoE 'source "[^"]+"' "$KDIR" --include='Kconfig*' | sed -E 's/^source "//; s/"$//' | sort -u | while read -r src; do
             case "$src" in *'$'*|'') continue;; esac
