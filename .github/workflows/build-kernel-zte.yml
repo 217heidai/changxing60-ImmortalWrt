@@ -216,7 +216,7 @@ jobs:
                 CLANG_TRIPLE=aarch64-linux-gnu-
                 CC='ccache clang' HOSTCC=gcc HOSTCXX=g++
                 KCFLAGS="$KCFLAGS" HOSTCFLAGS="$HOSTCFLAGS")
-          make -C "$KDIR" "${args[@]}" "$DEFCONFIG"
+          make -C "$KDIR" "${args[@]}" "$DEFCONFIG"; "$KDIR/scripts/config" --file "$KDIR/.config" -d LTO_CLANG_FULL -e LTO_CLANG_THIN -e LTO_CLANG; make -C "$KDIR" "${args[@]}" olddefconfig; grep -E 'CONFIG_LTO|CONFIG_CFI' "$KDIR/.config" || true
           grep -E '^CONFIG_(ARM64|CC_IS_CLANG|LTO_CLANG|CFI_CLANG)=' "$KDIR/.config" || true
           grep -q '^CONFIG_ARM64=y' "$KDIR/.config"
 
@@ -230,7 +230,7 @@ jobs:
                 CC='ccache clang' HOSTCC=gcc HOSTCXX=g++
                 KCFLAGS="$KCFLAGS" HOSTCFLAGS="$HOSTCFLAGS")
           echo "make ${args[*]} -j$(nproc) Image modules"
-          make -C "$KDIR" "${args[@]}" -j"$(nproc)" Image modules
+          sudo fallocate -l 16G /swapfile-zte 2>/dev/null && sudo chmod 600 /swapfile-zte && sudo mkswap /swapfile-zte >/dev/null && sudo swapon /swapfile-zte || true; free -h; make -C "$KDIR" "${args[@]}" -j"$(nproc)" Image modules
           ccache --show-stats || true
 
       - name: Verify and collect artifacts
