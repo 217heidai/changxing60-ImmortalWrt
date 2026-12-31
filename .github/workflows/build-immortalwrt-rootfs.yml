@@ -76,14 +76,14 @@ jobs:
           if-no-files-found: warn
 
       # Split caches: toolchain (toolchain-* + host) / staging (target-*)
-      # / dl / ccache. Fixed owrt-toolchain-/owrt-staging- prefixes match
-      # old caches. run_id + step suffix: exact keys never repeat, every
-      # save creates a fresh entry; restore-keys prefix-matches newest.
-      # Poison-cache guard: toolchain/staging saves run only on success
-      # (no if: always()) after validating gcc / non-empty staging, so a
-      # cancelled/failed run cannot overwrite good caches with partial
-      # staging. dl/ccache keep if: always() (content-addressed, a
-      # partial save is harmless).
+      # / dl / ccache / builddir (target build stamps + bin/packages).
+      # Fixed prefixes match old caches. run_id + step suffix: exact keys
+      # never repeat, every save creates a fresh entry; restore-keys
+      # prefix-matches newest. Poison-cache guard: toolchain/staging/
+      # builddir saves run only on success (no if: always()) after
+      # validating gcc / non-empty staging, so a cancelled/failed run
+      # cannot overwrite good caches with partial staging. dl/ccache
+      # keep if: always() (content-addressed, partial save harmless).
       - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
@@ -182,6 +182,15 @@ jobs:
           export CCACHE_DIR=$PWD/.ccache
           make package/kernel/linux/compile V=s
 
+      - name: Restore builddir cache (before packages)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            owrt/build_dir/target-aarch64_generic_musl/stamp
+            owrt/bin/packages
+          key: owrt-builddir-${{ github.run_id }}
+          restore-keys: owrt-builddir-
+
       - name: Build packages + rootfs
         working-directory: owrt
         run: |
@@ -198,6 +207,14 @@ jobs:
           fi
           echo 'no 6.12 modules in rootfs tarball'
           ls -lh config.default config.final
+
+      - name: Save builddir cache (after packages)
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            owrt/build_dir/target-aarch64_generic_musl/stamp
+            owrt/bin/packages
+          key: owrt-builddir-${{ github.run_id }}-packages
 
       - name: Save ccache (after packages)
         if: always()
