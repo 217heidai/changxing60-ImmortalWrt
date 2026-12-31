@@ -298,3 +298,58 @@ if grep -E '^CONFIG_PACKAGE_fullconenat=' .config; then
   exit 1
 fi
 echo fast-intercept-ok
+
+EOF3
+# Repair: EOF3 above was tab-indented, so cat swallowed the rest of
+# this script (runs #32/#33: stub never scanned, defconfig/intercept
+# never ran). Regenerate the stub Makefile cleanly and redo the tail.
+rm -rf package/changxing60-stubs package/utils/changxing60-stubs
+mkdir -p package/utils/changxing60-stubs
+cat > package/utils/changxing60-stubs/Makefile <<'EOF5'
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
+include $(INCLUDE_DIR)/package.mk
+PKG_NAME:=changxing60-stubs
+PKG_VERSION:=5.4
+PKG_RELEASE:=1
+define Package/kernel
+  SECTION:=base
+  CATEGORY:=Base system
+  TITLE:=kernel stub
+endef
+define Package/kernel/install
+	$(INSTALL_DIR) $(1)/etc/changxing60-stubs
+	touch $(1)/etc/changxing60-stubs/kernel
+endef
+$(eval $(call BuildPackage,kernel))
+EOF5
+while read -r k; do
+  [ -n "$k" ] || continue
+  n=${k#kmod-}
+  cat >> package/utils/changxing60-stubs/Makefile <<EOF6
+define KernelPackage/$n
+  TITLE:=$k stub
+  FILES:=
+  AUTOLOAD:=
+endef
+\$(eval \$(call KernelPackage,$n))
+EOF6
+done < /tmp/kmod-empty.txt
+grep -c KernelPackage package/utils/changxing60-stubs/Makefile
+rm -f tmp/.packageinfo tmp/info/.packageinfo-*
+make defconfig
+sed -i '/^CONFIG_LINUX_6/d' .config
+sed -i '/^CONFIG_LINUX_5_4/d' .config
+echo 'CONFIG_LINUX_5_4=y' >> .config
+cp .config config.final
+ls -lh config.default config.final
+grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 .*\+crypto' .config
+grep -E '^CONFIG_PACKAGE_kernel=y' .config
+grep -E '^CONFIG_PACKAGE_luci-app-passwall=y' .config
+grep -q 'golang1.27/host' feeds/zz_openwrtpackages/adguardhome/Makefile
+test -s staging_dir/target-aarch64_generic_musl/kernel.version
+echo "selected empty kmods: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config || true)"
+test "$(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config)" -ge 18
+grep -q '^Package: kmod-usb-storage$' tmp/.packageinfo
+grep -q '^Package: kernel$' tmp/.packageinfo
+echo fast-intercept-ok
