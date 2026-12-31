@@ -77,27 +77,27 @@ jobs:
 
       # Split caches, explicit restore + stepwise save with if: always():
       # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
-      # toolchain/staging keys carry OWRT_REV so an upstream bump cannot
-      # silently reuse a stale toolchain/target staging. run_id + step
+      # toolchain/staging keys use fixed owrt-toolchain-/owrt-staging-
+      # prefixes to match old caches. run_id + step
       # suffix: exact keys never repeat, every save creates a fresh entry;
-      # restore-keys prefix-matches the newest for the same rev.
+      # restore-keys prefix-matches the newest.
       - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
           path: |
             owrt/staging_dir/toolchain-*
             owrt/staging_dir/host
-          key: owrt-toolchain-${{ env.OWRT_REV }}-${{ github.run_id }}
+          key: owrt-toolchain-${{ github.run_id }}
           restore-keys: |
-            owrt-toolchain-${{ env.OWRT_REV }}-
-            owrt-staging-${{ env.OWRT_REV }}-
+            owrt-toolchain-
+            owrt-staging-
 
       - name: Restore staging cache (target)
         uses: actions/cache/restore@v4
         with:
           path: owrt/staging_dir/target-*
-          key: owrt-staging-${{ env.OWRT_REV }}-${{ github.run_id }}
-          restore-keys: owrt-staging-${{ env.OWRT_REV }}-
+          key: owrt-staging-${{ github.run_id }}
+          restore-keys: owrt-staging-
 
       - name: Restore dl cache
         uses: actions/cache/restore@v4
@@ -155,7 +155,7 @@ jobs:
           path: |
             owrt/staging_dir/toolchain-*
             owrt/staging_dir/host
-          key: owrt-toolchain-${{ env.OWRT_REV }}-${{ github.run_id }}-tools
+          key: owrt-toolchain-${{ github.run_id }}-tools
 
       - name: Save ccache (after tools+toolchain)
         if: always()
@@ -201,7 +201,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: owrt/staging_dir/target-*
-          key: owrt-staging-${{ env.OWRT_REV }}-${{ github.run_id }}-packages
+          key: owrt-staging-${{ github.run_id }}-packages
 
       - name: Collect
         run: |
