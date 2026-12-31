@@ -335,7 +335,7 @@ endef
 \$(eval \$(call KernelPackage,$n))
 EOF6
 done < /tmp/kmod-empty.txt
-grep -c KernelPackage package/utils/changxing60-stubs/Makefile
+grep -c KernelPackage package/utils/changxing60-stubs/Makefile; head -n 22 package/kernel/linux/Makefile > /tmp/kernel-stub.mk && mv /tmp/kernel-stub.mk package/kernel/linux/Makefile; grep -c 'define Package/kmod-' package/kernel/linux/Makefile || true
 rm -f tmp/.packageinfo tmp/info/.packageinfo-*
 make defconfig
 sed -i '/^CONFIG_LINUX_6/d' .config
