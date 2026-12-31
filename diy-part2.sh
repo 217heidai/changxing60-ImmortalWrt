@@ -228,6 +228,13 @@ for k in kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage 
   echo "CONFIG_PACKAGE_$k=y" >> .config
 done
 
+# Run #30: stubs in package/kernel/linux are not scanned as packages
+# (dependency does not exist warnings, apk no such package). Mirror them into a normal
+# package dir and force a metadata rescan before defconfig.
+mkdir -p package/changxing60-stubs
+cp package/kernel/linux/Makefile package/changxing60-stubs/Makefile
+rm -f tmp/.packageinfo tmp/info/.packageinfo-*
+
 # --- Final config: package add/del + kernel stub ---
 make defconfig
 # CONFIG_LINUX_5_4 is not selectable on armsr/6.12, defconfig drops it.
