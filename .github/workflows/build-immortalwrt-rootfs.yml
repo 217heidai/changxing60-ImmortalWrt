@@ -111,7 +111,7 @@ jobs:
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          date -u; make tools/compile toolchain/compile -j$(nproc); date -u
+          find staging_dir -type d -name stamp -exec sh -c 'for f in "$1"/*; do [ -e "$f" ] && touch "$f"; done' _ {} \; 2>/dev/null || true; if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'; ls staging_dir/toolchain-*/bin/*-gcc; else date -u; make tools/compile toolchain/compile -j$(nproc); date -u; fi
 
       - name: Save staging cache (after tools+toolchain)
         if: always()
