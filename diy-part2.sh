@@ -30,7 +30,7 @@ config_del KERNEL_DEBUG_FS
 config_del USE_LTO
 config_del PKG_FORTIFY_SOURCE_1
 config_del PKG_FORTIFY_SOURCE_2
-config_add PKG_FORTIFY_SOURCE_0
+config_add PKG_FORTIFY_SOURCE_0; make defconfig; cp .config config.default; echo 'config.default: platform+optimization defconfig saved'
 
 # --- LuCI / PassWall / NestingDNS ---
 config_package_add luci 
@@ -215,3 +215,20 @@ mkdir -p staging_dir/target-aarch64_generic_musl
 echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
 cat staging_dir/target-aarch64_generic_musl/kernel.version
 sed -i '/^CONFIG_LINUX_6/d; /^CONFIG_LINUX_5_4/d' .config; echo 'CONFIG_LINUX_5_4=y' >> .config
+
+# Fast intercept (moved from CI): fail in seconds on config/stub
+# regressions instead of after hours of compiling.
+grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 .*\+crypto' .config
+if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then echo 'ERROR: -mcpu conflicts with -march'; exit 1; fi
+grep -E '^CONFIG_PACKAGE_kernel=y' .config
+grep -E '^CONFIG_LINUX_5_4=y' .config
+grep -E '^CONFIG_PACKAGE_luci-app-passwall=y' .config
+grep -q 'golang1.27/host' feeds/zz_openwrtpackages/adguardhome/Makefile
+grep -q 'kmod-nft-fullcone' package/kernel/linux/Makefile
+test -s staging_dir/target-aarch64_generic_musl/kernel.version
+cat staging_dir/target-aarch64_generic_musl/kernel.version
+echo fast-intercept-ok
+# Package add/del + finalize defconfig result:
+cp .config config.final
+echo 'config.final: package add/del defconfig saved'
+ls -lh config.default config.final
