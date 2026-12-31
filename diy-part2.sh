@@ -206,7 +206,8 @@ define Package/$k/install
 endef
 \$(eval \$(call BuildPackage,$k))
 EOF2
-done < /tmp/kmod-empty.txt
+done < <(printf '%s
+' kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun)
 
 # Run #25: package/install apk add failed 'kernel=' with empty version:
 # package/Makefile hardcodes kernel=$(cat $(STAGING_DIR)/kernel.version)
@@ -260,7 +261,8 @@ define Package/kernel
 					endef
 					$(eval $(call KernelPackage,$n))
 					EOF4
-					done < /tmp/kmod-empty.txt
+					done < <(printf '%s
+' kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun)
 					grep -c KernelPackage package/changxing60-stubs/Makefile
 					
 mv package/changxing60-stubs package/utils/changxing60-stubs
@@ -334,7 +336,8 @@ define KernelPackage/$n
 endef
 \$(eval \$(call KernelPackage,$n))
 EOF6
-done < /tmp/kmod-empty.txt
+done < <(printf '%s
+' kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun)
 grep -c KernelPackage package/utils/changxing60-stubs/Makefile; head -n 22 package/kernel/linux/Makefile > /tmp/kernel-stub.mk && mv /tmp/kernel-stub.mk package/kernel/linux/Makefile; grep -c 'define Package/kmod-' package/kernel/linux/Makefile || true
 rm -f tmp/.packageinfo tmp/info/.packageinfo-*
 make defconfig
@@ -349,7 +352,7 @@ grep -E '^CONFIG_PACKAGE_luci-app-passwall=y' .config
 grep -q 'golang1.27/host' feeds/zz_openwrtpackages/adguardhome/Makefile
 test -s staging_dir/target-aarch64_generic_musl/kernel.version
 echo "selected empty kmods: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config || true)"
-test "$(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config)" -ge 18
+grep -E '^CONFIG_PACKAGE_kmod-' .config || true; grep -c '^Package: kmod-' tmp/.packageinfo || true; grep '^Package: kmod-usb-storage' tmp/.packageinfo || echo NO-USB-STORAGE-IN-PACKAGEINFO; grep -A3 '^Package: kmod-tun$' tmp/.packageinfo || echo NO-TUN; test "$(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config)" -ge 18
 grep -q '^Package: kmod-usb-storage$' tmp/.packageinfo
 grep -q '^Package: kernel$' tmp/.packageinfo
 echo fast-intercept-ok
