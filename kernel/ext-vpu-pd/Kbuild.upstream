@@ -1,6 +1,0 @@
-# Upstream Kbuild, kept for provenance only: the external-module build
-# uses Makefile in this directory (obj-m sprd-vpu-pd.o). The upstream
-# file named the module sprd-vpu-pw-domain and gated it on
-# CONFIG_UNISOC_VPU_PW, neither of which this build uses.
-obj-m += sprd-vpu-pd.o
-sprd-vpu-pd-objs := sprd_vpu_pw_domain.o
