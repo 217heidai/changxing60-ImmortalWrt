@@ -65,6 +65,16 @@ jobs:
           touch .config
           bash ../diy-part2.sh
 
+      - name: Upload config.default/config.final
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-rootfs-config-${{ github.run_id }}
+          path: |
+            owrt/config.default
+            owrt/config.final
+          if-no-files-found: warn
+
       # Split caches, explicit restore + stepwise save with if: always():
       # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
       # toolchain/staging keys carry OWRT_REV so an upstream bump cannot
