@@ -338,7 +338,17 @@ endef
 EOF6
 done < <(printf '%s
 ' kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun)
-grep -c KernelPackage package/utils/changxing60-stubs/Makefile; head -n 22 package/kernel/linux/Makefile > /tmp/kernel-stub.mk && mv /tmp/kernel-stub.mk package/kernel/linux/Makefile; grep -c 'define Package/kmod-' package/kernel/linux/Makefile || true
+printf 'define Build/Prepare
+endef
+define Build/Configure
+endef
+define Build/Compile
+endef
+' >> package/utils/changxing60-stubs/Makefile; for k in kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun; do printf 'define Package/%s/install
+	$$(INSTALL_DIR) $$(1)/etc/changxing60-stubs
+	touch $$(1)/etc/changxing60-stubs/%s
+endef
+' "$k" "$k" >> package/utils/changxing60-stubs/Makefile; done; grep -c KernelPackage package/utils/changxing60-stubs/Makefile; head -n 22 package/kernel/linux/Makefile > /tmp/kernel-stub.mk && mv /tmp/kernel-stub.mk package/kernel/linux/Makefile; grep -c 'define Package/kmod-' package/kernel/linux/Makefile || true
 rm -f tmp/.packageinfo tmp/info/.packageinfo-*
 make defconfig
 sed -i '/^CONFIG_LINUX_6/d' .config
