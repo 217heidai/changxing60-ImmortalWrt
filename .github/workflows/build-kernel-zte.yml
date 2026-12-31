@@ -124,10 +124,10 @@ jobs:
             echo "fix TRACE_INCLUDE_PATH in $f -> ../../$rel"
             sed -i "s|#define CREATE_TRACE_POINTS|#define TRACE_INCLUDE_PATH ../../$rel\n#define CREATE_TRACE_POINTS|" "$f"
           done
-          grep -rl '#define TRACE_INCLUDE_PATH \.' "$KDIR/drivers" --include='*.h' | while read -r f; do
+          grep -rlE '#define TRACE_INCLUDE_PATH \.[[:space:]]*$' "$KDIR/drivers" --include='*.h' | while read -r f; do
             rel=$(dirname "${f#$KDIR/}")
             echo "fix TRACE_INCLUDE_PATH dot in $f -> ../../$rel"
-            sed -i "s|#define TRACE_INCLUDE_PATH \.|#define TRACE_INCLUDE_PATH ../../$rel|" "$f"
+            sed -i -E "s|#define TRACE_INCLUDE_PATH \.[[:space:]]*$|#define TRACE_INCLUDE_PATH ../../$rel|" "$f"
           done
           echo 'stubbing any other missing Kconfig sources'
           grep -rhoE 'source "[^"]+"' "$KDIR" --include='Kconfig*' | sed -E 's/^source "//; s/"$//' | sort -u | while read -r src; do
