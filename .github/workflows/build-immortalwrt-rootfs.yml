@@ -154,7 +154,7 @@ jobs:
         run: |
           find staging_dir -type d -name stamp -exec sh -c 'for f in "$1"/*; do [ -e "$f" ] && touch "$f"; done' _ {} \; 2>/dev/null || true
           mkdir -p staging_dir/target-aarch64_generic_musl
-          echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
+          kv=$(sed -n 's/^LINUX_VERSION-\([0-9.]*\) = \(\.[0-9]*\).*/\1\2/p' target/linux/generic/kernel-* | tail -1); echo "$kv~00000000000000000000000000000000-r1" > staging_dir/target-aarch64_generic_musl/kernel.version
           ls staging_dir/toolchain-*/bin/*-gcc 2>/dev/null || echo 'no cached toolchain gcc'
 
       - name: Download
