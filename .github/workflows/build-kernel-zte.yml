@@ -106,9 +106,9 @@ jobs:
             rm -rf .toolchain /tmp/clang.tar.gz
             ok=0
             for url in \
-              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/master/clang-r416183b.tar.gz' \
-              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r416183b.tar.gz' \
-              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r416183b.tar.gz'; do
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz' \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12L-release/clang-r416183b.tar.gz' \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz'; do
               echo "trying $url"
               if curl -fL --retry 3 -o /tmp/clang.tar.gz "$url" && tar -tzf /tmp/clang.tar.gz >/dev/null; then
                 ok=1; break
