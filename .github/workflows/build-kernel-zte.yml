@@ -81,6 +81,41 @@ jobs:
           git -C zte-src log -1 --oneline
           du -sh zte-src
 
+      - name: Fix vendor layout (drivers/vendor)
+        run: |
+          set -euo pipefail
+          if [ -f "$KDIR/drivers/vendor/common/Kconfig" ] && [ -f "$KDIR/drivers/vendor/soc/sprd/Kconfig" ]; then
+            echo 'drivers/vendor already present'
+          else
+            echo 'drivers/vendor missing; searching package for a vendor tree'
+            find zte-src -maxdepth 6 -type d -name vendor -print || true
+            ls -la zte-src/vendor 2>/dev/null || true
+            cand=''
+            for d in zte-src/vendor zte-src/bsp/vendor zte-src/bsp/kernel5.4/vendor zte-src/kernel/vendor; do
+              if [ -f "$d/common/Kconfig" ] && [ -f "$d/soc/sprd/Kconfig" ]; then cand="$d"; break; fi
+            done
+            if [ -n "$cand" ]; then
+              echo "linking $cand -> $KDIR/drivers/vendor"
+              rm -rf "$KDIR/drivers/vendor"
+              ln -s "$PWD/$cand" "$KDIR/drivers/vendor"
+            else
+              echo 'WARNING: no vendor/common + vendor/soc/sprd in package; creating stubs'
+              mkdir -p "$KDIR/drivers/vendor/common" "$KDIR/drivers/vendor/soc/sprd"
+              echo 'config VENDOR_COMMON_COMPILE' > "$KDIR/drivers/vendor/common/Kconfig"
+              echo '    bool "Vendor common drivers (stub)"' >> "$KDIR/drivers/vendor/common/Kconfig"
+              echo '    default y' >> "$KDIR/drivers/vendor/common/Kconfig"
+              echo 'config VENDOR_SOC_SPRD_COMPILE' > "$KDIR/drivers/vendor/soc/sprd/Kconfig"
+              echo '    bool "Vendor SoC SPRD drivers (stub)"' >> "$KDIR/drivers/vendor/soc/sprd/Kconfig"
+              echo '    default y' >> "$KDIR/drivers/vendor/soc/sprd/Kconfig"
+              echo '# stub: not shipped in official package' > "$KDIR/drivers/vendor/common/Makefile"
+              echo '# stub: not shipped in official package' > "$KDIR/drivers/vendor/soc/sprd/Makefile"
+            fi
+          fi
+          test -f "$KDIR/drivers/vendor/common/Kconfig"
+          test -f "$KDIR/drivers/vendor/soc/sprd/Kconfig"
+          ls -la "$KDIR/drivers/vendor/common" "$KDIR/drivers/vendor/soc/sprd"
+          echo vendor-layout-ok
+
       - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
