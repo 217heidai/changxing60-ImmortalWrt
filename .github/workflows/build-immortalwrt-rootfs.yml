@@ -18,7 +18,7 @@ jobs:
           ref: ImmortalWrt-25.12
 
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@v2
         with:
           tool-cache: false
           android: true
@@ -31,7 +31,8 @@ jobs:
       - name: Free disk
         run: |
           df -h /
-          uname -a; nproc
+          uname -a
+          nproc
 
       - name: Install host deps
         timeout-minutes: 15
@@ -56,36 +57,37 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      # diy-part2 also does the fast-intercept config checks and saves
+      # config.default (platform+optimization) / config.final (packages).
       - name: diy-part2
         working-directory: owrt
         run: |
           touch .config
-          true # config.default/config.final saved by diy-part2
           bash ../diy-part2.sh
 
       # Split caches, explicit restore + stepwise save with if: always():
       # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
-      # Fixed prefix + run_id + step suffix: exact keys never repeat, so
-      # every save creates a fresh entry; restore-keys prefix-matches the
-      # newest. Old whole-staging caches seed the split ones via the
-      # owrt-staging- restore-keys fallback.
+      # toolchain/staging keys carry OWRT_REV so an upstream bump cannot
+      # silently reuse a stale toolchain/target staging. run_id + step
+      # suffix: exact keys never repeat, every save creates a fresh entry;
+      # restore-keys prefix-matches the newest for the same rev.
       - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
           path: |
             owrt/staging_dir/toolchain-*
             owrt/staging_dir/host
-          key: owrt-toolchain-${{ github.run_id }}
+          key: owrt-toolchain-${{ env.OWRT_REV }}-${{ github.run_id }}
           restore-keys: |
-            owrt-toolchain-
-            owrt-staging-
+            owrt-toolchain-${{ env.OWRT_REV }}-
+            owrt-staging-${{ env.OWRT_REV }}-
 
       - name: Restore staging cache (target)
         uses: actions/cache/restore@v4
         with:
           path: owrt/staging_dir/target-*
-          key: owrt-staging-${{ github.run_id }}
-          restore-keys: owrt-staging-
+          key: owrt-staging-${{ env.OWRT_REV }}-${{ github.run_id }}
+          restore-keys: owrt-staging-${{ env.OWRT_REV }}-
 
       - name: Restore dl cache
         uses: actions/cache/restore@v4
@@ -127,7 +129,14 @@ jobs:
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'; ls staging_dir/toolchain-*/bin/*-gcc; else date -u; make tools/compile toolchain/compile -j$(nproc); date -u; fi
+          if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then
+            echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'
+            ls staging_dir/toolchain-*/bin/*-gcc
+          else
+            date -u
+            make tools/compile toolchain/compile -j$(nproc)
+            date -u
+          fi
 
       - name: Save toolchain cache (after tools+toolchain)
         if: always()
@@ -136,7 +145,7 @@ jobs:
           path: |
             owrt/staging_dir/toolchain-*
             owrt/staging_dir/host
-          key: owrt-toolchain-${{ github.run_id }}-tools
+          key: owrt-toolchain-${{ env.OWRT_REV }}-${{ github.run_id }}-tools
 
       - name: Save ccache (after tools+toolchain)
         if: always()
@@ -145,44 +154,29 @@ jobs:
           path: owrt/.ccache
           key: owrt-ccache-${{ github.run_id }}-tools
 
-      - name: Save dl cache (after tools+toolchain)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/dl
-          key: owrt-dl-${{ github.run_id }}-tools
-
-      # Fast intercept: kernel stub + mbedtls verbose before packages.
-      - name: Fast intercept (kernel stub + mbedtls verbose)
+      # Fast intercept: kernel stub only (mbedtls/adguardhome build in
+      # the parallel packages step, no serial precompile).
+      - name: Fast intercept (kernel stub)
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
           make package/kernel/linux/compile V=s
-          make package/libs/mbedtls/compile V=s
-
-      - name: Save ccache (after mbedtls)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/.ccache
-          key: owrt-ccache-${{ github.run_id }}-mbedtls
-
-      - name: Save staging cache (after mbedtls)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/staging_dir/target-*
-          key: owrt-staging-${{ github.run_id }}-mbedtls
 
       - name: Build packages + rootfs
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          make package/feeds/zz_openwrtpackages/adguardhome/compile V=s
-          date -u; make package/compile -j$(nproc) && make package/install V=s; date -u
+          date -u
+          make package/compile -j$(nproc)
+          make package/install V=s
+          date -u
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
           make target/install -j$(nproc)
-          tar tzf bin/targets/armsr/armv8/*rootfs.tar.gz | grep -E 'lib/modules/6\.12' && { echo 'ERROR: 6.12 modules in rootfs tarball'; exit 1; } || echo 'no 6.12 modules in rootfs tarball'
+          if tar tzf bin/targets/armsr/armv8/*rootfs.tar.gz | grep -E 'lib/modules/6\.12'; then
+            echo 'ERROR: 6.12 modules in rootfs tarball'
+            exit 1
+          fi
+          echo 'no 6.12 modules in rootfs tarball'
           ls -lh config.default config.final
 
       - name: Save ccache (after packages)
@@ -197,20 +191,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: owrt/staging_dir/target-*
-          key: owrt-staging-${{ github.run_id }}-packages
-
-      - name: Save dl cache (after packages)
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: owrt/dl
-          key: owrt-dl-${{ github.run_id }}-packages
+          key: owrt-staging-${{ env.OWRT_REV }}-${{ github.run_id }}-packages
 
       - name: Collect
         run: |
           mkdir -p out
-          cp -v owrt/bin/targets/armsr/armv8/*rootfs.tar.gz out/ 2>/dev/null || find owrt/bin -type f | head -50
-          cp -v owrt/config.default owrt/config.final out/ 2>/dev/null || true
+          cp -v owrt/bin/targets/armsr/armv8/*rootfs.tar.gz out/ || exit 1
+          cp -v owrt/config.default out/ || exit 1
+          cp -v owrt/config.final out/ || exit 1
           ls -lh out/
 
       - uses: actions/upload-artifact@v4
