@@ -338,7 +338,7 @@ endef
 EOF6
 done < <(printf '%s
 ' kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-ext4 kmod-fs-vfat kmod-usb-storage kmod-usb-storage-extras kmod-usb-storage-uas kmod-bluetooth kmod-nft-core kmod-nft-fib kmod-nft-fullcone kmod-nft-nat kmod-nft-offload kmod-nf-conntrack-netlink kmod-macvlan kmod-inet-diag kmod-netlink-diag kmod-tun)
-printf 'define Build/Prepare
+kv=$(sed -n 's/^LINUX_VERSION-\([0-9.]*\) = \(\.[0-9]*\).*/\1\2/p' target/linux/generic/kernel-* | tail -1); echo fake-kernel-config-$kv; mkdir -p build_dir/target-aarch64_generic_musl/linux-armsr_armv8/linux-$kv; touch build_dir/target-aarch64_generic_musl/linux-armsr_armv8/linux-$kv/.config; printf 'define Build/Prepare
 endef
 define Build/Configure
 endef
