@@ -162,8 +162,8 @@ PKG_RELEASE:=1
 PKG_BUILD_DIR:=$(BUILD_DIR)/kernel-stub
 include $(INCLUDE_DIR)/package.mk
 define Package/kernel
-  SECTION:=kernel
-  CATEGORY:=Kernel
+  SECTION:=base
+  CATEGORY:=Base system
   TITLE:=kernel (disabled, vendor 5.4 on device)
 endef
 define Build/Prepare
@@ -185,7 +185,7 @@ EOF
 grep -RhoE '^define KernelPackage/[A-Za-z0-9._+-]+' package --include='Makefile' --include='*.mk' 2>/dev/null | sed 's#.*KernelPackage/#kmod-#' | sort -u > /tmp/kmod-existing.txt || true
 grep -RhoE '^define Package/kmod-[A-Za-z0-9._+-]+' package --include='Makefile' --include='*.mk' 2>/dev/null | sed 's#.*Package/##' | sort -u >> /tmp/kmod-existing.txt || true
 sort -u /tmp/kmod-existing.txt -o /tmp/kmod-existing.txt
-grep -hoE 'kmod-[A-Za-z0-9._+-]+' tmp/.packageinfo | sort -u > /tmp/kmod-wanted.txt
+grep -hoE 'kmod-[A-Za-z0-9._+-]+' tmp/.packageinfo > /tmp/kmod-wanted.txt; grep -RhoE 'kmod-[A-Za-z0-9._+-]+' package --include='Makefile' --include='*.mk' 2>/dev/null >> /tmp/kmod-wanted.txt || true; sort -u /tmp/kmod-wanted.txt -o /tmp/kmod-wanted.txt
 echo kmod-nft-fullcone >> /tmp/kmod-wanted.txt
 sort -u /tmp/kmod-wanted.txt -o /tmp/kmod-wanted.txt
 comm -23 /tmp/kmod-wanted.txt /tmp/kmod-existing.txt > /tmp/kmod-empty.txt
@@ -194,8 +194,8 @@ while read -r k; do
   [ -n "$k" ] || continue
   cat >> package/kernel/linux/Makefile <<EOF2
 define Package/$k
-  SECTION:=kernel
-  CATEGORY:=Kernel modules
+  SECTION:=base
+  CATEGORY:=Base system
   TITLE:=$k (empty stub, vendor 5.4 on device)
 endef
 define Package/$k/install
