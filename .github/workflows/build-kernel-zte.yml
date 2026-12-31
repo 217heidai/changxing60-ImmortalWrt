@@ -116,8 +116,10 @@ jobs:
           ls -la "$KDIR/drivers/vendor/common" "$KDIR/drivers/vendor/soc/sprd"
           echo 'ccflags-y += -I$(srctree)/drivers/trusty' >> "$KDIR/drivers/trusty/Makefile"
           echo 'ccflags-y += -I$(srctree)/drivers/soc/sprd/performance' >> "$KDIR/drivers/soc/sprd/Makefile"
-          grep -rl 'CREATE_TRACE_POINTS' "$KDIR/drivers" "$KDIR/kernel" "$KDIR/net" --include='*.c' | while read -r f; do
+          grep -rl 'CREATE_TRACE_POINTS' "$KDIR/drivers" --include='*.c' | while read -r f; do
             grep -q TRACE_INCLUDE_PATH "$f" && continue
+            hdr=$(sed -n 's/.*TRACE_INCLUDE_FILE[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$f" | head -1)
+            [ -n "$hdr" ] && [ -f "$(dirname "$f")/$hdr.h" ] || continue
             rel=$(dirname "${f#$KDIR/}")
             echo "fix TRACE_INCLUDE_PATH in $f -> ../../$rel"
             sed -i "s|#define CREATE_TRACE_POINTS|#define TRACE_INCLUDE_PATH ../../$rel\n#define CREATE_TRACE_POINTS|" "$f"
