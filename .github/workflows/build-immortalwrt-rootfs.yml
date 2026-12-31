@@ -200,7 +200,7 @@ jobs:
       # builds kernel + every selected empty kmod stub in that Makefile.
       - name: Fast intercept (kernel/kmod stub compile)
         working-directory: owrt
-        run: make package/kernel/linux/compile V=s
+        run: make package/kernel/linux/compile V=s && make package/utils/changxing60-stubs/compile V=s
 
       - name: Restore builddir cache (before packages)
         uses: actions/cache/restore@v4
