@@ -232,7 +232,37 @@ done
 # (dependency does not exist warnings, apk no such package). Mirror them into a normal
 # package dir and force a metadata rescan before defconfig.
 mkdir -p package/changxing60-stubs
-cp package/kernel/linux/Makefile package/changxing60-stubs/Makefile
+cat > package/changxing60-stubs/Makefile <<'EOF3'
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
+include $(INCLUDE_DIR)/package.mk
+PKG_NAME:=changxing60-stubs
+PKG_VERSION:=5.4
+PKG_RELEASE:=1
+define Package/kernel
+  SECTION:=base
+    CATEGORY:=Base system
+	  TITLE:=kernel stub
+	  endef
+	  define Package/kernel/install
+	  	$(INSTALL_DIR) $(1)/etc/changxing60-stubs
+			touch $(1)/etc/changxing60-stubs/kernel
+			endef
+			$(eval $(call BuildPackage,kernel))
+			EOF3
+			while read -r k; do
+			  n=${k#kmod-}
+			  cat >> package/changxing60-stubs/Makefile <<EOF4
+			  define KernelPackage/$n
+			    TITLE:=$k stub
+				  FILES:=
+				    AUTOLOAD:=
+					endef
+					$(eval $(call KernelPackage,$n))
+					EOF4
+					done < /tmp/kmod-empty.txt
+					grep -c KernelPackage package/changxing60-stubs/Makefile
+					
 rm -f tmp/.packageinfo tmp/info/.packageinfo-*
 
 # --- Final config: package add/del + kernel stub ---
