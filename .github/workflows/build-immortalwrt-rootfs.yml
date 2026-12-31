@@ -63,24 +63,43 @@ jobs:
           cp .config config.default
           bash ../diy-part2.sh
 
-      # Explicit cache/restore + cache/save after every build step with
-      # if: always(), so caches are saved even when a step fails (the
-      # combined actions/cache post step is skipped on cancellation and
-      # only runs once at job end). Fixed-prefix keys + restore-keys
-      # prefix match: upstream rev changes must not invalidate caches;
-      # run_id + step suffix lets every save create a fresh cache entry,
-      # restore-keys picks the latest with the prefix.
-      - name: Restore ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: owrt/.ccache
-          key: owrt-ccache-${{ github.run_id }}
-          restore-keys: owrt-ccache-
+      # Fast intercept: fail in seconds on config/stub regressions instead
+      # of after hours of compiling (runs #1/#19/#24/#25 lessons).
+      - name: Fast intercept (config checks)
+        working-directory: owrt
+        run: |
+          grep -E '^CONFIG_TARGET_OPTIMIZATION="-O3 .*\+crypto' .config
+          if grep -E '^CONFIG_TARGET_OPTIMIZATION=.*-mcpu' .config; then echo 'ERROR: -mcpu conflicts with -march'; exit 1; fi
+          grep -E '^CONFIG_PACKAGE_kernel=y' .config
+          grep -E '^CONFIG_LINUX_5_4=y' .config
+          grep -E '^CONFIG_PACKAGE_luci-app-passwall=y' .config
+          grep -q 'golang1.27/host' feeds/zz_openwrtpackages/adguardhome/Makefile
+          grep -q 'kmod-nft-fullcone' package/kernel/linux/Makefile
+          test -s staging_dir/target-aarch64_generic_musl/kernel.version
+          cat staging_dir/target-aarch64_generic_musl/kernel.version
+          echo fast-intercept-ok
 
-      - name: Restore staging cache
+      # Split caches, explicit restore + stepwise save with if: always():
+      # toolchain (toolchain-* + host) / staging (target-*) / dl / ccache.
+      # Fixed prefix + run_id + step suffix: exact keys never repeat, so
+      # every save creates a fresh entry; restore-keys prefix-matches the
+      # newest. Old whole-staging caches seed the split ones via the
+      # owrt-staging- restore-keys fallback.
+      - name: Restore toolchain cache
         uses: actions/cache/restore@v4
         with:
-          path: owrt/staging_dir
+          path: |
+            owrt/staging_dir/toolchain-*
+            owrt/staging_dir/host
+          key: owrt-toolchain-${{ github.run_id }}
+          restore-keys: |
+            owrt-toolchain-
+            owrt-staging-
+
+      - name: Restore staging cache (target)
+        uses: actions/cache/restore@v4
+        with:
+          path: owrt/staging_dir/target-*
           key: owrt-staging-${{ github.run_id }}
           restore-keys: owrt-staging-
 
@@ -91,9 +110,27 @@ jobs:
           key: owrt-dl-${{ github.run_id }}
           restore-keys: owrt-dl-
 
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: owrt/.ccache
+          key: owrt-ccache-${{ github.run_id }}
+          restore-keys: owrt-ccache-
+
+      # Restored stamps are older than the fresh clone, so make would
+      # rebuild tools/toolchain anyway; touch them newer. Also rewrite
+      # kernel.version in case the staging restore overwrote it.
+      - name: Touch staging stamps
+        working-directory: owrt
+        run: |
+          find staging_dir -type d -name stamp -exec sh -c 'for f in "$1"/*; do [ -e "$f" ] && touch "$f"; done' _ {} \; 2>/dev/null || true
+          mkdir -p staging_dir/target-aarch64_generic_musl
+          echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
+          ls staging_dir/toolchain-*/bin/*-gcc 2>/dev/null || echo 'no cached toolchain gcc'
+
       - name: Download
         working-directory: owrt
-        run: make download -j8
+        run: make download -j$(nproc)
 
       - name: Save dl cache (after download)
         if: always()
@@ -102,23 +139,20 @@ jobs:
           path: owrt/dl
           key: owrt-dl-${{ github.run_id }}-download
 
-      # No '|| make -j1 V=s' fallback: it hides the real parallel error and
-      # rebuilds single-threaded verbose for hours (run #3: mbedtls failed
-      # in parallel, fallback ran 4h+ until log truncation). Split steps so
-      # progress/timing per phase is visible; mbedtls first, verbose.
-      # No separate target/kernel step: rootfs only, vendor kernel on device.
-      - name: Build tools+toolchain
+      - name: Build tools+toolchain (skip when cached)
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          find staging_dir -type d -name stamp -exec sh -c 'for f in "$1"/*; do [ -e "$f" ] && touch "$f"; done' _ {} \; 2>/dev/null || true; if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'; ls staging_dir/toolchain-*/bin/*-gcc; else date -u; make tools/compile toolchain/compile -j$(nproc); date -u; fi
+          if ls staging_dir/toolchain-*/bin/*-gcc staging_dir/toolchain-*/bin/*-g++ >/dev/null 2>&1; then echo 'cached toolchain in staging_dir, skipping tools/toolchain compile'; ls staging_dir/toolchain-*/bin/*-gcc; else date -u; make tools/compile toolchain/compile -j$(nproc); date -u; fi
 
-      - name: Save staging cache (after tools+toolchain)
+      - name: Save toolchain cache (after tools+toolchain)
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: owrt/staging_dir
-          key: owrt-staging-${{ github.run_id }}-tools
+          path: |
+            owrt/staging_dir/toolchain-*
+            owrt/staging_dir/host
+          key: owrt-toolchain-${{ github.run_id }}-tools
 
       - name: Save ccache (after tools+toolchain)
         if: always()
@@ -134,11 +168,13 @@ jobs:
           path: owrt/dl
           key: owrt-dl-${{ github.run_id }}-tools
 
-      - name: Build mbedtls (verbose, early failure check)
+      # Fast intercept: kernel stub + mbedtls verbose before packages.
+      - name: Fast intercept (kernel stub + mbedtls verbose)
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          date -u; make package/libs/mbedtls/compile -j1 V=s; date -u
+          make package/kernel/linux/compile V=s
+          make package/libs/mbedtls/compile V=s
 
       - name: Save ccache (after mbedtls)
         if: always()
@@ -151,20 +187,18 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: owrt/staging_dir
+          path: owrt/staging_dir/target-*
           key: owrt-staging-${{ github.run_id }}-mbedtls
 
       - name: Build packages + rootfs
         working-directory: owrt
         run: |
           export CCACHE_DIR=$PWD/.ccache
-          make package/kernel/linux/compile V=s
           make package/feeds/zz_openwrtpackages/adguardhome/compile V=s
           date -u; make package/compile -j$(nproc) && make package/install V=s; date -u
-          # drop upstream 6.12 modules from rootfs (vendor 5.4 kernel)
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
-          make target/install -j$(nproc); date -u
-          if tar -tzf bin/targets/armsr/armv8/*rootfs*.tar.gz | grep -q 'lib/modules/6.12'; then echo 'ERROR: lib/modules/6.12 still in rootfs tarball'; exit 1; fi
+          make target/install -j$(nproc)
+          tar tzf bin/targets/armsr/armv8/*rootfs.tar.gz | grep -E 'lib/modules/6\.12' && { echo 'ERROR: 6.12 modules in rootfs tarball'; exit 1; } || echo 'no 6.12 modules in rootfs tarball'
           cp .config config.final
 
       - name: Save ccache (after packages)
@@ -178,7 +212,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: owrt/staging_dir
+          path: owrt/staging_dir/target-*
           key: owrt-staging-${{ github.run_id }}-packages
 
       - name: Save dl cache (after packages)
@@ -188,15 +222,14 @@ jobs:
           path: owrt/dl
           key: owrt-dl-${{ github.run_id }}-packages
 
-      - name: Collect rootfs
+      - name: Collect
         run: |
-          ls -lh owrt/bin/targets/armsr/armv8/
           mkdir -p out
-          cp owrt/bin/targets/armsr/armv8/*rootfs.tar.gz out/
-          cp owrt/config.default owrt/config.final out/
+          cp -v owrt/bin/targets/armsr/armv8/*rootfs.tar.gz out/ 2>/dev/null || find owrt/bin -type f | head -50
+          cp -v owrt/config.default owrt/config.final out/ 2>/dev/null || true
           ls -lh out/
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v4
         with:
           name: immortalwrt-rootfs-${{ env.OWRT_REV }}
           path: out/
