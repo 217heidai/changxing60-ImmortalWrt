@@ -9,13 +9,13 @@
 set -e
 
 config_del() {
-  sed -i "s/CONFIG_$1=y/# CONFIG_$1 is not set/" .config
-  grep -q "# CONFIG_$1 is not set" .config || echo "# CONFIG_$1 is not set" >> .config
+  sed -i "s/^CONFIG_$1=y$/# CONFIG_$1 is not set/" .config
+  grep -q "^# CONFIG_$1 is not set$" .config || echo "# CONFIG_$1 is not set" >> .config
 }
 
 config_add() {
-  sed -i "s/# CONFIG_$1 is not set/CONFIG_$1=y/" .config
-  grep -q "CONFIG_$1=y" .config || echo "CONFIG_$1=y" >> .config
+  sed -i "s/^# CONFIG_$1 is not set$/CONFIG_$1=y/" .config
+  grep -q "^CONFIG_$1=y$" .config || echo "CONFIG_$1=y" >> .config
 }
 
 config_package_add() {
@@ -214,15 +214,17 @@ sed -i '/^CONFIG_PACKAGE_fullconenat/d' .config
 sed -i '/^CONFIG_PACKAGE_kernel=/d' .config
 sed -i '/^# CONFIG_PACKAGE_kernel is not set/d' .config
 echo 'CONFIG_PACKAGE_kernel=y' >> .config
-sed -i '/^CONFIG_LINUX_6/d' .config
-sed -i '/^CONFIG_LINUX_5_4/d' .config
-echo 'CONFIG_LINUX_5_4=y' >> .config
 mkdir -p staging_dir/target-aarch64_generic_musl
 echo '5.4-r1' > staging_dir/target-aarch64_generic_musl/kernel.version
 cat staging_dir/target-aarch64_generic_musl/kernel.version
 
 # --- Final config: package add/del + kernel stub ---
 make defconfig
+# CONFIG_LINUX_5_4 is not selectable on armsr/6.12, defconfig drops it.
+# Write it after defconfig as a marker for packaging (vendor 5.4).
+sed -i '/^CONFIG_LINUX_6/d' .config
+sed -i '/^CONFIG_LINUX_5_4/d' .config
+echo 'CONFIG_LINUX_5_4=y' >> .config
 cp .config config.final
 echo 'config.final: package add/del defconfig saved'
 ls -lh config.default config.final
