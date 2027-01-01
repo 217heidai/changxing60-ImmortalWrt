@@ -30,3 +30,8 @@ if ! grep -q '^src-git zz_openwrtpackages ' feeds.conf.default; then
   mv feeds.conf.default.tmp feeds.conf.default
 fi
 grep '^src-git zz_openwrtpackages ' feeds.conf.default
+# luci-muse-gadget feed (luci-app-musegadget, selected in diy-part2).
+if ! grep -q '^src-git musegadget ' feeds.conf.default; then
+  echo 'src-git musegadget https://github.com/217heidai/luci-muse-gadget.git' >> feeds.conf.default
+fi
+grep '^src-git musegadget ' feeds.conf.default
