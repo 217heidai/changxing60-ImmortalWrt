@@ -125,6 +125,10 @@ config_package_del ppp
 config_package_del ppp-mod-pppoe
 config_package_del u-boot-qemu_armv8
 config_package_del shellsync
+
+
+# --- Muse Gadget (luci-muse-gadget feed) ---
+config_package_add luci-app-musegadget
 config_package_del knot-resolver_dnstap
 config_package_del luci-app-rclone_INCLUDE_rclone-webui
 config_package_del luci-app-rclone_INCLUDE_rclone-ng
@@ -366,3 +370,6 @@ grep -E '^CONFIG_PACKAGE_kmod-' .config || true; grep -c '^Package: kmod-' tmp/.
 grep -q '^Package: kmod-usb-storage$' tmp/.packageinfo
 grep -q '^Package: kernel$' tmp/.packageinfo
 echo fast-intercept-ok
+
+grep -E '^CONFIG_PACKAGE_luci-app-musegadget=y' .config
+echo musegadget-selected-ok
