@@ -209,6 +209,7 @@ jobs:
             owrt/build_dir/target-aarch64_generic_musl/stamp
             owrt/build_dir/host/stamp
             owrt/bin/packages
+            owrt/bin/targets/armsr/armv8/packages
           key: owrt-builddir-${{ github.run_id }}
           restore-keys: owrt-builddir-
 
@@ -225,11 +226,11 @@ jobs:
         run: |
           date -u
           make package/compile -j$(nproc)
-          rm -rf bin/targets/armsr/armv8/packages
-          make package/install -j$(nproc)
+          touch .packages-compiled; echo core-apks:; ls bin/targets/armsr/armv8/packages | head -50; ls bin/targets/armsr/armv8/packages | wc -l
+          make package/install -j$(nproc) || { echo INSTALL-FAILED-VERBOSE-RETRY; cat logs/package/install.txt 2>/dev/null; make package/install -j1 V=s; }
           date -u
           find staging_dir build_dir -type d -path '*/lib/modules/6.12*' -prune -exec rm -rf {} + 2>/dev/null || true
-          make target/install -j$(nproc)
+          make target/install -j$(nproc) || { echo TARGET-INSTALL-FAILED-VERBOSE-RETRY; make target/install -j1 V=s; }
           if tar tzf bin/targets/armsr/armv8/*rootfs.tar.gz | grep -E 'lib/modules/6\.12'; then
             echo 'ERROR: 6.12 modules in rootfs tarball'
             exit 1
@@ -238,6 +239,7 @@ jobs:
           ls -lh config.default config.final
 
       - name: Validate builddir before cache save
+        if: always() && hashFiles('owrt/.packages-compiled') != ''
         working-directory: owrt
         run: |
           test -n "$(ls -A bin/packages 2>/dev/null)"
@@ -245,15 +247,18 @@ jobs:
           echo builddir-cache-ok
 
       - name: Save builddir cache (after packages)
+        if: always() && hashFiles('owrt/.packages-compiled') != ''
         uses: actions/cache/save@v4
         with:
           path: |
             owrt/build_dir/target-aarch64_generic_musl/stamp
             owrt/build_dir/host/stamp
             owrt/bin/packages
+            owrt/bin/targets/armsr/armv8/packages
           key: owrt-builddir-${{ github.run_id }}-packages
 
       - name: Validate staging before cache save
+        if: always() && hashFiles('owrt/.packages-compiled') != ''
         working-directory: owrt
         run: |
           test -n "$(ls -A staging_dir/target-aarch64_generic_musl 2>/dev/null)"
@@ -261,6 +266,7 @@ jobs:
           echo staging-cache-ok
 
       - name: Save staging cache (after packages)
+        if: always() && hashFiles('owrt/.packages-compiled') != ''
         uses: actions/cache/save@v4
         with:
           path: owrt/staging_dir/target-*
