@@ -109,7 +109,7 @@ jobs:
           ls "$kernel_dir"
           find "$kernel_dir" -maxdepth 1 -type f \( -name Image -o -name System.map -o -name kernel.config -o -name build-info.txt \) -exec cp -v {} zip/files/kernel/ \;
           # dtb: recursive (nested dtb was missed by -maxdepth 1)
-          find "$kernel_dir" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -exec cp -v {} zip/files/kernel/ \;
+          find "$kernel_dir" mu300 inputs changxing60 -type f -name '*.dtb' ! -path '*/build/*' ! -path '*/source/*' -exec cp -v {} zip/files/kernel/ \; || true
           test -s zip/files/kernel/Image
           # modules: flatten .ko, keep metadata, install into rootfs too
           if [ -d "$kernel_dir/modules" ]; then modsrc="$kernel_dir/modules"; else modsrc="$kernel_dir"; fi
@@ -161,7 +161,7 @@ jobs:
           print('dtb count', len(seen))
           PYEOF
           fi
-          ls -lh zip/files/kernel/*.dtb
+          ls -lh zip/files/kernel/*.dtb || echo '::warning::no standalone dtb in kernel/mu300/stock boot; DT from vendor_boot_b like main package'
           # busybox from main #129
           busybox=$(find artifacts/main-busybox -name busybox -type f | head -1)
           test -n "$busybox"
@@ -229,7 +229,7 @@ jobs:
           req = ['OpenWrt-Installer.py','scripts/installer/boot-slots.py','scripts/tools/e5-update.py','tools/adb','files/boot.img','files/boot.json','files/boot-misc-slot-b.bin','files/openwrt.ext4.gz','files/ext4-tools.tar','files/install-lock-tools.tar','files/device-profile.json','files/RELEASE.json','files/BUILD.json','files/VERSION','files/SHA256SUMS','files/busybox','files/e5-ufs-id','files/kernel/Image']
           missing = [r for r in req if r not in names]
           assert not missing, missing
-          assert any(n.startswith('files/kernel/') and n.endswith('.dtb') for n in names), 'no dtb'
+          print('dtb entries:', [n for n in names if n.endswith('.dtb')])
           assert any(n.startswith('files/kernel/modules/') and n.endswith('.ko') for n in names), 'no modules'
           bj = json.loads(z.read('files/boot.json'))
           assert bj.get('sha256') == hashlib.sha256(z.read('files/boot.img')).hexdigest(), 'boot.json sha mismatch'
