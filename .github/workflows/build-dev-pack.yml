@@ -1,5 +1,16 @@
 name: Build dev pack (ZTE kernel + rootfs + overlay)
 
+# Aligned with the main package (build-changxing60-immortalwrt #129):
+# same e5 layout entries (OpenWrt-Installer.py, scripts/installer,
+# scripts/tools, tools/adb*, files/boot.img+boot.json+
+# boot-misc-slot-b.bin, device-profile.json, busybox, ext4-tools.tar,
+# install-lock-tools.tar, bundle helpers, VERSION/RELEASE/BUILD),
+# plus the dev-only part-update payload (files/kernel/{Image,*.dtb,
+# System.map,kernel.config,modules/*.ko}, scripts/part-*.sh).
+# Remaining difference: rootfs is the plain armsr rootfs + screen/
+# scripts overlay + vendor modules, not the full changxing60 overlay
+# rootfs package.sh gates on, so RELEASE/BUILD are dev-pack stamps.
+
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +24,11 @@ on:
         required: false
         default: '53150246952'
         type: string
+      main_run_id:
+        description: 'main package run id for busybox/ext4-tools/adb (default: #129)'
+        required: false
+        default: '52220761176'
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +40,17 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross lz4 e2fsprogs zip unzip file
+
+      - name: Fetch mu300-linux at the pinned revision and apply the overlay
+        run: |
+          sh scripts/fetch-mu300.sh
+          sh changxing60/apply-overlay.sh
+          ls mu300/boot/build-boot-image.py mu300/boot/module-order.txt mu300/boot/init mu300/tools/logdw/logdw.c
 
       - name: Download ZTE kernel artifact
         uses: dawidd6/action-download-artifact@v6
@@ -45,43 +72,169 @@ jobs:
           name_is_regexp: true
           path: artifacts/rootfs
 
-      - name: Part-update layout zip (ZTE kernel, screen/scripts overlay only)
+      - name: Download busybox from main package run
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: build-changxing60-immortalwrt.yml
+          workflow_conclusion: success
+          run_id: ${{ inputs.main_run_id }}
+          name: changxing60-busybox
+          path: artifacts/main-busybox
+
+      - name: Download main package for ext4-tools and adb
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: build-changxing60-immortalwrt.yml
+          workflow_conclusion: success
+          run_id: ${{ inputs.main_run_id }}
+          name: changxing60-package-.*
+          name_is_regexp: true
+          path: artifacts/main-package
+
+      - name: Assemble dev pack (main layout + part-update payload)
+        env:
+          KERNEL_RUN: ${{ inputs.kernel_run_id }}
+          ROOTFS_RUN: ${{ inputs.rootfs_run_id }}
+          MAIN_RUN: ${{ inputs.main_run_id }}
         run: |
           set -eux
-          ls -R artifacts | head -50
-          mkdir -p pack/rootfs zip/files/kernel/modules zip/scripts
+          ls -R artifacts | head -80
+          mkdir -p pack/rootfs zip/files/kernel/modules zip/scripts/installer zip/scripts/tools zip/tools/macos work
           rootfs_tar=$(find artifacts/rootfs -name '*rootfs.tar.gz' | head -1)
           test -n "$rootfs_tar"
           tar -xzf "$rootfs_tar" -C pack/rootfs
-          # artifacts extract into a subdir named after the artifact
           kernel_image=$(find artifacts/kernel -name Image | head -1)
           test -n "$kernel_image"
           kernel_dir=$(dirname "$kernel_image")
           ls "$kernel_dir"
-          find "$kernel_dir" -maxdepth 1 -type f \( -name Image -o -name '*.dtb' -o -name System.map -o -name kernel.config -o -name build-info.txt \) -exec cp -v {} zip/files/kernel/ \;
+          find "$kernel_dir" -maxdepth 1 -type f \( -name Image -o -name System.map -o -name kernel.config -o -name build-info.txt \) -exec cp -v {} zip/files/kernel/ \;
+          # dtb: recursive (nested dtb was missed by -maxdepth 1)
+          find "$kernel_dir" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -exec cp -v {} zip/files/kernel/ \;
           test -s zip/files/kernel/Image
+          # modules: flatten .ko, keep metadata, install into rootfs too
+          if [ -d "$kernel_dir/modules" ]; then modsrc="$kernel_dir/modules"; else modsrc="$kernel_dir"; fi
+          find "$modsrc" \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
+          ls zip/files/kernel/modules | wc -l
+          test "$(ls zip/files/kernel/modules/*.ko | wc -l)" -gt 0
+          krel=$(find "$modsrc" -type d -path '*/lib/modules/*' | head -1 | sed 's|.*/lib/modules/||;s|/.*||')
+          [ -n "$krel" ] || krel=5.4.254
+          echo "kernel release: $krel"
           rm -rf pack/rootfs/lib/modules/6.*
+          mkdir -p "pack/rootfs/lib/modules/$krel"
+          cp zip/files/kernel/modules/*.ko "pack/rootfs/lib/modules/$krel/"
+          find "$modsrc" -path "*/lib/modules/$krel/modules.*" -type f -exec cp {} "pack/rootfs/lib/modules/$krel/" \; || true
+          # overlay: screen + scripts (unchanged dev behaviour)
           install -Dm755 changxing60/overlay/openwrt/overlay/etc/init.d/changxing60-screen pack/rootfs/etc/init.d/changxing60-screen
           install -Dm755 changxing60/overlay/rootfs/overlay/opt/changxing60/bin/display-modules pack/rootfs/opt/changxing60/bin/display-modules || true
           install -Dm644 changxing60/overlay/openwrt/overlay/etc/changxing60/panel-idle pack/rootfs/etc/changxing60/panel-idle || true
           mkdir -p pack/rootfs/opt/changxing60/scripts
           cp -a changxing60/overlay/boot/part-update.sh changxing60/overlay/boot/part-screen.sh changxing60/overlay/boot/part-progress.sh changxing60/overlay/boot/part-prepare.sh pack/rootfs/opt/changxing60/scripts/
           cp -a changxing60/overlay/boot/part-update.sh changxing60/overlay/boot/part-screen.sh changxing60/overlay/boot/part-progress.sh changxing60/overlay/boot/part-prepare.sh zip/scripts/
-          cp -a changxing60/installer-bundle/device-stage-part-update.sh zip/scripts/ || true
-          if [ -d "$kernel_dir/modules" ]; then
-            find "$kernel_dir/modules" \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
-          else
-            find "$kernel_dir" \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
+          # stock dumps (same derivation as main package job)
+          D=dumps/changxing60-stock
+          cp -f "$D/boot_a.bin" work/boot_a.img
+          dd if="$D/misc.bin" of=work/misc-head.bin bs=4096 count=1 status=none
+          test "$(stat -c%s work/boot_a.img)" -eq 67108864
+          test "$(stat -c%s work/misc-head.bin)" -eq 4096
+          # dtb fallback: ZTE kernel artifact ships no dtb; carve FDT(s)
+          # from the stock boot template main boot.img is built from.
+          if ! ls zip/files/kernel/*.dtb >/dev/null 2>&1; then
+            python3 - work/boot_a.img zip/files/kernel <<'PYEOF'
+          import hashlib, struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          out, seen, i = sys.argv[2], set(), 0
+          while True:
+              i = data.find(b'\xd0\x0d\xfe\xed', i)
+              if i < 0 or len(seen) >= 8: break
+              if i + 40 <= len(data):
+                  total, = struct.unpack('>I', data[i+4:i+8])
+                  if 0x1000 <= total <= 0x1000000 and i + total <= len(data):
+                      blob = data[i:i+total]
+                      h = hashlib.sha256(blob).hexdigest()
+                      if h not in seen:
+                          seen.add(h)
+                          name = f'{out}/stock-boot-{len(seen)}.dtb'
+                          open(name, 'wb').write(blob)
+                          print('carved dtb', name, total, h)
+                      i += total; continue
+              i += 4
+          print('dtb count', len(seen))
+          PYEOF
           fi
-          ls zip/files/kernel/modules | wc -l
+          ls -lh zip/files/kernel/*.dtb
+          # busybox from main #129
+          busybox=$(find artifacts/main-busybox -name busybox -type f | head -1)
+          test -n "$busybox"
+          cp "$busybox" work/busybox; chmod 755 work/busybox
+          cp work/busybox zip/files/busybox; chmod 755 zip/files/busybox
+          # logdw + optional display painter, like package.sh
+          aarch64-linux-gnu-gcc -static -Os -s -Wall -o work/logdw mu300/tools/logdw/logdw.c
+          chmod 755 work/logdw
+          set --
+          ok=1
+          for ko in unisoc-iommu zte_lcdbl_vsp_vsn sprd-vpu-pd pwm-sprd sprd-drm; do
+            [ -f "zip/files/kernel/modules/$ko.ko" ] || ok=0
+          done
+          if [ "$ok" = 1 ] && [ -s mu300/boot/part-screen.c ]; then
+            mkdir -p work/display-modules
+            cp zip/files/kernel/modules/unisoc-iommu.ko zip/files/kernel/modules/zte_lcdbl_vsp_vsn.ko zip/files/kernel/modules/sprd-vpu-pd.ko zip/files/kernel/modules/pwm-sprd.ko zip/files/kernel/modules/sprd-drm.ko work/display-modules/
+            aarch64-linux-gnu-gcc -static -Os -s -Wall -o work/part-screen mu300/boot/part-screen.c
+            chmod 755 work/part-screen
+            set -- --display-modules work/display-modules --part-screen work/part-screen
+          fi
+          # boot.img + boot.json + boot-misc-slot-b.bin (main layout)
+          python3 mu300/boot/build-boot-image.py "$@" --stock-boot work/boot_a.img --misc-head work/misc-head.bin --kernel zip/files/kernel/Image --modules zip/files/kernel/modules --module-order mu300/boot/module-order.txt --init mu300/boot/init --busybox work/busybox --logdw work/logdw --ueventd-perms mu300/android-vendor/ueventd-perms.sh --rootfs-tree pack/rootfs --ufs-helper changxing60/installer-bundle/e5-ufs-id --out zip/files/boot.img
+          mv zip/files/boot.misc-slot-b-trial.bin zip/files/boot-misc-slot-b.bin
+          test -s zip/files/boot.img; test -s zip/files/boot.json; test -s zip/files/boot-misc-slot-b.bin
+          # installer bundle, same mapping as package.sh
+          B=changxing60/installer-bundle
+          cp "$B/flash.py" zip/OpenWrt-Installer.py; chmod 755 zip/OpenWrt-Installer.py
+          for f in boot-slots.py part-two-stage.py storage-api.py boot-control.py storage-lib.sh boot-args.sh gpt-api.py; do cp "$B/$f" "zip/scripts/installer/$f"; chmod 755 "zip/scripts/installer/$f"; done
+          cp "$B/e5-update.py" zip/scripts/tools/e5-update.py; chmod 755 zip/scripts/tools/e5-update.py
+          cp "$B/sprd-bt-config.py" zip/scripts/tools/sprd-bt-config.py; chmod 755 zip/scripts/tools/sprd-bt-config.py
+          for f in collect-device-files.sh part-write.sh userdata-image.sh android-loop.sh android-bootchain.sh nv-persistence.py android-tf.sh storage.sh device-flash-boot.sh device-install-image.sh device-stage-part-update.sh e5-gpt e5-ufs-id; do cp "$B/$f" "zip/files/$f"; chmod 755 "zip/files/$f"; done
+          cp -a "$B/device-stage-part-update.sh" zip/scripts/ || true
+          cp changxing60/files/device-profile.json zip/files/device-profile.json
+          [ -f zip/files/kernel/kernel.config ] && cp zip/files/kernel/kernel.config zip/files/kernel.config || true
+          # ext4-tools/install-lock-tools + host adb from main package zip
+          main_zip=$(find artifacts/main-package -name 'changxing60-*.zip' | head -1)
+          test -n "$main_zip"
+          mkdir -p work/mainpkg && unzip -q -o "$main_zip" -d work/mainpkg
+          cp work/mainpkg/files/ext4-tools.tar work/mainpkg/files/install-lock-tools.tar zip/files/
+          cp -a work/mainpkg/tools/. zip/tools/
+          chmod 755 zip/tools/adb zip/tools/adb.exe zip/tools/macos/adb || true
+          # rootfs ext4 (part-update payload, unchanged)
           sudo mke2fs -q -t ext4 -b 4096 -L rootfs -d pack/rootfs zip/files/openwrt.ext4 2048M
           gzip -1 zip/files/openwrt.ext4
-          echo "dev pack part-update layout; ZTE kernel run ${{ inputs.kernel_run_id }} (#12) + rootfs run ${{ inputs.rootfs_run_id }} (#42); rootfs lib/modules/6.* removed; overlay screen/scripts only; not full installer (no boot.img)" > zip/README-dev-pack.txt
           find artifacts/rootfs \( -name config.default -o -name config.final \) -exec cp -a {} zip/files/ \; || true
+          # VERSION / RELEASE.json / BUILD.json (dev-pack stamps)
+          python3 - <<'PYEOF'
+          import hashlib, json, os, time
+          ver = 'dev-pack-' + os.environ['GITHUB_RUN_NUMBER']
+          def sha(p): return hashlib.sha256(open(p,'rb').read()).hexdigest()
+          info = {'profile':'changxing60','flavour':'dev-pack','package_name':'changxing60-'+ver,'image_version':ver,'build_epoch':int(time.time()),'inputs':{'kernel_run_id':os.environ['KERNEL_RUN'],'rootfs_run_id':os.environ['ROOTFS_RUN'],'main_run_id':os.environ['MAIN_RUN'],'boot_img_sha256':sha('zip/files/boot.img'),'kernel_sha256':sha('zip/files/kernel/Image'),'busybox_sha256':sha('zip/files/busybox')}}
+          open('zip/files/VERSION','w').write('changxing60-'+ver+'\n')
+          open('zip/files/RELEASE.json','w').write(json.dumps(info,indent=2)+'\n')
+          open('zip/files/BUILD.json','w').write(json.dumps(info,indent=2)+'\n')
+          PYEOF
+          echo "dev pack aligned with main package layout (boot.img/boot.json/boot-misc-slot-b.bin, dtb, installer, busybox, ext4-tools, device-profile); ZTE kernel run $KERNEL_RUN + rootfs run $ROOTFS_RUN + main run $MAIN_RUN; rootfs is plain armsr + screen/scripts overlay + vendor modules, not full changxing60 overlay rootfs" > zip/README-dev-pack.txt
           (cd zip/files && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           (cd zip && zip -r ../changxing60-dev-pack-${{ github.run_number }}.zip .)
           ls -lh changxing60-dev-pack-*.zip
-          unzip -l changxing60-dev-pack-${{ github.run_number }}.zip | head -80
+          unzip -l changxing60-dev-pack-${{ github.run_number }}.zip
+          python3 - <<'PYEOF'
+          import hashlib, json, zipfile, glob
+          z = zipfile.ZipFile(glob.glob('changxing60-dev-pack-*.zip')[0])
+          names = z.namelist()
+          req = ['OpenWrt-Installer.py','scripts/installer/boot-slots.py','scripts/tools/e5-update.py','tools/adb','files/boot.img','files/boot.json','files/boot-misc-slot-b.bin','files/openwrt.ext4.gz','files/ext4-tools.tar','files/install-lock-tools.tar','files/device-profile.json','files/RELEASE.json','files/BUILD.json','files/VERSION','files/SHA256SUMS','files/busybox','files/e5-ufs-id','files/kernel/Image']
+          missing = [r for r in req if r not in names]
+          assert not missing, missing
+          assert any(n.startswith('files/kernel/') and n.endswith('.dtb') for n in names), 'no dtb'
+          assert any(n.startswith('files/kernel/modules/') and n.endswith('.ko') for n in names), 'no modules'
+          bj = json.loads(z.read('files/boot.json'))
+          assert bj.get('sha256') == hashlib.sha256(z.read('files/boot.img')).hexdigest(), 'boot.json sha mismatch'
+          print('dev pack layout verified:', len(names), 'entries')
+          PYEOF
 
       - name: Upload dev pack artifact
         uses: actions/upload-artifact@v6
