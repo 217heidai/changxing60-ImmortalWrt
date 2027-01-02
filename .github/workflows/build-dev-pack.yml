@@ -182,8 +182,8 @@ jobs:
             chmod 755 work/part-screen
             set -- --display-modules work/display-modules --part-screen work/part-screen
           fi
-          # boot.img + boot.json + boot-misc-slot-b.bin (main layout)
-          python3 mu300/boot/build-boot-image.py "$@" --stock-boot work/boot_a.img --misc-head work/misc-head.bin --kernel zip/files/kernel/Image --modules zip/files/kernel/modules --module-order mu300/boot/module-order.txt --init mu300/boot/init --busybox work/busybox --logdw work/logdw --ueventd-perms mu300/android-vendor/ueventd-perms.sh --rootfs-tree pack/rootfs --ufs-helper changxing60/installer-bundle/e5-ufs-id --out zip/files/boot.img
+          ls zip/files/kernel/modules > work/available-modules.txt; grep -F -x -f work/available-modules.txt mu300/boot/module-order.txt > work/module-order.txt || true; echo 'module-order dropped:'; grep -F -x -v -f work/available-modules.txt mu300/boot/module-order.txt || true; test -s work/module-order.txt
+          python3 mu300/boot/build-boot-image.py "$@" --stock-boot work/boot_a.img --misc-head work/misc-head.bin --kernel zip/files/kernel/Image --modules zip/files/kernel/modules --module-order work/module-order.txt --init mu300/boot/init --busybox work/busybox --logdw work/logdw --ueventd-perms mu300/android-vendor/ueventd-perms.sh --rootfs-tree pack/rootfs --ufs-helper changxing60/installer-bundle/e5-ufs-id --out zip/files/boot.img
           mv zip/files/boot.misc-slot-b-trial.bin zip/files/boot-misc-slot-b.bin
           test -s zip/files/boot.img; test -s zip/files/boot.json; test -s zip/files/boot-misc-slot-b.bin
           # installer bundle, same mapping as package.sh
