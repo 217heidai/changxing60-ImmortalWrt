@@ -48,17 +48,19 @@ jobs:
       - name: Part-update layout zip (ZTE kernel, screen/scripts overlay only)
         run: |
           set -eux
-          ls artifacts/kernel artifacts/rootfs
+          ls -R artifacts | head -50
           mkdir -p pack/rootfs zip/files/kernel/modules zip/scripts
           rootfs_tar=$(find artifacts/rootfs -name '*rootfs.tar.gz' | head -1)
           test -n "$rootfs_tar"
           tar -xzf "$rootfs_tar" -C pack/rootfs
-          # ZTE kernel Image / dtb / System.map (artifact root)
-          find artifacts/kernel -maxdepth 1 -type f \( -name Image -o -name '*.dtb' -o -name System.map -o -name kernel.config -o -name build-info.txt \) -exec cp -v {} zip/files/kernel/ \;
+          # artifacts extract into a subdir named after the artifact
+          kernel_image=$(find artifacts/kernel -name Image | head -1)
+          test -n "$kernel_image"
+          kernel_dir=$(dirname "$kernel_image")
+          ls "$kernel_dir"
+          find "$kernel_dir" -maxdepth 1 -type f \( -name Image -o -name '*.dtb' -o -name System.map -o -name kernel.config -o -name build-info.txt \) -exec cp -v {} zip/files/kernel/ \;
           test -s zip/files/kernel/Image
-          # drop upstream 6.x modules (ZTE 5.4 kernel is used)
           rm -rf pack/rootfs/lib/modules/6.*
-          # overlay: screen + scripts only
           install -Dm755 changxing60/overlay/openwrt/overlay/etc/init.d/changxing60-screen pack/rootfs/etc/init.d/changxing60-screen
           install -Dm755 changxing60/overlay/rootfs/overlay/opt/changxing60/bin/display-modules pack/rootfs/opt/changxing60/bin/display-modules || true
           install -Dm644 changxing60/overlay/openwrt/overlay/etc/changxing60/panel-idle pack/rootfs/etc/changxing60/panel-idle || true
@@ -66,18 +68,16 @@ jobs:
           cp -a changxing60/overlay/boot/part-update.sh changxing60/overlay/boot/part-screen.sh changxing60/overlay/boot/part-progress.sh changxing60/overlay/boot/part-prepare.sh pack/rootfs/opt/changxing60/scripts/
           cp -a changxing60/overlay/boot/part-update.sh changxing60/overlay/boot/part-screen.sh changxing60/overlay/boot/part-progress.sh changxing60/overlay/boot/part-prepare.sh zip/scripts/
           cp -a changxing60/installer-bundle/device-stage-part-update.sh zip/scripts/ || true
-          # ZTE installed modules only; skip modules/*/build|source symlink trees
-          if [ -d artifacts/kernel/modules ]; then
-            find artifacts/kernel/modules \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
+          if [ -d "$kernel_dir/modules" ]; then
+            find "$kernel_dir/modules" \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
           else
-            find artifacts/kernel \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
+            find "$kernel_dir" \( -path '*/build/*' -o -path '*/source/*' \) -prune -o -type f -name '*.ko' -exec cp {} zip/files/kernel/modules/ \;
           fi
           ls zip/files/kernel/modules | wc -l
-          # part-update payload: files/openwrt.ext4.gz + files/SHA256SUMS
           sudo mke2fs -q -t ext4 -b 4096 -L rootfs -d pack/rootfs zip/files/openwrt.ext4 2048M
           gzip -1 zip/files/openwrt.ext4
           echo "dev pack part-update layout; ZTE kernel run ${{ inputs.kernel_run_id }} (#12) + rootfs run ${{ inputs.rootfs_run_id }} (#42); rootfs lib/modules/6.* removed; overlay screen/scripts only; not full installer (no boot.img)" > zip/README-dev-pack.txt
-          cp -a artifacts/rootfs/config.default artifacts/rootfs/config.final zip/files/ 2>/dev/null || true
+          find artifacts/rootfs \( -name config.default -o -name config.final \) -exec cp -a {} zip/files/ \; || true
           (cd zip/files && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           (cd zip && zip -r ../changxing60-dev-pack-${{ github.run_number }}.zip .)
           ls -lh changxing60-dev-pack-*.zip
